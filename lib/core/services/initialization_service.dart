@@ -1,12 +1,11 @@
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:native_tavern/data/database/database.dart';
-import 'package:native_tavern/data/models/character.dart' as models;
-import 'package:native_tavern/data/repositories/character_repository.dart';
 import 'package:native_tavern/data/repositories/world_info_repository.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'dart:io';
 
 /// Provider for database
 final databaseProvider = Provider<AppDatabase>((ref) {
@@ -33,41 +32,32 @@ class InitializationData {
 class InitializationService {
   static bool _initialized = false;
   static InitializationData? _initData;
-  static const String _defaultCharacterCreatedKey = 'default_character_created';
-  static const String _builtInCharactersLoadedKey =
-      'builtin_characters_v22_loaded';
   static const String _builtInWorldInfosLoadedKey = 'builtin_worldinfos_loaded';
 
-  /// Initialize all core services
-  static Future<InitializationData> initialize() async {
-    if (_initialized && _initData != null) {
-      return _initData!;
-    }
+  /// Resolves and prepares the app data directory tree without opening any
+  /// database (used before the user unlocks the encrypted vault).
+  static Future<String> prepareDataPath({String? dataPath}) async {
+    final resolvedDataPath = dataPath ??
+        '${(await getApplicationDocumentsDirectory()).path}/NativeTavern';
+    await _ensureDirectories(resolvedDataPath);
+    return resolvedDataPath;
+  }
 
-    debugPrint('🚀 Initializing NativeTavern...');
-
-    // Get data directory
-    final appDir = await getApplicationDocumentsDirectory();
-    final dataPath = '${appDir.path}/NativeTavern';
-
-    // Ensure directories exist
+  /// Initializes core services using an already-unlocked [database] and
+  /// prepared [dataPath]. Called by `VaultGateApp` after passphrase unlock.
+  static Future<InitializationData> initializeWithDatabase(
+    AppDatabase database,
+    String dataPath,
+  ) async {
+    debugPrint('🚀 Initializing NativeTavern with unlocked vault...');
     await _ensureDirectories(dataPath);
-
-    // Initialize database
-    final database = AppDatabase();
 
     _initData = InitializationData(
       database: database,
       dataPath: dataPath,
     );
 
-    // Create default character if first launch
-    await _ensureDefaultCharacter(database);
-
-    // Load built-in characters
-    await _loadBuiltInCharacters(database, dataPath);
-
-    // Load built-in world infos
+    // Load built-in world infos (preinstalled characters are intentionally disabled).
     await _loadBuiltInWorldInfos(database);
 
     _initialized = true;
@@ -77,89 +67,30 @@ class InitializationService {
     return _initData!;
   }
 
-  /// Ensure a default character exists on first launch
-  static Future<void> _ensureDefaultCharacter(AppDatabase database) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final defaultCreated =
-          prefs.getBool(_defaultCharacterCreatedKey) ?? false;
-
-      if (defaultCreated) {
-        debugPrint('📝 Default character already created');
-        return;
-      }
-
-      // Get data path for repository
-      final appDir = await getApplicationDocumentsDirectory();
-      final dataPath = '${appDir.path}/NativeTavern';
-
-      // Check if any characters exist
-      final repo = CharacterRepository(database, dataPath);
-      final characters = await repo.getAllCharacters();
-
-      if (characters.isEmpty) {
-        debugPrint('📝 Creating default character...');
-
-        final now = DateTime.now();
-        final defaultCharacter = models.Character(
-          id: '',
-          name: 'Assistant',
-          description: 'A helpful AI assistant ready to chat with you.',
-          personality: 'Friendly, helpful, knowledgeable, and conversational.',
-          scenario: 'You are chatting with a helpful AI assistant.',
-          firstMessage:
-              'Hello! I\'m your AI assistant. How can I help you today?',
-          alternateGreetings: [
-            'Hi there! What would you like to talk about?',
-            'Greetings! I\'m here to assist you with anything you need.',
-          ],
-          exampleMessages: '',
-          systemPrompt:
-              'You are a helpful AI assistant. Be friendly, informative, and engaging in your responses.',
-          postHistoryInstructions: '',
-          creatorNotes:
-              'This is the default character created on first launch. Feel free to edit or delete it.',
-          tags: ['assistant', 'default'],
-          creator: 'NativeTavern',
-          version: '1.0.0',
-          createdAt: now,
-          modifiedAt: now,
-        );
-
-        await repo.createCharacter(defaultCharacter);
-        debugPrint('✅ Default character created successfully');
-      }
-
-      // Mark as created
-      await prefs.setBool(_defaultCharacterCreatedKey, true);
-    } catch (e) {
-      debugPrint('⚠️ Failed to create default character: $e');
+  /// Initialize all core services using an explicitly supplied [database]
+  /// (typically in tests; production startup uses [initializeWithDatabase]
+  /// after passphrase unlock).
+  static Future<InitializationData> initialize({
+    required AppDatabase database,
+    String? dataPath,
+  }) async {
+    if (_initialized && _initData != null) {
+      return _initData!;
     }
+
+    final resolvedDataPath = await prepareDataPath(dataPath: dataPath);
+    return initializeWithDatabase(database, resolvedDataPath);
   }
 
-  /// Load built-in characters from assets
-  static Future<void> _loadBuiltInCharacters(
-      AppDatabase database, String dataPath) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final builtInLoaded = prefs.getBool(_builtInCharactersLoadedKey) ?? false;
-
-      if (builtInLoaded) {
-        debugPrint('📦 Built-in characters already loaded');
-        return;
-      }
-
-      debugPrint('📦 Loading built-in characters...');
-      final repo = CharacterRepository(database, dataPath);
-      await repo.loadBuiltInCharacters();
-
-      // Mark as loaded
-      await prefs.setBool(_builtInCharactersLoadedKey, true);
-      debugPrint('✅ Built-in characters loaded successfully');
-    } catch (e) {
-      debugPrint('⚠️ Failed to load built-in characters: $e');
-    }
+  /// Clears cached initialization state when the encrypted vault is locked.
+  static void reset() {
+    _initialized = false;
+    _initData = null;
   }
+
+  /// Reset cached initialization state in tests.
+  @visibleForTesting
+  static void resetForTesting() => reset();
 
   /// Load built-in world infos from assets
   static Future<void> _loadBuiltInWorldInfos(AppDatabase database) async {
@@ -202,7 +133,7 @@ class InitializationService {
 
     for (final dir in directories) {
       final directory = Directory('$basePath/$dir');
-      if (!await directory.exists()) {
+      if (!directory.existsSync()) {
         await directory.create(recursive: true);
         debugPrint('📁 Created directory: ${directory.path}');
       }

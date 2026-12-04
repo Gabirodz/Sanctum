@@ -1,21 +1,30 @@
-import 'package:flutter/foundation.dart';
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+import 'package:html/dom.dart' as dom;
+import 'package:html/parser.dart' as html_parser;
+import 'package:native_tavern/core/security/html_sanitizer.dart';
 import 'package:native_tavern/presentation/theme/app_theme.dart';
-import 'package:url_launcher/url_launcher.dart';
 
-/// Widget that renders HTML content using a WebView for full CSS support
-///
-/// This widget uses flutter_inappwebview to render complex HTML content
-/// with full CSS support including flexbox, grid, shadows, transitions, etc.
+/// Widget that renders complex HTML content inside a hardened, JavaScript-disabled
+/// WebView with allowlist HTML/CSS sanitization and a strict CSP.
 class HtmlWebViewWidget extends StatefulWidget {
   final String htmlContent;
   final Color backgroundColor;
   final Color textColor;
   final double? fontSize;
   final VoidCallback? onLongPress;
-  /// Unique key to force rebuild when content changes significantly
+
+  /// Unique key to force rebuild when content changes significantly.
   final String? contentKey;
+
+  /// When `true` (default), remote images are stripped from the sanitized HTML,
+  /// blocked by CSP (`img-src data:`), and blocked at the WebView network layer.
+  final bool blockRemoteImages;
+
+  /// Optional external URL launcher override (used in tests).
+  final Future<bool> Function(Uri)? urlLauncher;
 
   const HtmlWebViewWidget({
     super.key,
@@ -25,125 +34,60 @@ class HtmlWebViewWidget extends StatefulWidget {
     this.fontSize,
     this.onLongPress,
     this.contentKey,
+    this.blockRemoteImages = true,
+    this.urlLauncher,
   });
 
-  @override
-  State<HtmlWebViewWidget> createState() => _HtmlWebViewWidgetState();
-}
-
-class _HtmlWebViewWidgetState extends State<HtmlWebViewWidget> {
-  double _contentHeight = 100; // Initial height - start smaller, will expand
-  final double _minHeight = 50; // Minimum height to prevent collapse
-  bool _isLoading = true;
-  bool _hasError = false;
-  String? _errorMessage;
-  InAppWebViewController? _webViewController;
-  int _heightUpdateCount = 0; // Track number of height updates
-  bool _imagesLoaded = false;
-
-  @override
-  void initState() {
-    super.initState();
-    // Auto-hide loading after timeout
-    Future.delayed(const Duration(seconds: 2), () {
-      if (mounted && _isLoading) {
-        setState(() => _isLoading = false);
-      }
-    });
+  /// Build the hardened [InAppWebViewSettings] used for untrusted chat HTML.
+  static InAppWebViewSettings buildHardenedSettings({
+    required bool blockRemoteImages,
+  }) {
+    return InAppWebViewSettings(
+      transparentBackground: true,
+      disableHorizontalScroll: false,
+      disableVerticalScroll: false,
+      supportZoom: false,
+      javaScriptEnabled: false,
+      javaScriptCanOpenWindowsAutomatically: false,
+      allowFileAccess: false,
+      allowContentAccess: false,
+      allowFileAccessFromFileURLs: false,
+      allowUniversalAccessFromFileURLs: false,
+      supportMultipleWindows: false,
+      blockNetworkImage: blockRemoteImages,
+      blockNetworkLoads: blockRemoteImages,
+      mediaPlaybackRequiresUserGesture: true,
+      allowsInlineMediaPlayback: false,
+      useShouldOverrideUrlLoading: true,
+      allowsBackForwardNavigationGestures: false,
+      iframeAllowFullscreen: false,
+      thirdPartyCookiesEnabled: false,
+      geolocationEnabled: false,
+    );
   }
 
-  @override
-  void dispose() {
-    debugPrint('🌐 WebView disposing');
-    // Clear the controller reference to prevent issues with disposed WebView
-    _webViewController = null;
-    super.dispose();
-  }
-
-  @override
-  void didUpdateWidget(HtmlWebViewWidget oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    // Check if content has changed (important for swipe switching)
-    final contentChanged = widget.htmlContent != oldWidget.htmlContent;
-    // Check if contentKey has changed (e.g., streaming ended)
-    final keyChanged = widget.contentKey != oldWidget.contentKey && widget.contentKey != null;
-    
-    if (contentChanged || keyChanged) {
-      debugPrint('🌐 didUpdateWidget: contentChanged=$contentChanged, keyChanged=$keyChanged');
-      debugPrint('🌐 Old key: ${oldWidget.contentKey}, New key: ${widget.contentKey}');
-      _reloadContent();
-    }
-  }
-
-  /// Track if a reload is in progress to prevent multiple simultaneous reloads
-  bool _isReloading = false;
-  
-  void _reloadContent() async {
-    // Prevent multiple simultaneous reloads
-    if (_isReloading) {
-      debugPrint('🌐 Reload already in progress, skipping');
-      return;
-    }
-    
-    if (_webViewController != null && mounted) {
-      _isReloading = true;
-      debugPrint('🌐 Starting content reload');
-      
-      setState(() {
-        _isLoading = true;
-        _heightUpdateCount = 0;
-        _imagesLoaded = false;
-        // Reset content height to prevent showing stale height
-        _contentHeight = 100;
-      });
-      
-      try {
-        // Reload the WebView with updated content
-        await _webViewController!.loadData(
-          data: _buildHtml(),
-          mimeType: 'text/html',
-          encoding: 'utf-8',
-          baseUrl: WebUri('about:blank'),
-        );
-        debugPrint('🌐 Content reload completed');
-      } catch (e) {
-        debugPrint('🌐 Error reloading content: $e');
-        // If loading fails, we should still hide the loading indicator
-        if (mounted) {
-          setState(() => _isLoading = false);
-        }
-      } finally {
-        _isReloading = false;
-      }
-    } else {
-      debugPrint('🌐 Cannot reload: controller=${_webViewController != null}, mounted=$mounted');
-    }
-  }
-
-  /// Request height update from JavaScript
-  void _requestHeightUpdate() async {
-    if (_webViewController != null && mounted) {
-      try {
-        await _webViewController!.evaluateJavascript(source: 'sendHeight();');
-      } catch (e) {
-        debugPrint('🌐 Error requesting height update: $e');
-      }
-    }
-  }
-
-  /// Build the complete HTML document
-  String _buildHtml() {
-    final effectiveFontSize = widget.fontSize ?? 14.0;
-    final textColorHex = _colorToHex(widget.textColor);
-    final content = widget.htmlContent.replaceAllMapped(
-      RegExp(r'<details\b', caseSensitive: false),
-      (match) => '<details open',
+  /// Build the sanitized, CSP-protected, scriptless HTML document rendered in the WebView.
+  static String buildSafeHtmlDocument({
+    required String rawHtml,
+    required Color textColor,
+    required double fontSize,
+    required bool blockRemoteImages,
+  }) {
+    final textColorHex = _colorToRgba(textColor);
+    final sanitizedContent = HtmlSanitizer.sanitize(
+      rawHtml,
+      blockRemoteImages: blockRemoteImages,
+      openDetails: true,
+    );
+    final cspMeta = HtmlSanitizer.buildStrictCspMetaTag(
+      blockRemoteImages: blockRemoteImages,
     );
 
     return '''
 <!DOCTYPE html>
 <html>
 <head>
+  $cspMeta
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <style>
@@ -157,13 +101,11 @@ class _HtmlWebViewWidgetState extends State<HtmlWebViewWidget> {
       background-color: transparent;
       color: $textColorHex;
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-      font-size: ${effectiveFontSize}px;
+      font-size: ${fontSize}px;
       line-height: 1.5;
       width: 100%;
-      height: auto !important;
-      min-height: 0 !important;
-      max-height: none !important;
-      overflow: visible !important;
+      height: auto;
+      min-height: 0;
       word-wrap: break-word;
       overflow-wrap: anywhere;
     }
@@ -171,9 +113,6 @@ class _HtmlWebViewWidgetState extends State<HtmlWebViewWidget> {
       display: flow-root;
       width: 100%;
       padding: 8px;
-      height: auto !important;
-      max-height: none !important;
-      overflow: visible !important;
     }
     details, details[open], summary {
       overflow: visible;
@@ -183,19 +122,6 @@ class _HtmlWebViewWidgetState extends State<HtmlWebViewWidget> {
       height: auto;
       border-radius: 8px;
       display: block;
-      min-height: 50px;
-      background: linear-gradient(90deg, rgba(60,60,60,0.3) 25%, rgba(80,80,80,0.3) 50%, rgba(60,60,60,0.3) 75%);
-      background-size: 200% 100%;
-      animation: imageLoading 1.5s infinite;
-    }
-    img[data-loaded="true"] {
-      background: none;
-      animation: none;
-      min-height: auto;
-    }
-    @keyframes imageLoading {
-      0% { background-position: 200% 0; }
-      100% { background-position: -200% 0; }
     }
     a {
       color: #7C4DFF;
@@ -213,6 +139,10 @@ class _HtmlWebViewWidgetState extends State<HtmlWebViewWidget> {
     p {
       margin: 0 0 0.5em 0;
     }
+    table {
+      border-collapse: collapse;
+      max-width: 100%;
+    }
     ::-webkit-scrollbar {
       width: 6px;
       height: 6px;
@@ -228,292 +158,178 @@ class _HtmlWebViewWidgetState extends State<HtmlWebViewWidget> {
 </head>
 <body>
 <div id="measure-root">
-$content
+$sanitizedContent
 </div>
-<script>
-  var heightSent = false;
-  var lastSentHeight = 0;
-  var allImagesLoaded = false;
-  
-  function getContentHeight() {
-    var root = document.getElementById('measure-root') || document.body;
-    var rect = root.getBoundingClientRect();
-    return Math.ceil(Math.max(
-      rect.height || 0,
-      root.scrollHeight || 0,
-      root.offsetHeight || 0,
-      document.body.scrollHeight || 0,
-      document.body.offsetHeight || 0
-    ));
-  }
-  
-  function sendHeight() {
-    try {
-      var height = getContentHeight();
-      if (!heightSent || Math.abs(height - lastSentHeight) >= 1) {
-        if (window.flutter_inappwebview) {
-          console.log('Sending height: ' + height);
-          window.flutter_inappwebview.callHandler('contentHeight', height);
-          lastSentHeight = height;
-          heightSent = true;
-        }
-      }
-    } catch (e) {
-      console.error('Error sending height:', e);
-    }
-  }
-  
-  function notifyImagesLoaded() {
-    if (!allImagesLoaded) {
-      allImagesLoaded = true;
-      setTimeout(sendHeight, 100);
-      
-      try {
-        if (window.flutter_inappwebview) {
-          window.flutter_inappwebview.callHandler('imagesLoaded', true);
-        }
-      } catch (e) {
-        console.error('Error notifying images loaded:', e);
-      }
-    }
-  }
-  
-  // Force reload an image by resetting its src
-  function forceReloadImage(img) {
-    var src = img.src;
-    if (src && src.length > 0 && !src.startsWith('data:')) {
-      // Add cache-busting query parameter
-      var separator = src.indexOf('?') > -1 ? '&' : '?';
-      var newSrc = src + separator + '_t=' + Date.now();
-      console.log('Force reloading image: ' + src);
-      img.src = newSrc;
-    }
-  }
-  
-  // Check if an image is truly loaded and rendered
-  function isImageReady(img) {
-    // Check if it has actual dimensions
-    if (!img.complete) return false;
-    if (img.naturalWidth === 0 || img.naturalHeight === 0) return false;
-    // Also check rendered dimensions
-    var rect = img.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  }
-  
-  // Wait for all images to load with retries
-  function waitForImages() {
-    var images = document.querySelectorAll('img');
-    console.log('Found ' + images.length + ' images to load');
-    
-    if (images.length === 0) {
-      sendHeight();
-      notifyImagesLoaded();
-      return;
-    }
-    
-    var loadedCount = 0;
-    var totalImages = images.length;
-    var retryAttempts = {};
-    var maxRetries = 3;
-    
-    function imageLoaded(img, index) {
-      loadedCount++;
-      img.setAttribute('data-loaded', 'true');
-      console.log('Image ' + index + ' loaded (' + loadedCount + '/' + totalImages + ')');
-      setTimeout(sendHeight, 50);
-      
-      if (loadedCount >= totalImages) {
-        console.log('All images loaded!');
-        setTimeout(function() {
-          sendHeight();
-          notifyImagesLoaded();
-        }, 200);
-      }
-    }
-    
-    function checkImage(img, index) {
-      if (isImageReady(img)) {
-        imageLoaded(img, index);
-      } else if (img.complete) {
-        // Image claims to be complete but has no dimensions
-        // This often happens with network images - try to reload
-        retryAttempts[index] = (retryAttempts[index] || 0) + 1;
-        if (retryAttempts[index] <= maxRetries) {
-          console.log('Image ' + index + ' complete but not rendered, retry ' + retryAttempts[index]);
-          setTimeout(function() {
-            if (!isImageReady(img)) {
-              forceReloadImage(img);
-            } else {
-              imageLoaded(img, index);
-            }
-          }, 500 * retryAttempts[index]);
-        } else {
-          console.log('Image ' + index + ' failed after retries - URL: ' + (img.src || 'unknown').substring(0, 100));
-          img.style.minHeight = '100px';
-          img.style.backgroundColor = 'rgba(100,100,100,0.3)';
-          img.style.animation = 'none';
-          img.setAttribute('data-loaded', 'true');
-          loadedCount++;
-          setTimeout(sendHeight, 50);
-          if (loadedCount >= totalImages) {
-            setTimeout(function() {
-              sendHeight();
-              notifyImagesLoaded();
-            }, 200);
-          }
-        }
-      } else {
-        // Image is still loading
-        img.onload = function() {
-          setTimeout(function() {
-            if (isImageReady(img)) {
-              imageLoaded(img, index);
-            } else {
-              checkImage(img, index);
-            }
-          }, 100);
-        };
-        img.onerror = function(e) {
-          var errorInfo = {
-            url: this.src,
-            complete: this.complete,
-            naturalWidth: this.naturalWidth,
-            naturalHeight: this.naturalHeight,
-            event: e ? JSON.stringify(e, Object.getOwnPropertyNames(e)) : 'no event'
-          };
-          console.log('Image ' + index + ' error (attempt ' + ((retryAttempts[index] || 0) + 1) + '): ' + JSON.stringify(errorInfo));
-          
-          // Retry mechanism - don't immediately mark as loaded
-          retryAttempts[index] = (retryAttempts[index] || 0) + 1;
-          if (retryAttempts[index] <= maxRetries) {
-            console.log('Retrying image ' + index + ' in ' + (500 * retryAttempts[index]) + 'ms');
-            setTimeout(function() {
-              // Force reload the image
-              var src = img.src;
-              if (src && src.length > 0 && !src.startsWith('data:')) {
-                var separator = src.indexOf('?') > -1 ? '&' : '?';
-                var newSrc = src.split('?')[0] + separator + '_retry=' + retryAttempts[index] + '&_t=' + Date.now();
-                console.log('Reloading image ' + index + ': ' + newSrc.substring(0, 80));
-                img.src = newSrc;
-              }
-            }, 500 * retryAttempts[index]);
-          } else {
-            // Max retries reached, give up
-            console.log('Image ' + index + ' failed after ' + maxRetries + ' retries, giving up');
-            this.style.display = 'none';
-            imageLoaded(img, index);
-          }
-        };
-      }
-    }
-    
-    images.forEach(function(img, index) {
-      checkImage(img, index);
-    });
-    
-    // Final fallback
-    setTimeout(function() {
-      if (!allImagesLoaded) {
-        console.log('Fallback: forcing completion after timeout');
-        sendHeight();
-        notifyImagesLoaded();
-      }
-    }, 8000);
-  }
-  
-  // Periodic check for unloaded images
-  function checkUnloadedImages() {
-    var images = document.querySelectorAll('img');
-    var unloaded = 0;
-    images.forEach(function(img, index) {
-      if (!isImageReady(img) && img.src && !img.src.startsWith('data:')) {
-        unloaded++;
-        console.log('Image ' + index + ' still not loaded: ' + img.src.substring(0, 50));
-      }
-    });
-    if (unloaded > 0) {
-      console.log(unloaded + ' images still unloaded');
-    }
-    return unloaded;
-  }
-  
-  // Delay image loading to ensure WebView network is ready
-  function deferImageLoading() {
-    var images = document.querySelectorAll('img');
-    images.forEach(function(img) {
-      // Only defer external images (not data URIs)
-      if (img.src && !img.src.startsWith('data:') && !img.getAttribute('data-deferred')) {
-        img.setAttribute('data-original-src', img.src);
-        img.setAttribute('data-deferred', 'true');
-        img.removeAttribute('src');
-      }
-    });
-  }
-  
-  // Load deferred images after delay
-  function loadDeferredImages() {
-    var images = document.querySelectorAll('img[data-original-src]');
-    console.log('Loading ' + images.length + ' deferred images');
-    images.forEach(function(img, index) {
-      var originalSrc = img.getAttribute('data-original-src');
-      if (originalSrc) {
-        console.log('Setting src for image ' + index + ': ' + originalSrc.substring(0, 50));
-        img.src = originalSrc;
-        img.removeAttribute('data-original-src');
-      }
-    });
-  }
-  
-  function observeLayoutChanges() {
-    var root = document.getElementById('measure-root');
-    if (root && window.ResizeObserver) {
-      new ResizeObserver(function() { sendHeight(); }).observe(root);
-    }
-    document.addEventListener('toggle', function() {
-      setTimeout(sendHeight, 50);
-    }, true);
-  }
-
-  function init() {
-    document.querySelectorAll('details').forEach(function(d){ d.open = true; });
-    deferImageLoading();
-    observeLayoutChanges();
-    sendHeight();
-    setTimeout(sendHeight, 150);
-    setTimeout(sendHeight, 300);
-    
-    // Load images after a short delay to ensure WebView is fully ready
-    setTimeout(function() {
-      loadDeferredImages();
-      waitForImages();
-    }, 200);
-    
-    setTimeout(sendHeight, 500);
-    setTimeout(sendHeight, 1000);
-    setTimeout(function() {
-      sendHeight();
-      checkUnloadedImages();
-    }, 2000);
-    setTimeout(function() {
-      sendHeight();
-      checkUnloadedImages();
-    }, 4000);
-  }
-  
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
-  } else {
-    init();
-  }
-  
-  window.onload = function() {
-    setTimeout(sendHeight, 100);
-    setTimeout(sendHeight, 500);
-  };
-</script>
 </body>
 </html>
 ''';
+  }
+
+  static String _colorToRgba(Color color) {
+    final r = (color.r * 255).round();
+    final g = (color.g * 255).round();
+    final b = (color.b * 255).round();
+    return 'rgba($r, $g, $b, ${color.a})';
+  }
+
+  @override
+  State<HtmlWebViewWidget> createState() => _HtmlWebViewWidgetState();
+}
+
+class _HtmlWebViewWidgetState extends State<HtmlWebViewWidget> {
+  static const double _minHeight = 60.0;
+  static const double _defaultMaxHeight = 420.0;
+  static const double _expandedMaxHeight = 1200.0;
+  static const double _expandToggleThreshold = 240.0;
+
+  late double _estimatedHeight;
+  late double _contentHeight;
+  double? _nativeMeasuredHeight;
+  bool _isExpanded = false;
+  bool _isLoading = true;
+  bool _hasError = false;
+  String? _errorMessage;
+  InAppWebViewController? _webViewController;
+  int _heightUpdateCount = 0;
+  bool _isReloading = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _estimatedHeight = _computeInitialHeight();
+    _contentHeight = _estimatedHeight.clamp(_minHeight, _defaultMaxHeight);
+
+    // Auto-hide loading indicator after a short fallback timeout.
+    Future.delayed(const Duration(seconds: 2), () {
+      if (mounted && _isLoading) {
+        setState(() => _isLoading = false);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    debugPrint('🌐 WebView disposing');
+    _webViewController = null;
+    super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(HtmlWebViewWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final contentChanged = widget.htmlContent != oldWidget.htmlContent;
+    final keyChanged =
+        widget.contentKey != oldWidget.contentKey && widget.contentKey != null;
+    final styleChanged = widget.fontSize != oldWidget.fontSize ||
+        widget.textColor != oldWidget.textColor;
+    final policyChanged =
+        widget.blockRemoteImages != oldWidget.blockRemoteImages;
+
+    if (contentChanged || keyChanged || styleChanged || policyChanged) {
+      debugPrint(
+        '🌐 didUpdateWidget: contentChanged=$contentChanged, '
+        'keyChanged=$keyChanged, styleChanged=$styleChanged, '
+        'policyChanged=$policyChanged',
+      );
+      _reloadContent(updateSettings: policyChanged);
+    }
+  }
+
+  double _computeInitialHeight() {
+    final sanitized = HtmlSanitizer.sanitize(
+      widget.htmlContent,
+      blockRemoteImages: widget.blockRemoteImages,
+      openDetails: true,
+    );
+    return estimateHtmlWebViewHeight(
+      sanitized,
+      fontSize: widget.fontSize ?? 14.0,
+    );
+  }
+
+  double get _effectiveContainerHeight {
+    final target = _nativeMeasuredHeight ?? _contentHeight;
+    final cap = _isExpanded ? _expandedMaxHeight : _defaultMaxHeight;
+    return target.clamp(_minHeight, cap);
+  }
+
+  bool get _showExpandToggle {
+    final candidate = _nativeMeasuredHeight ?? _estimatedHeight;
+    return candidate >= _expandToggleThreshold;
+  }
+
+  Future<void> _reloadContent({bool updateSettings = false}) async {
+    if (_isReloading) {
+      debugPrint('🌐 Reload already in progress, skipping');
+      return;
+    }
+
+    final controller = _webViewController;
+    if (controller != null && mounted) {
+      _isReloading = true;
+      final nextEstimate = _computeInitialHeight();
+      setState(() {
+        _isLoading = true;
+        _hasError = false;
+        _errorMessage = null;
+        _heightUpdateCount = 0;
+        _nativeMeasuredHeight = null;
+        _estimatedHeight = nextEstimate;
+        _contentHeight = nextEstimate.clamp(_minHeight, _defaultMaxHeight);
+      });
+
+      try {
+        if (updateSettings) {
+          await controller.setSettings(
+            settings: HtmlWebViewWidget.buildHardenedSettings(
+              blockRemoteImages: widget.blockRemoteImages,
+            ),
+          );
+        }
+        await controller.loadData(
+          data: _buildHtml(),
+          mimeType: 'text/html',
+          encoding: 'utf-8',
+          baseUrl: WebUri('about:blank'),
+        );
+      } catch (e) {
+        debugPrint('🌐 Error reloading content: $e');
+        if (mounted) {
+          setState(() => _isLoading = false);
+        }
+      } finally {
+        _isReloading = false;
+      }
+    }
+  }
+
+  String _buildHtml() {
+    return HtmlWebViewWidget.buildSafeHtmlDocument(
+      rawHtml: widget.htmlContent,
+      textColor: widget.textColor,
+      fontSize: widget.fontSize ?? 14.0,
+      blockRemoteImages: widget.blockRemoteImages,
+    );
+  }
+
+  void _handleContentSizeChanged(Size newContentSize) {
+    if (!mounted) return;
+    final measured = newContentSize.height;
+    if (!measured.isFinite || measured <= 10) return;
+
+    _heightUpdateCount++;
+    final resolved = resolveHtmlWebViewHeight(
+      currentHeight: _nativeMeasuredHeight ?? _contentHeight,
+      measuredHeight: measured,
+      updateCount: _heightUpdateCount,
+    );
+    if (resolved == null) return;
+
+    setState(() {
+      _nativeMeasuredHeight = resolved;
+      _contentHeight = resolved;
+      _isLoading = false;
+    });
   }
 
   @override
@@ -535,7 +351,7 @@ $content
             if (_errorMessage != null)
               Text(
                 _errorMessage!,
-                style: TextStyle(color: AppTheme.textMuted, fontSize: 12),
+                style: const TextStyle(color: AppTheme.textMuted, fontSize: 12),
               ),
           ],
         ),
@@ -544,156 +360,296 @@ $content
 
     return GestureDetector(
       onLongPress: widget.onLongPress,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 200),
-        curve: Curves.easeOut,
-        clipBehavior: Clip.none,
-        constraints: BoxConstraints(
-          minHeight: _minHeight,
-        ),
-        height: _contentHeight,
-        child: Stack(
-          clipBehavior: Clip.none,
-          children: [
-            InAppWebView(
-              initialData: InAppWebViewInitialData(
-                data: fullHtml,
-                mimeType: 'text/html',
-                encoding: 'utf-8',
-                baseUrl: WebUri('about:blank'),
-              ),
-              initialSettings: InAppWebViewSettings(
-                transparentBackground: true,
-                disableHorizontalScroll: true,
-                disableVerticalScroll: true, // Disable scroll, we adjust container height
-                supportZoom: false,
-                javaScriptEnabled: true,
-                mediaPlaybackRequiresUserGesture: false,
-                allowsInlineMediaPlayback: true,
-                useShouldOverrideUrlLoading: true,
-                allowsBackForwardNavigationGestures: false,
-                iframeAllowFullscreen: false,
-              ),
-              onWebViewCreated: (controller) {
-                debugPrint('🌐 WebView created');
-                _webViewController = controller;
-                
-                // Handler for content height updates
-                controller.addJavaScriptHandler(
-                  handlerName: 'contentHeight',
-                  callback: (args) {
-                    if (args.isEmpty || !mounted) return;
-                    final height = (args[0] as num).toDouble();
-                    _heightUpdateCount++;
-                    final resolved = resolveHtmlWebViewHeight(
-                      currentHeight: _contentHeight,
-                      measuredHeight: height,
-                      updateCount: _heightUpdateCount,
-                    );
-                    if (resolved == null) {
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          AnimatedContainer(
+            duration: const Duration(milliseconds: 200),
+            curve: Curves.easeOut,
+            clipBehavior: Clip.hardEdge,
+            decoration: const BoxDecoration(),
+            constraints: const BoxConstraints(minHeight: _minHeight),
+            height: _effectiveContainerHeight,
+            child: Stack(
+              children: [
+                InAppWebView(
+                  initialData: InAppWebViewInitialData(
+                    data: fullHtml,
+                    mimeType: 'text/html',
+                    encoding: 'utf-8',
+                    baseUrl: WebUri('about:blank'),
+                  ),
+                  initialSettings: HtmlWebViewWidget.buildHardenedSettings(
+                    blockRemoteImages: widget.blockRemoteImages,
+                  ),
+                  onWebViewCreated: (controller) {
+                    debugPrint('🌐 WebView created (JS disabled, CSP active)');
+                    _webViewController = controller;
+                  },
+                  onContentSizeChanged:
+                      (controller, oldContentSize, newContentSize) {
+                    _handleContentSizeChanged(newContentSize);
+                  },
+                  onLoadStart: (controller, url) {
+                    debugPrint('🌐 WebView load start: $url');
+                  },
+                  onLoadStop: (controller, url) {
+                    debugPrint('🌐 WebView load stop: $url');
+                    if (mounted && _isLoading) {
+                      setState(() => _isLoading = false);
+                    }
+                  },
+                  onReceivedError: (controller, request, error) {
+                    if (request.isForMainFrame == true) {
                       debugPrint(
-                        '🌐 Skipping height: $height (current=$_contentHeight, #$_heightUpdateCount)',
+                        '🌐 WebView error: ${error.type} - ${error.description}',
                       );
-                      return;
+                      if (mounted) {
+                        setState(() {
+                          _hasError = true;
+                          _errorMessage = error.description;
+                          _isLoading = false;
+                        });
+                      }
                     }
-                    debugPrint(
-                      '🌐 Updating height: $_contentHeight -> $resolved (update #$_heightUpdateCount)',
+                  },
+                  onCreateWindow: (controller, createWindowAction) async {
+                    // Never allow untrusted HTML to spawn popups/windows.
+                    return false;
+                  },
+                  shouldOverrideUrlLoading:
+                      (controller, navigationAction) async {
+                    return evaluateWebViewNavigationAction(
+                      navigationAction,
+                      onUserTapExternalUrl: (url) {
+                        if (!mounted) return;
+                        unawaited(
+                          ExternalUrlGuard.confirmAndLaunchExternalUrl(
+                            context,
+                            url,
+                            launcher: widget.urlLauncher,
+                          ),
+                        );
+                      },
                     );
-                    setState(() {
-                      _contentHeight = resolved;
-                      _isLoading = false;
-                    });
                   },
-                );
-                
-                // Handler for images loaded notification
-                controller.addJavaScriptHandler(
-                  handlerName: 'imagesLoaded',
-                  callback: (args) {
-                    debugPrint('🌐 Images loaded notification received');
-                    if (mounted && !_imagesLoaded) {
-                      setState(() {
-                        _imagesLoaded = true;
-                      });
-                      // Request final height update after images loaded
-                      Future.delayed(const Duration(milliseconds: 200), () {
-                        _requestHeightUpdate();
-                      });
-                    }
-                  },
-                );
-              },
-              onLoadStart: (controller, url) {
-                debugPrint('🌐 WebView load start: $url');
-              },
-              onLoadStop: (controller, url) async {
-                debugPrint('🌐 WebView load stop: $url');
-                if (mounted) {
-                  setState(() => _isLoading = false);
-                }
-                // Trigger height calculation
-                await controller.evaluateJavascript(source: 'sendHeight();');
-                
-                // Additional height checks after load
-                Future.delayed(const Duration(milliseconds: 300), _requestHeightUpdate);
-                Future.delayed(const Duration(milliseconds: 800), _requestHeightUpdate);
-              },
-              onLoadError: (controller, url, code, message) {
-                debugPrint('🌐 WebView error: $code - $message');
-                if (mounted) {
-                  setState(() {
-                    _hasError = true;
-                    _errorMessage = message;
-                    _isLoading = false;
-                  });
-                }
-              },
-              onConsoleMessage: (controller, consoleMessage) {
-                debugPrint('🌐 Console: ${consoleMessage.message}');
-              },
-              shouldOverrideUrlLoading: (controller, navigationAction) async {
-                final url = navigationAction.request.url;
-                if (url != null && url.toString() != 'about:blank') {
-                  final uri = Uri.tryParse(url.toString());
-                  if (uri != null) {
-                    await launchUrl(uri, mode: LaunchMode.externalApplication);
-                  }
-                  return NavigationActionPolicy.CANCEL;
-                }
-                return NavigationActionPolicy.ALLOW;
-              },
-            ),
-            if (_isLoading)
-              Positioned.fill(
-                child: Container(
-                  color: AppTheme.darkCard,
-                  child: const Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        CircularProgressIndicator(strokeWidth: 2),
-                        SizedBox(height: 8),
-                        Text(
-                          'Loading content...',
-                          style: TextStyle(color: AppTheme.textMuted, fontSize: 12),
+                ),
+                if (_isLoading)
+                  Positioned.fill(
+                    child: Container(
+                      color: AppTheme.darkCard,
+                      child: const Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            CircularProgressIndicator(strokeWidth: 2),
+                            SizedBox(height: 8),
+                            Text(
+                              'Loading content...',
+                              style: TextStyle(
+                                color: AppTheme.textMuted,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
                         ),
-                      ],
+                      ),
                     ),
                   ),
+              ],
+            ),
+          ),
+          if (_showExpandToggle)
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                key: const Key('html-webview-expand-toggle'),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
                 ),
+                icon: Icon(
+                  _isExpanded ? Icons.unfold_less : Icons.unfold_more,
+                  size: 16,
+                ),
+                label: Text(
+                  _isExpanded ? 'Collapse' : 'Expand',
+                  style: const TextStyle(fontSize: 12),
+                ),
+                onPressed: () {
+                  setState(() {
+                    _isExpanded = !_isExpanded;
+                    if (_isExpanded &&
+                        (_nativeMeasuredHeight == null ||
+                            _nativeMeasuredHeight! <= _defaultMaxHeight)) {
+                      _contentHeight = (_estimatedHeight * 1.4)
+                          .clamp(_defaultMaxHeight + 180.0, _expandedMaxHeight);
+                    }
+                  });
+                },
               ),
-          ],
-        ),
+            ),
+        ],
       ),
     );
   }
+}
 
-  String _colorToHex(Color color) {
-    final r = (color.r * 255).round();
-    final g = (color.g * 255).round();
-    final b = (color.b * 255).round();
-    return 'rgba($r, $g, $b, ${color.a})';
+/// Returns `true` only when a WebView [NavigationAction] was explicitly
+/// triggered by a user gesture on the main frame (never a redirect, subframe,
+/// meta-refresh, or scriptless auto-navigation).
+///
+/// On Android WebView `hasGesture` is `bool?`; any value other than `true` is
+/// treated as NOT user-initiated unless iOS/macOS WKWebView (where `hasGesture`
+/// is always `null`) explicitly reports [NavigationType.LINK_ACTIVATED].
+bool isUserInitiatedWebViewNavigation(NavigationAction action) {
+  if (!action.isForMainFrame) return false;
+  if (action.isRedirect == true) return false;
+  if (action.hasGesture == true) return true;
+  if (action.hasGesture == false) return false;
+  return action.navigationType == NavigationType.LINK_ACTIVATED;
+}
+
+/// Decides the [NavigationActionPolicy] for a sandboxed chat HTML WebView.
+///
+/// - Allows ONLY the initial main-frame `about:blank` document load.
+/// - Cancels ALL other navigations so the WebView never leaves `about:blank`.
+/// - Calls [onUserTapExternalUrl] ONLY when [isUserInitiatedWebViewNavigation]
+///   is `true`.
+NavigationActionPolicy evaluateWebViewNavigationAction(
+  NavigationAction navigationAction, {
+  void Function(String url)? onUserTapExternalUrl,
+}) {
+  final rawUrl = navigationAction.request.url?.toString();
+  if (rawUrl == null || rawUrl.isEmpty) {
+    return NavigationActionPolicy.CANCEL;
   }
+
+  if (rawUrl == 'about:blank') {
+    final isInitialDocumentLoad = navigationAction.isForMainFrame &&
+        navigationAction.hasGesture != true &&
+        navigationAction.navigationType != NavigationType.LINK_ACTIVATED;
+    return isInitialDocumentLoad
+        ? NavigationActionPolicy.ALLOW
+        : NavigationActionPolicy.CANCEL;
+  }
+
+  if (!isUserInitiatedWebViewNavigation(navigationAction)) {
+    return NavigationActionPolicy.CANCEL;
+  }
+
+  onUserTapExternalUrl?.call(rawUrl);
+  return NavigationActionPolicy.CANCEL;
+}
+
+/// Estimate an initial container height for sanitized HTML when JavaScript is
+/// disabled, based on text length, block/table structure, images, and explicit
+/// pixel height hints.
+double estimateHtmlWebViewHeight(
+  String sanitizedHtml, {
+  double fontSize = 14.0,
+}) {
+  if (sanitizedHtml.trim().isEmpty) return 60.0;
+
+  final fragment = html_parser.parseFragment(sanitizedHtml);
+  final lineHeight = fontSize * 1.5;
+
+  var estimated = 24.0; // Base container padding
+  var textChars = 0;
+  var blockBreaks = 0;
+  var tableRows = 0;
+  var listItems = 0;
+  var headings = 0;
+  var images = 0;
+  var explicitPxHeight = 0.0;
+
+  final heightHintRe = RegExp(
+    r'(?:^|;)\s*(?:min-)?height\s*:\s*(\d{2,4})px',
+    caseSensitive: false,
+  );
+
+  void walk(dom.Node node) {
+    if (node is dom.Text) {
+      final trimmed = node.text.trim();
+      if (trimmed.isNotEmpty) {
+        textChars += trimmed.length;
+      }
+      return;
+    }
+    if (node is dom.Element) {
+      final tag = (node.localName ?? '').toLowerCase();
+      if (tag == 'style') return;
+
+      final style = node.attributes['style'];
+      if (style != null) {
+        for (final match in heightHintRe.allMatches(style)) {
+          final px = double.tryParse(match.group(1) ?? '');
+          if (px != null && px > explicitPxHeight && px <= 1200) {
+            explicitPxHeight = px;
+          }
+        }
+      }
+
+      switch (tag) {
+        case 'p':
+        case 'div':
+        case 'section':
+        case 'article':
+        case 'blockquote':
+        case 'pre':
+        case 'br':
+        case 'hr':
+          blockBreaks++;
+          break;
+        case 'tr':
+          tableRows++;
+          break;
+        case 'li':
+          listItems++;
+          break;
+        case 'h1':
+        case 'h2':
+        case 'h3':
+        case 'h4':
+        case 'h5':
+        case 'h6':
+          headings++;
+          break;
+        case 'img':
+          images++;
+          break;
+      }
+
+      for (final child in node.nodes) {
+        walk(child);
+      }
+    }
+  }
+
+  for (final node in fragment.nodes) {
+    walk(node);
+  }
+
+  // Approximate ~38 characters per wrapped line in a typical mobile chat bubble.
+  final wrappedLines = textChars > 0 ? (textChars / 38.0).ceil() : 0;
+  estimated += wrappedLines * lineHeight;
+  estimated += (blockBreaks.clamp(0, 20)) * (lineHeight * 0.45);
+  estimated += tableRows * (lineHeight * 1.4);
+  estimated += listItems * (lineHeight * 0.6);
+  estimated += headings * (lineHeight * 0.8);
+  estimated += images * 180.0;
+
+  if (explicitPxHeight > 0) {
+    estimated = estimated > (explicitPxHeight + 24.0)
+        ? estimated
+        : (explicitPxHeight + 24.0);
+  }
+
+  return estimated.clamp(60.0, 1200.0);
 }
 
 /// Check if HTML content is complex enough to warrant WebView rendering
@@ -714,25 +670,26 @@ bool isComplexHtml(String html) {
     RegExp(r'height:\s*\d+', caseSensitive: false),
     RegExp(r'<[^>]+style="[^"]{10,}"', caseSensitive: false),
   ];
-  
+
   for (final pattern in complexPatterns) {
     if (pattern.hasMatch(html)) {
       return true;
     }
   }
-  
+
   // Check for multiple nested divs with styles (likely a complex layout)
-  final styledDivCount = RegExp(r'<div[^>]*style="[^"]*"[^>]*>', caseSensitive: false)
-      .allMatches(html)
-      .length;
+  final styledDivCount =
+      RegExp(r'<div[^>]*style="[^"]*"[^>]*>', caseSensitive: false)
+          .allMatches(html)
+          .length;
   if (styledDivCount >= 3) {
     return true;
   }
-  
+
   return false;
 }
 
-/// Decide the Flutter WebView height from a JS content measurement.
+/// Decide the Flutter WebView height from a content measurement.
 /// Always grows to fit content; only shrinks during early layout.
 double? resolveHtmlWebViewHeight({
   required double currentHeight,

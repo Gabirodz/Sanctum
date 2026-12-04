@@ -70,7 +70,7 @@ class _BackgroundRenderer extends StatelessWidget {
         break;
 
       case BackgroundType.image:
-        backgroundWidget = _buildImageBackground();
+        backgroundWidget = _buildImageBackground(context);
         break;
     }
 
@@ -118,17 +118,6 @@ class _BackgroundRenderer extends StatelessWidget {
     final colors = background.gradientColors ?? ['#000000', '#333333'];
     final angle = background.gradientAngle ?? 180;
 
-    // Convert angle to alignment
-    final radians = angle * (3.14159 / 180);
-    final begin = Alignment(
-      -1 * (radians.isNaN ? 0 : (radians / 3.14159).abs() > 1 ? 0 : -1 * (radians / 3.14159).abs()),
-      -1,
-    );
-    final end = Alignment(
-      1 * (radians.isNaN ? 0 : (radians / 3.14159).abs() > 1 ? 0 : 1 * (radians / 3.14159).abs()),
-      1,
-    );
-
     return LinearGradient(
       begin: _angleToAlignment(angle),
       end: _angleToAlignment(angle + 180),
@@ -141,13 +130,6 @@ class _BackgroundRenderer extends StatelessWidget {
     angle = angle % 360;
     if (angle < 0) angle += 360;
 
-    // Convert to radians
-    final radians = angle * (3.14159 / 180);
-
-    // Calculate x and y components
-    final x = (radians - 1.5708).abs() < 0.01 ? 0.0 : -1 * (radians / 3.14159 - 0.5).clamp(-1.0, 1.0);
-    final y = (radians).abs() < 0.01 || (radians - 3.14159).abs() < 0.01 ? 0.0 : -1 * ((radians - 1.5708) / 1.5708).clamp(-1.0, 1.0);
-
     // Simplified angle to alignment mapping
     if (angle >= 0 && angle < 45) return Alignment.topCenter;
     if (angle >= 45 && angle < 90) return Alignment.topRight;
@@ -159,21 +141,42 @@ class _BackgroundRenderer extends StatelessWidget {
     return Alignment.topLeft;
   }
 
-  Widget _buildImageBackground() {
+  Widget _buildImageBackground(BuildContext context) {
+    final alignmentY = ChatBackground.clampImageAlignmentY(
+      background.imageAlignmentY,
+    );
+    final zoom = ChatBackground.clampImageZoom(background.imageZoom);
+    final alignment = switch (background.imageFit) {
+      BackgroundImageFit.cover ||
+      BackgroundImageFit.zoom =>
+        Alignment(0, alignmentY),
+      BackgroundImageFit.contain ||
+      BackgroundImageFit.fill =>
+        Alignment.center,
+    };
+    final boxFit = switch (background.imageFit) {
+      BackgroundImageFit.contain => BoxFit.contain,
+      BackgroundImageFit.cover => BoxFit.cover,
+      BackgroundImageFit.zoom => BoxFit.cover,
+      BackgroundImageFit.fill => BoxFit.fill,
+    };
+
+    Widget? rawImage;
     if (background.imagePath != null && background.imagePath!.isNotEmpty) {
       // Use CharacterBackgroundImage for automatic path resolution
-      return CharacterBackgroundImage(
+      rawImage = CharacterBackgroundImage(
         imagePath: background.imagePath!,
+        fit: boxFit,
+        alignment: alignment,
         errorBuilder: (context, error, stackTrace) {
           return Container(color: Colors.black);
         },
       );
-    }
-
-    if (background.imageUrl != null && background.imageUrl!.isNotEmpty) {
-      return Image.network(
+    } else if (background.imageUrl != null && background.imageUrl!.isNotEmpty) {
+      rawImage = Image.network(
         background.imageUrl!,
-        fit: BoxFit.cover,
+        fit: boxFit,
+        alignment: alignment,
         errorBuilder: (context, error, stackTrace) {
           return Container(color: Colors.black);
         },
@@ -194,7 +197,29 @@ class _BackgroundRenderer extends StatelessWidget {
       );
     }
 
-    return Container(color: Colors.black);
+    if (rawImage == null) {
+      return Container(color: Colors.black);
+    }
+
+    switch (background.imageFit) {
+      case BackgroundImageFit.contain:
+        final letterboxColor = Theme.of(context).scaffoldBackgroundColor;
+        return ColoredBox(
+          color: letterboxColor,
+          child: SizedBox.expand(child: rawImage),
+        );
+      case BackgroundImageFit.cover:
+      case BackgroundImageFit.fill:
+        return SizedBox.expand(child: rawImage);
+      case BackgroundImageFit.zoom:
+        return ClipRect(
+          child: Transform.scale(
+            scale: zoom,
+            alignment: alignment,
+            child: SizedBox.expand(child: rawImage),
+          ),
+        );
+    }
   }
 }
 

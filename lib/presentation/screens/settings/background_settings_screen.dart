@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:ui';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -234,6 +235,11 @@ class _BackgroundSettingsScreenState
 
             const Divider(height: 24),
 
+            // Image Fit / Zoom / Stretch / Vertical Framing
+            _buildImageFramingControls(),
+
+            const Divider(height: 24),
+
             // Background opacity slider
             Row(
               children: [
@@ -292,7 +298,187 @@ class _BackgroundSettingsScreenState
     );
   }
 
+  Widget _buildImageFramingControls() {
+    final imageFit =
+        ref.watch(appSettingsProvider.select((s) => s.backgroundImageFit));
+    final imageZoom =
+        ref.watch(appSettingsProvider.select((s) => s.backgroundImageZoom));
+    final imageAlignmentY = ref
+        .watch(appSettingsProvider.select((s) => s.backgroundImageAlignmentY));
+    final showZoom = imageFit == BackgroundImageFit.zoom;
+    final showFraming = imageFit == BackgroundImageFit.cover ||
+        imageFit == BackgroundImageFit.zoom;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Row(
+          children: [
+            Icon(Icons.aspect_ratio, size: 20),
+            SizedBox(width: 12),
+            Text('Image Sizing'),
+          ],
+        ),
+        const SizedBox(height: 10),
+        SizedBox(
+          width: double.infinity,
+          child: SegmentedButton<BackgroundImageFit>(
+            key: const Key('background-image-fit-selector'),
+            showSelectedIcon: false,
+            segments: const [
+              ButtonSegment<BackgroundImageFit>(
+                value: BackgroundImageFit.contain,
+                label: Text('Fit'),
+              ),
+              ButtonSegment<BackgroundImageFit>(
+                value: BackgroundImageFit.cover,
+                label: Text('Cover'),
+              ),
+              ButtonSegment<BackgroundImageFit>(
+                value: BackgroundImageFit.zoom,
+                label: Text('Zoom'),
+              ),
+              ButtonSegment<BackgroundImageFit>(
+                value: BackgroundImageFit.fill,
+                label: Text('Stretch'),
+              ),
+            ],
+            selected: {imageFit},
+            onSelectionChanged: (selection) {
+              if (selection.isEmpty) return;
+              ref
+                  .read(appSettingsProvider.notifier)
+                  .updateBackgroundImageFit(selection.first);
+            },
+          ),
+        ),
+        const SizedBox(height: 6),
+        Text(
+          _imageFitDescription(imageFit),
+          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: AppTheme.textMuted,
+              ),
+        ),
+        if (showZoom) ...[
+          const SizedBox(height: 16),
+          Row(
+            children: [
+              const Icon(Icons.zoom_in, size: 20),
+              const SizedBox(width: 12),
+              const Text('Zoom'),
+              const Spacer(),
+              Text('${imageZoom.toStringAsFixed(2)}x'),
+            ],
+          ),
+          Slider(
+            key: const Key('background-image-zoom-slider'),
+            value: imageZoom.clamp(
+              ChatBackground.minImageZoom,
+              ChatBackground.maxImageZoom,
+            ),
+            min: ChatBackground.minImageZoom,
+            max: ChatBackground.maxImageZoom,
+            divisions: 30,
+            label: '${imageZoom.toStringAsFixed(2)}x',
+            onChanged: (value) {
+              ref
+                  .read(appSettingsProvider.notifier)
+                  .updateBackgroundImageZoom(value);
+            },
+          ),
+        ],
+        if (showFraming) ...[
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              const Icon(Icons.vertical_align_center, size: 20),
+              const SizedBox(width: 12),
+              const Text('Vertical Framing'),
+              const Spacer(),
+              Text(_verticalFramingLabel(imageAlignmentY)),
+            ],
+          ),
+          Slider(
+            key: const Key('background-image-alignment-slider'),
+            value: imageAlignmentY.clamp(
+              ChatBackground.minImageAlignmentY,
+              ChatBackground.maxImageAlignmentY,
+            ),
+            min: ChatBackground.minImageAlignmentY,
+            max: ChatBackground.maxImageAlignmentY,
+            divisions: 20,
+            label: _verticalFramingLabel(imageAlignmentY),
+            onChanged: (value) {
+              ref
+                  .read(appSettingsProvider.notifier)
+                  .updateBackgroundImageAlignmentY(value);
+            },
+          ),
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 12),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text('Top', style: TextStyle(fontSize: 11, color: AppTheme.textMuted)),
+                Text('Center', style: TextStyle(fontSize: 11, color: AppTheme.textMuted)),
+                Text('Bottom', style: TextStyle(fontSize: 11, color: AppTheme.textMuted)),
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  String _imageFitDescription(BackgroundImageFit fit) {
+    switch (fit) {
+      case BackgroundImageFit.contain:
+        return 'Shows the entire image without cropping (letterboxed).';
+      case BackgroundImageFit.cover:
+        return 'Fills the screen while keeping aspect ratio.';
+      case BackgroundImageFit.zoom:
+        return 'Fills the screen and zooms in around your framing focus.';
+      case BackgroundImageFit.fill:
+        return 'Stretches the image to fill width and height exactly.';
+    }
+  }
+
+  String _verticalFramingLabel(double alignmentY) {
+    if (alignmentY <= -0.75) return 'Top';
+    if (alignmentY >= 0.75) return 'Bottom';
+    if (alignmentY.abs() < 0.08) return 'Center';
+    if (alignmentY < 0) return 'Upper ${(alignmentY.abs() * 100).round()}%';
+    return 'Lower ${(alignmentY * 100).round()}%';
+  }
+
   Widget _buildPreviewSection() {
+    final enableBlur =
+        ref.watch(appSettingsProvider.select((s) => s.enableBackgroundBlur));
+    final backgroundOpacity =
+        ref.watch(appSettingsProvider.select((s) => s.backgroundOpacity));
+    final imageFit =
+        ref.watch(appSettingsProvider.select((s) => s.backgroundImageFit));
+    final imageZoom =
+        ref.watch(appSettingsProvider.select((s) => s.backgroundImageZoom));
+    final imageAlignmentY = ref
+        .watch(appSettingsProvider.select((s) => s.backgroundImageAlignmentY));
+    final appearance =
+        ref.watch(appSettingsProvider.select((s) => s.chatAppearance));
+
+    final previewBackground = _currentBackground.type == BackgroundType.image
+        ? _currentBackground.copyWith(
+            opacity: backgroundOpacity,
+            blur: enableBlur,
+            blurAmount: 10.0,
+            imageFit: imageFit,
+            imageZoom: imageZoom,
+            imageAlignmentY: imageAlignmentY,
+          )
+        : _currentBackground;
+    final previewBubbleOpacity = appearance.removeBubbleTransparency
+        ? 1.0
+        : _currentBackground.bubbleOpacity;
+
     return Card(
       clipBehavior: Clip.antiAlias,
       child: SizedBox(
@@ -300,8 +486,8 @@ class _BackgroundSettingsScreenState
         child: Stack(
           fit: StackFit.expand,
           children: [
-            if (_currentBackground.type != BackgroundType.none)
-              _BackgroundPreviewFull(background: _currentBackground)
+            if (previewBackground.type != BackgroundType.none)
+              _BackgroundPreviewFull(background: previewBackground)
             else
               Container(
                 color: AppTheme.darkBackground,
@@ -332,13 +518,17 @@ class _BackgroundSettingsScreenState
                     padding:
                         const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                     decoration: BoxDecoration(
-                      color: AppTheme.darkCard
-                          .withValues(alpha: _currentBackground.bubbleOpacity),
+                      color: (appearance.assistantBubbleColorValue ??
+                              Theme.of(context).cardColor)
+                          .withValues(alpha: previewBubbleOpacity),
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: Text(
                       AppLocalizations.of(context).sampleMessage1,
-                      style: const TextStyle(color: AppTheme.textPrimary),
+                      style: TextStyle(
+                        color: appearance.assistantTextColorValue ??
+                            Theme.of(context).colorScheme.onSurface,
+                      ),
                     ),
                   ),
                   const SizedBox(height: 8),
@@ -348,13 +538,16 @@ class _BackgroundSettingsScreenState
                       padding: const EdgeInsets.symmetric(
                           horizontal: 12, vertical: 8),
                       decoration: BoxDecoration(
-                        color: AppTheme.accentColor.withValues(
-                            alpha: _currentBackground.bubbleOpacity),
+                        color: (appearance.userBubbleColorValue ??
+                                Theme.of(context).colorScheme.secondary)
+                            .withValues(alpha: previewBubbleOpacity),
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: Text(
                         AppLocalizations.of(context).sampleMessage2,
-                        style: const TextStyle(color: Colors.white),
+                        style: TextStyle(
+                          color: appearance.userTextColorValue ?? Colors.white,
+                        ),
                       ),
                     ),
                   ),
@@ -448,11 +641,18 @@ class _BackgroundSettingsScreenState
   }
 
   Widget _buildAdjustments() {
+    final showCharacterImageFraming = widget.characterId != null &&
+        _currentBackground.type == BackgroundType.image;
+
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
           children: [
+            if (showCharacterImageFraming) ...[
+              _buildImageFramingControls(),
+              const Divider(height: 24),
+            ],
             // Bubble opacity slider
             Row(
               children: [
@@ -571,16 +771,16 @@ class _BackgroundSettingsScreenState
   }
 
   void _applyGalleryImage(_GalleryImage image) {
-    final enableBlur =
-        ref.read(appSettingsProvider.select((s) => s.enableBackgroundBlur));
-    final opacity =
-        ref.read(appSettingsProvider.select((s) => s.backgroundOpacity));
+    final settings = ref.read(appSettingsProvider);
     _saveBackground(ChatBackground.imagePath(
       image.path,
-      opacity: opacity,
-      blur: enableBlur,
+      opacity: settings.backgroundOpacity,
+      blur: settings.enableBackgroundBlur,
       blurAmount: 10.0,
       bubbleOpacity: _currentBackground.bubbleOpacity,
+      imageFit: settings.backgroundImageFit,
+      imageZoom: settings.backgroundImageZoom,
+      imageAlignmentY: settings.backgroundImageAlignmentY,
     ));
   }
 
@@ -733,17 +933,17 @@ class _BackgroundSettingsScreenState
           await _loadGallery();
 
           // Get global settings
-          final enableBlur = ref
-              .read(appSettingsProvider.select((s) => s.enableBackgroundBlur));
-          final opacity =
-              ref.read(appSettingsProvider.select((s) => s.backgroundOpacity));
+          final settings = ref.read(appSettingsProvider);
 
           await _saveBackground(ChatBackground.imagePath(
             destPath,
-            opacity: opacity,
-            blur: enableBlur,
+            opacity: settings.backgroundOpacity,
+            blur: settings.enableBackgroundBlur,
             blurAmount: 10.0,
             bubbleOpacity: _currentBackground.bubbleOpacity,
+            imageFit: settings.backgroundImageFit,
+            imageZoom: settings.backgroundImageZoom,
+            imageAlignmentY: settings.backgroundImageAlignmentY,
           ));
         }
       }
@@ -789,17 +989,17 @@ class _BackgroundSettingsScreenState
               final url = controller.text.trim();
               if (url.isNotEmpty) {
                 // Get global settings
-                final enableBlur = ref.read(
-                    appSettingsProvider.select((s) => s.enableBackgroundBlur));
-                final opacity = ref.read(
-                    appSettingsProvider.select((s) => s.backgroundOpacity));
+                final settings = ref.read(appSettingsProvider);
 
                 _saveBackground(ChatBackground.imageUrl(
                   url,
-                  opacity: opacity,
-                  blur: enableBlur,
+                  opacity: settings.backgroundOpacity,
+                  blur: settings.enableBackgroundBlur,
                   blurAmount: 10.0,
                   bubbleOpacity: _currentBackground.bubbleOpacity,
+                  imageFit: settings.backgroundImageFit,
+                  imageZoom: settings.backgroundImageZoom,
+                  imageAlignmentY: settings.backgroundImageAlignmentY,
                 ));
                 Navigator.pop(context);
               }
@@ -852,27 +1052,86 @@ class _BackgroundPreviewFull extends StatelessWidget {
         );
 
       case BackgroundType.image:
+        final alignmentY =
+            ChatBackground.clampImageAlignmentY(background.imageAlignmentY);
+        final zoom = ChatBackground.clampImageZoom(background.imageZoom);
+        final alignment = switch (background.imageFit) {
+          BackgroundImageFit.cover ||
+          BackgroundImageFit.zoom =>
+            Alignment(0, alignmentY),
+          BackgroundImageFit.contain ||
+          BackgroundImageFit.fill =>
+            Alignment.center,
+        };
+        final boxFit = switch (background.imageFit) {
+          BackgroundImageFit.contain => BoxFit.contain,
+          BackgroundImageFit.cover => BoxFit.cover,
+          BackgroundImageFit.zoom => BoxFit.cover,
+          BackgroundImageFit.fill => BoxFit.fill,
+        };
+
+        Widget? rawImage;
         if (background.imagePath != null) {
-          return Opacity(
-            opacity: background.opacity,
-            child: Image.file(
-              File(background.imagePath!),
-              fit: BoxFit.cover,
-              errorBuilder: (_, __, ___) => Container(color: Colors.grey[800]),
-            ),
+          rawImage = Image.file(
+            File(background.imagePath!),
+            fit: boxFit,
+            alignment: alignment,
+            errorBuilder: (_, __, ___) => Container(color: Colors.grey[800]),
+          );
+        } else if (background.imageUrl != null) {
+          rawImage = Image.network(
+            background.imageUrl!,
+            fit: boxFit,
+            alignment: alignment,
+            errorBuilder: (_, __, ___) => Container(color: Colors.grey[800]),
           );
         }
-        if (background.imageUrl != null) {
-          return Opacity(
-            opacity: background.opacity,
-            child: Image.network(
-              background.imageUrl!,
-              fit: BoxFit.cover,
-              errorBuilder: (_, __, ___) => Container(color: Colors.grey[800]),
-            ),
+        if (rawImage == null) {
+          return Container(color: Colors.grey[800]);
+        }
+
+        Widget framed;
+        switch (background.imageFit) {
+          case BackgroundImageFit.contain:
+            framed = ColoredBox(
+              color: Theme.of(context).scaffoldBackgroundColor,
+              child: SizedBox.expand(child: rawImage),
+            );
+            break;
+          case BackgroundImageFit.cover:
+          case BackgroundImageFit.fill:
+            framed = SizedBox.expand(child: rawImage);
+            break;
+          case BackgroundImageFit.zoom:
+            framed = ClipRect(
+              child: Transform.scale(
+                scale: zoom,
+                alignment: alignment,
+                child: SizedBox.expand(child: rawImage),
+              ),
+            );
+            break;
+        }
+
+        if (background.opacity < 1.0) {
+          framed = Opacity(opacity: background.opacity, child: framed);
+        }
+        if (background.blur && background.blurAmount > 0) {
+          framed = Stack(
+            fit: StackFit.expand,
+            children: [
+              framed,
+              BackdropFilter(
+                filter: ImageFilter.blur(
+                  sigmaX: background.blurAmount,
+                  sigmaY: background.blurAmount,
+                ),
+                child: Container(color: Colors.transparent),
+              ),
+            ],
           );
         }
-        return Container(color: Colors.grey[800]);
+        return framed;
     }
   }
 

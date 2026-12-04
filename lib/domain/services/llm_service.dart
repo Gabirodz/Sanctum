@@ -4,10 +4,13 @@ import 'dart:developer' as developer;
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:native_tavern/domain/models/tool_calling.dart';
+import 'package:native_tavern/domain/models/venice_e2ee.dart';
 import 'package:native_tavern/domain/services/ai_data_sharing_consent_service.dart';
 import 'package:native_tavern/domain/services/context_window_service.dart';
 import 'package:native_tavern/domain/services/external_call_audit_service.dart';
 import 'package:native_tavern/domain/services/tool_calling/tool_calling_adapter.dart';
+import 'package:native_tavern/domain/services/venice/venice_e2ee_crypto.dart';
+import 'package:native_tavern/domain/services/venice/venice_tee_service.dart';
 
 /// LLM Provider enum
 enum LLMProvider {
@@ -24,6 +27,7 @@ enum LLMProvider {
   moonshot,
   zai,
   miniMax,
+  venice,
 }
 
 /// LLM Response with content and optional reasoning/thinking
@@ -340,6 +344,13 @@ class LLMConfig {
   /// configurations saved before this option existed.
   final Set<String> disabledParameters;
 
+  // Venice AI E2EE & TEE verification settings
+  final bool veniceE2eeEnabled;
+  final bool veniceStrictE2ee;
+  final bool veniceAutoVerifySignatures;
+  final bool veniceRequireE2ee;
+  final bool veniceFoldAssistantHistory;
+
   const LLMConfig({
     required this.provider,
     required this.model,
@@ -373,6 +384,11 @@ class LLMConfig {
     this.mergeConsecutiveRoles = false,
     this.openRouterProvider = '',
     this.disabledParameters = const <String>{},
+    this.veniceE2eeEnabled = true,
+    this.veniceStrictE2ee = true,
+    this.veniceAutoVerifySignatures = true,
+    this.veniceRequireE2ee = true,
+    this.veniceFoldAssistantHistory = true,
   });
 
   /// Whether [key] should be written into the provider request body.
@@ -409,6 +425,11 @@ class LLMConfig {
     bool? mergeConsecutiveRoles,
     String? openRouterProvider,
     Set<String>? disabledParameters,
+    bool? veniceE2eeEnabled,
+    bool? veniceStrictE2ee,
+    bool? veniceAutoVerifySignatures,
+    bool? veniceRequireE2ee,
+    bool? veniceFoldAssistantHistory,
   }) {
     return LLMConfig(
       provider: provider ?? this.provider,
@@ -444,6 +465,13 @@ class LLMConfig {
           mergeConsecutiveRoles ?? this.mergeConsecutiveRoles,
       openRouterProvider: openRouterProvider ?? this.openRouterProvider,
       disabledParameters: disabledParameters ?? this.disabledParameters,
+      veniceE2eeEnabled: veniceE2eeEnabled ?? this.veniceE2eeEnabled,
+      veniceStrictE2ee: veniceStrictE2ee ?? this.veniceStrictE2ee,
+      veniceAutoVerifySignatures:
+          veniceAutoVerifySignatures ?? this.veniceAutoVerifySignatures,
+      veniceRequireE2ee: veniceRequireE2ee ?? this.veniceRequireE2ee,
+      veniceFoldAssistantHistory:
+          veniceFoldAssistantHistory ?? this.veniceFoldAssistantHistory,
     );
   }
 
@@ -478,6 +506,11 @@ class LLMConfig {
         'mergeConsecutiveRoles': mergeConsecutiveRoles,
         'openRouterProvider': openRouterProvider,
         'disabledParameters': disabledParameters.toList(),
+        'veniceE2eeEnabled': veniceE2eeEnabled,
+        'veniceStrictE2ee': veniceStrictE2ee,
+        'veniceAutoVerifySignatures': veniceAutoVerifySignatures,
+        'veniceRequireE2ee': veniceRequireE2ee,
+        'veniceFoldAssistantHistory': veniceFoldAssistantHistory,
       };
 
   factory LLMConfig.fromJson(Map<String, dynamic> json) => LLMConfig(
@@ -522,6 +555,13 @@ class LLMConfig {
                 ?.whereType<String>()
                 .toSet() ??
             const <String>{},
+        veniceE2eeEnabled: json['veniceE2eeEnabled'] as bool? ?? true,
+        veniceStrictE2ee: json['veniceStrictE2ee'] as bool? ?? true,
+        veniceAutoVerifySignatures:
+            json['veniceAutoVerifySignatures'] as bool? ?? true,
+        veniceRequireE2ee: json['veniceRequireE2ee'] as bool? ?? true,
+        veniceFoldAssistantHistory:
+            json['veniceFoldAssistantHistory'] as bool? ?? true,
       );
 }
 
@@ -530,22 +570,466 @@ class LLMService {
   final Dio _dio;
   final ContextWindowService _contextWindowService = ContextWindowService();
 
+  /// Live cryptographic & attestation state for Venice AI connections.
+  final ValueNotifier<VeniceConnectionSecurityState> veniceSecurityState =
+      ValueNotifier<VeniceConnectionSecurityState>(
+    VeniceConnectionSecurityState.initial(),
+  );
+
+  /// Reactive cache of Venice model capabilities fetched from `GET /models`.
+  final ValueNotifier<Map<String, VeniceModelCapabilities>>
+      veniceModelCapabilitiesNotifier =
+      ValueNotifier<Map<String, VeniceModelCapabilities>>(
+    const <String, VeniceModelCapabilities>{},
+  );
+
+  final Map<String, VeniceModelCapabilities> _veniceModelCapabilities =
+      <String, VeniceModelCapabilities>{};
+  String? _veniceCapabilitiesBaseUrl;
+  final Map<String, VeniceAttestationResult> _veniceAttestationCache =
+      <String, VeniceAttestationResult>{};
+  static const Duration _veniceAttestationTtl = Duration(minutes: 5);
+
+  /// Optional test hook for overriding trusted Intel SGX Root CA fingerprints
+  /// or verification timestamp. Production always defaults to `null` (Intel
+  /// SGX Root CA + wall-clock UTC time).
+  final Set<String>? _veniceTrustedRootFingerprints;
+  final DateTime? Function()? _veniceVerificationClock;
+
+  String? _lastVeniceCompletionId;
+  String? _lastVeniceModelId;
+  String? _lastVeniceResponseContent;
+  String? _lastVeniceSigningAddress;
+
+  Map<String, VeniceModelCapabilities> get veniceModelCapabilities =>
+      Map<String, VeniceModelCapabilities>.unmodifiable(
+        _veniceModelCapabilities,
+      );
+
   LLMService({
     Dio? dio,
     ExternalCallAuditRepository auditRepository =
         const NoopExternalCallAuditRepository(),
     AiDataSharingConsentRepository consentRepository =
         const AllowAllAiDataSharingConsentRepository(),
-  }) : _dio = dio ?? Dio() {
+    Set<String>? veniceTrustedRootFingerprints,
+    DateTime? Function()? veniceVerificationClock,
+  })  : _dio = dio ?? Dio(),
+        _veniceTrustedRootFingerprints = veniceTrustedRootFingerprints,
+        _veniceVerificationClock = veniceVerificationClock {
     _dio.interceptors.add(ExternalCallAuditInterceptor(
       repository: auditRepository,
       capabilityId: 'llm',
-      classifyData: (request) => metadataForGet(
-        request,
-        const {ExternalDataType.prompt, ExternalDataType.chatText},
-      ),
+      classifyData: (request) {
+        if (request.uri.host.toLowerCase() == 'nras.attestation.nvidia.com') {
+          return const {ExternalDataType.metadata};
+        }
+        return metadataForGet(
+          request,
+          const {ExternalDataType.prompt, ExternalDataType.chatText},
+        );
+      },
       consentRepository: consentRepository,
     ));
+  }
+
+  String _normalizeBaseUrl(String apiUrl) {
+    return apiUrl.trim().replaceAll(RegExp(r'/+$'), '');
+  }
+
+  String _veniceAttestationCacheKey(String apiUrl, String model) {
+    return '${_normalizeBaseUrl(apiUrl)}|$model';
+  }
+
+  /// Clears cached Venice TEE attestations and last-completion signing state.
+  /// When [resetSecurityState] is true, also resets [veniceSecurityState] to
+  /// inactive so stale security badges never persist across config changes.
+  void clearVeniceAttestationCache({bool resetSecurityState = false}) {
+    _veniceAttestationCache.clear();
+    _lastVeniceCompletionId = null;
+    _lastVeniceModelId = null;
+    _lastVeniceResponseContent = null;
+    _lastVeniceSigningAddress = null;
+    if (resetSecurityState) {
+      veniceSecurityState.value = VeniceConnectionSecurityState.initial();
+    }
+  }
+
+  /// Resets the live Venice security badge state to inactive.
+  void resetVeniceSecurityState() {
+    veniceSecurityState.value = VeniceConnectionSecurityState.initial();
+  }
+
+  VeniceModelCapabilities? _cachedVeniceCapability(LLMConfig config) {
+    final baseUrl = _normalizeBaseUrl(config.apiUrl);
+    if (_veniceCapabilitiesBaseUrl != baseUrl) {
+      return null;
+    }
+    return _veniceModelCapabilities[config.model];
+  }
+
+  VeniceSecurityStatus _statusForVeniceAttestation(
+    VeniceAttestationResult attestation, {
+    required bool isE2eeTarget,
+  }) {
+    if (!attestation.policyPassed) {
+      return VeniceSecurityStatus.failed;
+    }
+    if (!isE2eeTarget) {
+      return VeniceSecurityStatus.teeOnlyPlaintext;
+    }
+    return attestation.trustLevel ==
+            VeniceAttestationTrustLevel.locallyVerifiedChain
+        ? VeniceSecurityStatus.e2eeVerified
+        : VeniceSecurityStatus.e2eeActive;
+  }
+
+  /// Fetches and caches Venice model capabilities from `GET /models`.
+  Future<List<VeniceModelCapabilities>> fetchVeniceModelCapabilities(
+    LLMConfig config,
+  ) async {
+    final baseUrl = _normalizeBaseUrl(config.apiUrl);
+    final models = await VeniceTeeService.fetchModelCapabilities(
+      _dio,
+      apiUrl: config.apiUrl,
+      apiKey: config.apiKey,
+    );
+    if (_veniceCapabilitiesBaseUrl != baseUrl) {
+      _veniceModelCapabilities.clear();
+      _veniceCapabilitiesBaseUrl = baseUrl;
+    }
+    for (final cap in models) {
+      _veniceModelCapabilities[cap.id] = cap;
+    }
+    veniceModelCapabilitiesNotifier.value =
+        Map<String, VeniceModelCapabilities>.unmodifiable(
+      _veniceModelCapabilities,
+    );
+    final activeCap = _veniceModelCapabilities[config.model];
+    if (activeCap != null &&
+        (veniceSecurityState.value.modelId == null ||
+            veniceSecurityState.value.modelId == config.model)) {
+      veniceSecurityState.value = veniceSecurityState.value.copyWith(
+        modelId: config.model,
+        modelCapabilities: activeCap,
+        updatedAt: DateTime.now().toUtc(),
+      );
+    }
+    return models;
+  }
+
+  /// Fetches a fresh 32-byte client-nonce TEE attestation for [config.model],
+  /// verifies it locally, updates [veniceSecurityState], and caches passing
+  /// attestations keyed by `(baseUrl, model)`.
+  Future<VeniceAttestationResult> verifyVeniceEnclave(LLMConfig config) async {
+    final cacheKey = _veniceAttestationCacheKey(config.apiUrl, config.model);
+    final cap = _cachedVeniceCapability(config);
+    final isE2eeTarget = config.veniceRequireE2ee ||
+        (config.veniceE2eeEnabled &&
+            (cap?.supportsE2EE == true ||
+                config.model.toLowerCase().contains('e2ee')));
+    final modelChanged = veniceSecurityState.value.modelId != null &&
+        veniceSecurityState.value.modelId != config.model;
+    veniceSecurityState.value = veniceSecurityState.value.copyWith(
+      status: VeniceSecurityStatus.verifying,
+      modelId: config.model,
+      modelCapabilities: cap,
+      clearModelCapabilities: cap == null && modelChanged,
+      signatureStatus: VeniceSignatureStatus.none,
+      clearLastSignatureVerification: true,
+      clearErrorMessage: true,
+      updatedAt: DateTime.now().toUtc(),
+    );
+
+    try {
+      final rawAttestation = await VeniceTeeService.fetchAndVerifyAttestation(
+        _dio,
+        apiUrl: config.apiUrl,
+        apiKey: config.apiKey,
+        modelId: config.model,
+        trustedRootFingerprints: _veniceTrustedRootFingerprints,
+        verificationTime: _veniceVerificationClock?.call(),
+      );
+      final VeniceAttestationResult attestation;
+      if (isE2eeTarget) {
+        attestation = rawAttestation;
+      } else {
+        final teeEval = VeniceTeeService.evaluateTeeAttestationPolicy(
+          rawAttestation,
+          config.model,
+          trustedRootFingerprints: _veniceTrustedRootFingerprints,
+          verificationTime: _veniceVerificationClock?.call(),
+        );
+        attestation = rawAttestation.copyWith(
+          nonceBoundLocally: teeEval.nonceBoundLocally,
+          nonceBindingMethod: teeEval.nonceBindingMethod,
+          tdxQuoteSignatureVerified: teeEval.tdxQuoteSignatureVerified,
+          qeReportBindingVerified: teeEval.qeReportBindingVerified,
+          pckCertChainVerified: teeEval.pckCertChainVerified,
+          trustLevel: teeEval.trustLevel,
+          policyPassed: teeEval.passed,
+          policyFailures: teeEval.failures,
+        );
+      }
+
+      if (attestation.policyPassed) {
+        _veniceAttestationCache[cacheKey] = attestation;
+        final signingAddress = attestation.signingKey != null
+            ? VeniceE2eeCrypto.deriveSigningAddressFromKey(
+                attestation.signingKey!,
+              )
+            : attestation.signingAddress;
+        if (signingAddress != null) {
+          _lastVeniceSigningAddress = signingAddress;
+        }
+        veniceSecurityState.value = veniceSecurityState.value.copyWith(
+          status: _statusForVeniceAttestation(
+            attestation,
+            isE2eeTarget: isE2eeTarget,
+          ),
+          modelId: config.model,
+          modelCapabilities: cap,
+          attestation: attestation,
+          clearNrasResult: true,
+          clearErrorMessage: true,
+          updatedAt: DateTime.now().toUtc(),
+        );
+      } else {
+        _veniceAttestationCache.remove(cacheKey);
+        final reason = attestation.policyFailures.isNotEmpty
+            ? attestation.policyFailures.join(' ')
+            : 'Venice TEE attestation verification failed.';
+        veniceSecurityState.value = veniceSecurityState.value.copyWith(
+          status: VeniceSecurityStatus.failed,
+          modelId: config.model,
+          modelCapabilities: cap,
+          attestation: attestation,
+          clearNrasResult: true,
+          errorMessage: reason,
+          updatedAt: DateTime.now().toUtc(),
+        );
+      }
+      return attestation;
+    } catch (e) {
+      _veniceAttestationCache.remove(cacheKey);
+      veniceSecurityState.value = veniceSecurityState.value.copyWith(
+        status: VeniceSecurityStatus.failed,
+        modelId: config.model,
+        modelCapabilities: cap,
+        errorMessage: 'Enclave attestation request failed: $e',
+        updatedAt: DateTime.now().toUtc(),
+      );
+      rethrow;
+    }
+  }
+
+  /// Fetches `/tee/signature` for the last Venice completion ID and verifies
+  /// its EIP-191 signature against the locally attested enclave signing key.
+  Future<VeniceSignatureVerificationResult> verifyLastVeniceSignature(
+    LLMConfig config,
+  ) async {
+    final now = DateTime.now().toUtc();
+    final requestId =
+        _lastVeniceCompletionId ?? veniceSecurityState.value.lastRequestId;
+    final modelId = _lastVeniceModelId ??
+        veniceSecurityState.value.modelId ??
+        config.model;
+    final attestation = veniceSecurityState.value.attestation;
+    // Always bind to the locally attested enclave signing key (never trusting
+    // an arbitrary address returned by /tee/signature).
+    final signingAddress = (attestation?.signingKey != null
+            ? VeniceE2eeCrypto.deriveSigningAddressFromKey(
+                attestation!.signingKey!,
+              )
+            : null) ??
+        _lastVeniceSigningAddress ??
+        attestation?.signingAddress;
+
+    if (requestId == null ||
+        requestId.isEmpty ||
+        signingAddress == null ||
+        signingAddress.isEmpty ||
+        _lastVeniceResponseContent == null) {
+      final missingResult = VeniceSignatureVerificationResult(
+        requestId: requestId ?? '',
+        verified: false,
+        status: VeniceSignatureStatus.error,
+        expectedAddress: signingAddress,
+        error:
+            'No recent Venice completion or attested signing address available to verify.',
+        verifiedAt: now,
+      );
+      veniceSecurityState.value = veniceSecurityState.value.copyWith(
+        lastSignatureVerification: missingResult,
+        signatureStatus: VeniceSignatureStatus.error,
+        errorMessage: missingResult.error,
+        updatedAt: now,
+      );
+      return missingResult;
+    }
+
+    final result = await VeniceTeeService.verifyCompletionSignature(
+      _dio,
+      apiUrl: config.apiUrl,
+      apiKey: config.apiKey,
+      modelId: modelId,
+      requestId: requestId,
+      expectedSigningAddress: signingAddress,
+      expectedContent: _lastVeniceResponseContent!,
+    );
+
+    if (result.status == VeniceSignatureStatus.verified) {
+      final restoredStatus = attestation != null
+          ? _statusForVeniceAttestation(attestation, isE2eeTarget: true)
+          : veniceSecurityState.value.status;
+      veniceSecurityState.value = veniceSecurityState.value.copyWith(
+        status: restoredStatus,
+        lastSignatureVerification: result,
+        signatureStatus: VeniceSignatureStatus.verified,
+        clearErrorMessage: true,
+        updatedAt: DateTime.now().toUtc(),
+      );
+    } else if (result.status == VeniceSignatureStatus.failed) {
+      veniceSecurityState.value = veniceSecurityState.value.copyWith(
+        status: VeniceSecurityStatus.failed,
+        lastSignatureVerification: result,
+        signatureStatus: VeniceSignatureStatus.failed,
+        errorMessage: result.error ??
+            'Venice response signature failed verification against attested enclave key.',
+        updatedAt: DateTime.now().toUtc(),
+      );
+    } else {
+      veniceSecurityState.value = veniceSecurityState.value.copyWith(
+        lastSignatureVerification: result,
+        signatureStatus: VeniceSignatureStatus.error,
+        errorMessage: result.error,
+        updatedAt: DateTime.now().toUtc(),
+      );
+    }
+    return result;
+  }
+
+  /// Submits the attested NVIDIA GPU evidence directly to NVIDIA NRAS v3,
+  /// verifies the NRAS JWT signature against NVIDIA's JWKS, and binds
+  /// `eat_nonce` to the client's attestation nonce.
+  Future<NvidiaNrasVerificationResult> verifyVeniceNvidiaNras({
+    String jwksUrl = VeniceTeeService.nrasJwksUrl,
+    DateTime? verificationTime,
+  }) async {
+    final now = DateTime.now().toUtc();
+    final attestation = veniceSecurityState.value.attestation;
+    final nvidiaPayload = attestation?.nvidiaPayload;
+    final clientNonce = attestation?.clientNonce ?? '';
+    if (nvidiaPayload == null || clientNonce.isEmpty) {
+      final missingResult = NvidiaNrasVerificationResult(
+        verified: false,
+        error: nvidiaPayload == null
+            ? 'No NVIDIA GPU attestation payload available. Verify enclave attestation first.'
+            : 'Missing client attestation nonce for NVIDIA NRAS verification.',
+        checkedAt: now,
+      );
+      veniceSecurityState.value = veniceSecurityState.value.copyWith(
+        nrasResult: missingResult,
+        updatedAt: now,
+      );
+      return missingResult;
+    }
+
+    final result = await VeniceTeeService.verifyNvidiaNras(
+      _dio,
+      nvidiaPayload,
+      clientNonce: clientNonce,
+      jwksUrl: jwksUrl,
+      verificationTime: verificationTime ?? _veniceVerificationClock?.call(),
+    );
+    veniceSecurityState.value = veniceSecurityState.value.copyWith(
+      nrasResult: result,
+      updatedAt: DateTime.now().toUtc(),
+    );
+    return result;
+  }
+
+  bool _isVeniceE2eeModel(LLMConfig config) {
+    if (config.provider != LLMProvider.venice) {
+      return false;
+    }
+    // Fail closed against silent plaintext fallback whenever E2EE is required.
+    if (config.veniceRequireE2ee) {
+      return true;
+    }
+    if (!config.veniceE2eeEnabled) {
+      return false;
+    }
+    final cap = _cachedVeniceCapability(config);
+    if (cap != null && cap.supportsE2EE) {
+      return true;
+    }
+    final lowerModel = config.model.toLowerCase();
+    return lowerModel.startsWith('e2ee-') || lowerModel.contains('e2ee');
+  }
+
+  String _stripTrailingSlashes(String url) {
+    return _normalizeBaseUrl(url);
+  }
+
+  void _setVeniceFailedState({
+    required String modelId,
+    VeniceModelCapabilities? modelCapabilities,
+    VeniceAttestationResult? attestation,
+    VeniceSignatureStatus? signatureStatus,
+    required String errorMessage,
+  }) {
+    veniceSecurityState.value = veniceSecurityState.value.copyWith(
+      status: VeniceSecurityStatus.failed,
+      modelId: modelId,
+      modelCapabilities: modelCapabilities,
+      attestation: attestation,
+      signatureStatus: signatureStatus,
+      errorMessage: errorMessage,
+      updatedAt: DateTime.now().toUtc(),
+    );
+  }
+
+  void _applyVeniceNonE2eeConfig(
+    Map<String, dynamic> requestData,
+    LLMConfig config,
+  ) {
+    if (config.provider != LLMProvider.venice) return;
+    final cap = _cachedVeniceCapability(config);
+    final isE2eeCapable = cap?.supportsE2EE == true ||
+        config.model.toLowerCase().contains('e2ee');
+    if (!config.veniceE2eeEnabled && isE2eeCapable) {
+      requestData['venice_parameters'] = <String, dynamic>{
+        'enable_e2ee': false,
+      };
+      veniceSecurityState.value = veniceSecurityState.value.copyWith(
+        status: VeniceSecurityStatus.teeOnlyPlaintext,
+        modelId: config.model,
+        modelCapabilities: cap,
+        hasPlaintextAssistantHistory: false,
+        clearErrorMessage: true,
+        updatedAt: DateTime.now().toUtc(),
+      );
+    } else if (cap?.supportsTeeAttestation == true ||
+        config.model.toLowerCase().contains('tee')) {
+      veniceSecurityState.value = veniceSecurityState.value.copyWith(
+        status: VeniceSecurityStatus.teeOnlyPlaintext,
+        modelId: config.model,
+        modelCapabilities: cap,
+        hasPlaintextAssistantHistory: false,
+        clearErrorMessage: true,
+        updatedAt: DateTime.now().toUtc(),
+      );
+    } else {
+      veniceSecurityState.value = veniceSecurityState.value.copyWith(
+        status: VeniceSecurityStatus.standardTls,
+        modelId: config.model,
+        modelCapabilities: cap,
+        hasPlaintextAssistantHistory: false,
+        clearErrorMessage: true,
+        updatedAt: DateTime.now().toUtc(),
+      );
+    }
   }
 
   /// Token for the in-flight request so cancellation actually aborts the
@@ -638,7 +1122,8 @@ class LLMService {
       LLMProvider.siliconFlow ||
       LLMProvider.moonshot ||
       LLMProvider.zai ||
-      LLMProvider.miniMax =>
+      LLMProvider.miniMax ||
+      LLMProvider.venice =>
         _generateOpenAiToolTurn(
           fittedBase,
           continuationMessages,
@@ -664,6 +1149,12 @@ class LLMService {
     ToolCallingAdapter adapter,
     ToolCancellationToken cancellationToken,
   ) async {
+    if (_isVeniceE2eeModel(config)) {
+      throw const ToolProtocolException(
+        'e2ee_tools_disabled',
+        'Native tool calling is disabled in Venice E2EE mode because tool definitions are sent unencrypted.',
+      );
+    }
     final endpoint = '${config.apiUrl}/chat/completions';
     final baseRequest = <String, dynamic>{
       'model': config.model,
@@ -675,6 +1166,7 @@ class LLMService {
       ..._openAiOptionalParameters(config),
     };
     _applyOpenRouterRouting(baseRequest, config);
+    _applyVeniceNonE2eeConfig(baseRequest, config);
     if (config.provider != LLMProvider.openai) {
       baseRequest.addAll(_openAiExtendedParameters(config));
     }
@@ -1172,9 +1664,13 @@ class LLMService {
 
   /// Log request details
   void _logRequest(
-      String endpoint, Map<String, dynamic> data, LLMConfig config) {
+    String endpoint,
+    Map<String, dynamic> data,
+    LLMConfig config, {
+    bool isE2ee = false,
+  }) {
     _log('═══════════════════════════════════════════════════════════════');
-    _log('📤 REQUEST to ${config.provider.name}');
+    _log('📤 REQUEST to ${config.provider.name}${isE2ee ? ' [E2EE]' : ''}');
     _log('───────────────────────────────────────────────────────────────');
     _log('Endpoint: $endpoint');
     _log('Model: ${config.model}');
@@ -1184,7 +1680,7 @@ class LLMService {
     _log('Top K: ${config.topK}');
     _log('Frequency Penalty: ${config.frequencyPenalty}');
     _log('Presence Penalty: ${config.presencePenalty}');
-    _log('Stream: ${config.streamEnabled}');
+    _log('Stream: ${isE2ee ? true : config.streamEnabled}');
     _log('───────────────────────────────────────────────────────────────');
 
     // Log messages
@@ -1196,7 +1692,10 @@ class LLMService {
         final role = msg['role'] as String? ?? 'unknown';
         final contentValue = msg['content'];
         String preview;
-        if (contentValue is String) {
+        if (isE2ee) {
+          final charCount = contentValue is String ? contentValue.length : 0;
+          preview = '[E2EE encrypted: $charCount chars]';
+        } else if (contentValue is String) {
           preview = contentValue.length > 200
               ? '${contentValue.substring(0, 200)}...'
               : contentValue;
@@ -1394,6 +1893,7 @@ class LLMService {
       case LLMProvider.moonshot:
       case LLMProvider.zai:
       case LLMProvider.miniMax:
+      case LLMProvider.venice:
       case LLMProvider.openAICompatible:
       case LLMProvider.openai:
         return _generateOpenAIWithReasoning(messages, config);
@@ -1487,6 +1987,7 @@ class LLMService {
       case LLMProvider.moonshot:
       case LLMProvider.zai:
       case LLMProvider.miniMax:
+      case LLMProvider.venice:
       case LLMProvider.openAICompatible:
       case LLMProvider.openai:
         return _streamOpenAIWithReasoning(messages, config);
@@ -1507,11 +2008,101 @@ class LLMService {
   /// Returns a success message or throws an exception with error details
   Future<String> testConnection(LLMConfig config) async {
     _log('Testing connection to ${config.provider.name} at ${config.apiUrl}');
-    _log(
-        'API Key: ${config.apiKey.isEmpty ? "(empty)" : "${config.apiKey.substring(0, 8)}..."}');
+    final maskedKey = config.apiKey.isEmpty
+        ? '(empty)'
+        : config.apiKey.length >= 8
+            ? '${config.apiKey.substring(0, 8)}...'
+            : '***';
+    _log('API Key: $maskedKey');
 
     try {
       switch (config.provider) {
+        case LLMProvider.venice:
+          if (config.apiKey.isEmpty) {
+            _log('Error: API key is empty');
+            throw Exception('API key is required');
+          }
+          _log('Sending GET request to ${config.apiUrl}/models');
+          final List<VeniceModelCapabilities> models;
+          try {
+            models = await fetchVeniceModelCapabilities(config);
+          } on DioException catch (e) {
+            final status = e.response?.statusCode;
+            if (status == 401) {
+              _log('Error: Invalid API key (401)');
+              throw Exception('Invalid API key (401 Unauthorized)');
+            } else if (status == 403) {
+              _log('Error: Access denied (403)');
+              throw Exception('Access denied (403 Forbidden)');
+            }
+            rethrow;
+          }
+          final modelCount = models.length;
+          final cap = _cachedVeniceCapability(config);
+          if (_isVeniceE2eeModel(config)) {
+            if (config.veniceRequireE2ee && !config.veniceE2eeEnabled) {
+              const reason =
+                  'Venice E2EE is required for this session, but E2EE is disabled. Disable "Require E2EE" to allow plaintext requests.';
+              _setVeniceFailedState(
+                modelId: config.model,
+                modelCapabilities: cap,
+                errorMessage: reason,
+              );
+              throw const VeniceE2eeSecurityException('e2ee_required', reason);
+            }
+            if ((config.veniceRequireE2ee || config.veniceStrictE2ee) &&
+                (cap == null || !cap.supportsE2EE)) {
+              final reason = config.veniceRequireE2ee
+                  ? 'Venice E2EE is required for this session, but the selected model does not advertise E2EE support. Refusing to send plaintext.'
+                  : 'Model "${config.model}" does not advertise E2EE support (supportsE2EE != true).';
+              _setVeniceFailedState(
+                modelId: config.model,
+                modelCapabilities: cap,
+                errorMessage: reason,
+              );
+              throw VeniceE2eeSecurityException('e2ee_not_supported', reason);
+            }
+            final attestation = await verifyVeniceEnclave(config);
+            if (!attestation.policyPassed) {
+              final reason = attestation.policyFailures.isNotEmpty
+                  ? attestation.policyFailures.join(' ')
+                  : 'Venice E2EE enclave attestation failed.';
+              throw VeniceE2eeSecurityException('attestation_failed', reason);
+            }
+            final tierSummary = attestation.trustLevel ==
+                    VeniceAttestationTrustLevel.locallyVerifiedChain
+                ? 'E2EE enclave verified'
+                : 'E2EE active (local key & nonce verified)';
+            final result =
+                'Connected to Venice AI! Found $modelCount models ($tierSummary)';
+            _log('Success: $result');
+            return result;
+          }
+          if (cap?.supportsTeeAttestation == true ||
+              config.model.toLowerCase().contains('tee')) {
+            veniceSecurityState.value = veniceSecurityState.value.copyWith(
+              status: VeniceSecurityStatus.teeOnlyPlaintext,
+              modelId: config.model,
+              modelCapabilities: cap,
+              clearErrorMessage: true,
+              updatedAt: DateTime.now().toUtc(),
+            );
+            final result =
+                'Connected to Venice AI! Found $modelCount models (TEE model)';
+            _log('Success: $result');
+            return result;
+          }
+          veniceSecurityState.value = veniceSecurityState.value.copyWith(
+            status: VeniceSecurityStatus.standardTls,
+            modelId: config.model,
+            modelCapabilities: cap,
+            clearErrorMessage: true,
+            updatedAt: DateTime.now().toUtc(),
+          );
+          final result = 'Connected to Venice AI! Found $modelCount models';
+          _log('Success: $result');
+          return result;
+
         case LLMProvider.openRouter:
         case LLMProvider.deepSeek:
         case LLMProvider.qwen:
@@ -1795,6 +2386,14 @@ class LLMService {
 
     try {
       switch (config.provider) {
+        case LLMProvider.venice:
+          _log(
+              'Fetching Venice models and capabilities from ${config.apiUrl}/models');
+          final capabilities = await fetchVeniceModelCapabilities(config);
+          final modelIds = capabilities.map((c) => c.id).toList()..sort();
+          _log('Returning ${modelIds.length} Venice models');
+          return modelIds;
+
         case LLMProvider.openRouter:
         case LLMProvider.deepSeek:
         case LLMProvider.qwen:
@@ -2096,6 +2695,25 @@ class LLMService {
     List<Map<String, dynamic>> messages,
     LLMConfig config,
   ) async {
+    if (_isVeniceE2eeModel(config)) {
+      final contentBuf = StringBuffer();
+      final reasoningBuf = StringBuffer();
+      await for (final chunk in _streamVeniceE2eeWithReasoning(
+        messages,
+        config,
+        throwOnSignatureFailure: config.veniceStrictE2ee,
+      )) {
+        if (chunk.reasoning != null) {
+          reasoningBuf.write(chunk.reasoning);
+        }
+        if (chunk.content != null) {
+          contentBuf.write(chunk.content);
+        }
+      }
+      final reasoning = reasoningBuf.isNotEmpty ? reasoningBuf.toString() : null;
+      return LLMResponse(content: contentBuf.toString(), reasoning: reasoning);
+    }
+
     final endpoint = '${config.apiUrl}/chat/completions';
     final requestData = <String, dynamic>{
       'model': config.model,
@@ -2104,6 +2722,7 @@ class LLMService {
       ..._openAiOptionalParameters(config),
     };
     _applyOpenRouterRouting(requestData, config);
+    _applyVeniceNonE2eeConfig(requestData, config);
 
     // Add extended parameters for compatible providers (OpenRouter, local, etc)
     // Official OpenAI API might reject these, so we exclude them for LLMProvider.openai
@@ -2708,11 +3327,550 @@ class LLMService {
   // STREAMING WITH REASONING SUPPORT
   // ============================================
 
+  /// Validates, optionally folds assistant history into encrypted system
+  /// context, strips every non-allowlisted message field, and encrypts all
+  /// `system`/`user` payloads for Venice E2EE.
+  ({List<Map<String, dynamic>> messages, bool hasPlaintextAssistantHistory})
+      _prepareVeniceE2eeMessages(
+    List<Map<String, dynamic>> messages, {
+    required String modelPubKey,
+    required bool foldAssistantHistory,
+  }) {
+    final cleaned = <({String role, String content})>[];
+    for (final msg in messages) {
+      final role = msg['role']?.toString() ?? '';
+      if (role != 'system' && role != 'user' && role != 'assistant') {
+        throw VeniceE2eeSecurityException(
+          'unsupported_role',
+          'Role "$role" is not permitted in Venice E2EE mode because non-standard roles cannot be safely encrypted.',
+        );
+      }
+      final rawContent = msg['content'];
+      if (rawContent is List || (rawContent != null && rawContent is! String)) {
+        throw const VeniceE2eeSecurityException(
+          'multimodal_unsupported',
+          'Venice E2EE only supports text-only messages. Multimodal attachments are not supported in E2EE mode.',
+        );
+      }
+      cleaned.add((role: role, content: rawContent as String? ?? ''));
+    }
+
+    final hasAssistantTurns = cleaned.any((m) => m.role == 'assistant');
+    final outgoing = <Map<String, dynamic>>[];
+
+    if (foldAssistantHistory && hasAssistantTurns) {
+      // Preserve leading system messages, fold prior dialogue (including all
+      // assistant/character turns) into an encrypted system history block, and
+      // keep the final user turn as an encrypted user message so 100% of wire
+      // content is ciphertext and every role is strictly system or user.
+      var firstDialogueIndex = 0;
+      while (firstDialogueIndex < cleaned.length &&
+          cleaned[firstDialogueIndex].role == 'system') {
+        final sysText = cleaned[firstDialogueIndex].content;
+        outgoing.add(<String, dynamic>{
+          'role': 'system',
+          'content': VeniceE2eeCrypto.encryptMessage(sysText, modelPubKey),
+        });
+        firstDialogueIndex++;
+      }
+
+      final dialogue = cleaned.sublist(firstDialogueIndex);
+      final endsWithUser = dialogue.isNotEmpty && dialogue.last.role == 'user';
+      final historyTurns = endsWithUser
+          ? dialogue.sublist(0, dialogue.length - 1)
+          : dialogue;
+      final finalUserContent = endsWithUser
+          ? dialogue.last.content
+          : 'Continue the conversation naturally as Assistant.';
+
+      if (historyTurns.isNotEmpty) {
+        final transcript = StringBuffer(
+          'Prior conversation history (encrypted end-to-end). Continue the conversation naturally as Assistant.\n\n',
+        );
+        for (final turn in historyTurns) {
+          final speaker = switch (turn.role) {
+            'user' => 'User',
+            'assistant' => 'Assistant',
+            _ => 'System',
+          };
+          transcript.writeln('$speaker: ${turn.content}');
+        }
+        outgoing.add(<String, dynamic>{
+          'role': 'system',
+          'content': VeniceE2eeCrypto.encryptMessage(
+            transcript.toString().trimRight(),
+            modelPubKey,
+          ),
+        });
+      }
+
+      outgoing.add(<String, dynamic>{
+        'role': 'user',
+        'content':
+            VeniceE2eeCrypto.encryptMessage(finalUserContent, modelPubKey),
+      });
+
+      return (messages: outgoing, hasPlaintextAssistantHistory: false);
+    }
+
+    // Strict field allowlist: ONLY {'role', 'content'} ever leave the device.
+    for (final turn in cleaned) {
+      if (turn.role == 'user' || turn.role == 'system') {
+        outgoing.add(<String, dynamic>{
+          'role': turn.role,
+          'content': VeniceE2eeCrypto.encryptMessage(turn.content, modelPubKey),
+        });
+      } else {
+        outgoing.add(<String, dynamic>{
+          'role': 'assistant',
+          'content': turn.content,
+        });
+      }
+    }
+
+    return (
+      messages: outgoing,
+      hasPlaintextAssistantHistory: hasAssistantTurns,
+    );
+  }
+
+  /// Fail-closed Venice AI E2EE streaming pipeline.
+  Stream<LLMStreamChunk> _streamVeniceE2eeWithReasoning(
+    List<Map<String, dynamic>> messages,
+    LLMConfig config, {
+    bool throwOnSignatureFailure = false,
+  }) async* {
+    veniceSecurityState.value = veniceSecurityState.value.copyWith(
+      status: VeniceSecurityStatus.verifying,
+      modelId: config.model,
+      signatureStatus: VeniceSignatureStatus.none,
+      clearLastSignatureVerification: true,
+      clearErrorMessage: true,
+      updatedAt: DateTime.now().toUtc(),
+    );
+
+    // 0. If E2EE is required for this session, refuse to proceed when disabled.
+    if (config.veniceRequireE2ee && !config.veniceE2eeEnabled) {
+      const msg =
+          'Venice E2EE is required for this session, but E2EE is disabled. Disable "Require E2EE" in AI Config to allow plaintext requests.';
+      _setVeniceFailedState(
+        modelId: config.model,
+        errorMessage: msg,
+      );
+      throw const VeniceE2eeSecurityException('e2ee_required', msg);
+    }
+
+    // 1. Confirm model capabilities from endpoint-scoped cache or GET /models.
+    var cap = _cachedVeniceCapability(config);
+    if (cap == null) {
+      try {
+        await fetchVeniceModelCapabilities(config);
+        cap = _cachedVeniceCapability(config);
+      } catch (e) {
+        if (config.veniceRequireE2ee || config.veniceStrictE2ee) {
+          final msg =
+              'Failed to fetch Venice model capabilities while E2EE is required: $e';
+          _setVeniceFailedState(
+            modelId: config.model,
+            errorMessage: msg,
+          );
+          throw VeniceE2eeSecurityException('capabilities_fetch_failed', msg);
+        }
+      }
+    }
+
+    if (cap == null || !cap.supportsE2EE) {
+      if (config.veniceRequireE2ee) {
+        const msg =
+            'Venice E2EE is required for this session, but the selected model does not advertise E2EE support. Refusing to send plaintext.';
+        _setVeniceFailedState(
+          modelId: config.model,
+          modelCapabilities: cap,
+          errorMessage: msg,
+        );
+        throw const VeniceE2eeSecurityException('e2ee_not_supported', msg);
+      }
+      if (config.veniceStrictE2ee) {
+        final msg =
+            'Model "${config.model}" does not advertise E2EE support (supportsE2EE != true). Refusing plaintext fallback.';
+        _setVeniceFailedState(
+          modelId: config.model,
+          modelCapabilities: cap,
+          errorMessage: msg,
+        );
+        throw VeniceE2eeSecurityException('e2ee_not_supported', msg);
+      }
+      yield* _streamOpenAIWithReasoning(
+        messages,
+        config.copyWith(veniceE2eeEnabled: false, veniceRequireE2ee: false),
+      );
+      return;
+    }
+
+    // 2. Reject non-standard roles (e.g. tool) and multimodal/non-string
+    //    content fail-closed BEFORE any network attestation or encryption.
+    for (final msg in messages) {
+      final role = msg['role']?.toString() ?? '';
+      if (role != 'user' && role != 'system' && role != 'assistant') {
+        final ex = VeniceE2eeSecurityException(
+          'unsupported_role',
+          'Role "$role" is not permitted in Venice E2EE mode because non-standard roles cannot be safely encrypted.',
+        );
+        _setVeniceFailedState(
+          modelId: config.model,
+          modelCapabilities: cap,
+          errorMessage: ex.message,
+        );
+        throw ex;
+      }
+      final content = msg['content'];
+      if (content is List || (content != null && content is! String)) {
+        const ex = VeniceE2eeSecurityException(
+          'multimodal_unsupported',
+          'Venice E2EE only supports text-only messages. Multimodal attachments are not supported in E2EE mode.',
+        );
+        _setVeniceFailedState(
+          modelId: config.model,
+          modelCapabilities: cap,
+          errorMessage: ex.message,
+        );
+        throw ex;
+      }
+    }
+
+    // 3. Ensure fresh verified TEE attestation (< 5 minutes old), keyed by
+    //    (baseUrl, model) so changing endpoints never reuses stale keys.
+    final cacheKey = _veniceAttestationCacheKey(config.apiUrl, config.model);
+    var attestation = _veniceAttestationCache[cacheKey];
+    final now = DateTime.now().toUtc();
+    final hasFreshAttestation = attestation != null &&
+        attestation.policyPassed &&
+        attestation.signingKey != null &&
+        attestation.signingKey!.isNotEmpty &&
+        now.difference(attestation.fetchedAt) < _veniceAttestationTtl;
+
+    if (!hasFreshAttestation) {
+      try {
+        attestation = await verifyVeniceEnclave(config);
+      } on VeniceE2eeSecurityException {
+        rethrow;
+      } catch (e) {
+        final msg = 'Venice enclave attestation request failed: $e';
+        _setVeniceFailedState(
+          modelId: config.model,
+          modelCapabilities: cap,
+          errorMessage: msg,
+        );
+        throw VeniceE2eeSecurityException('attestation_failed', msg);
+      }
+    }
+
+    if (!attestation.policyPassed ||
+        attestation.signingKey == null ||
+        attestation.signingKey!.isEmpty) {
+      final msg = attestation.policyFailures.isNotEmpty
+          ? attestation.policyFailures.join(' ')
+          : 'Venice TEE attestation verification failed.';
+      _setVeniceFailedState(
+        modelId: config.model,
+        modelCapabilities: cap,
+        attestation: attestation,
+        errorMessage: msg,
+      );
+      throw VeniceE2eeSecurityException('attestation_failed', msg);
+    }
+
+    final modelPubKey = attestation.signingKey!;
+
+    // 4. Generate fresh session secp256k1 ephemeral keypair, fold assistant
+    //    history if enabled, enforce strict message field allowlist, and encrypt.
+    final activeKeyPair = VeniceE2eeCrypto.generateEphemeralKeyPair();
+    try {
+      VeniceE2eeCrypto.validateClientPubkey(activeKeyPair.publicKeyHex);
+
+      final prepared = _prepareVeniceE2eeMessages(
+        messages,
+        modelPubKey: modelPubKey,
+        foldAssistantHistory: config.veniceFoldAssistantHistory,
+      );
+      final encryptedMessages = prepared.messages;
+      final hasPlaintextAssistantHistory =
+          prepared.hasPlaintextAssistantHistory;
+
+      // 5. Build E2EE request (omit stop, reasoning_effort, tools).
+      final baseUrl = _stripTrailingSlashes(config.apiUrl);
+      final endpoint = '$baseUrl/chat/completions';
+      final requestData = <String, dynamic>{
+        'model': config.model,
+        'messages': encryptedMessages,
+        ..._openAiCoreParameters(config),
+        if (config.sendsParameter(SamplerParameters.seed) && config.seed != -1)
+          'seed': config.seed,
+        'stream': true,
+        'venice_parameters': <String, dynamic>{
+          'enable_e2ee': true,
+          'include_venice_system_prompt': false,
+        },
+      };
+
+      final headers = <String, String>{
+        'Authorization': 'Bearer ${config.apiKey}',
+        'Content-Type': 'application/json',
+        'X-Venice-TEE-Client-Pub-Key': activeKeyPair.publicKeyHex,
+        'X-Venice-TEE-Model-Pub-Key': modelPubKey,
+        'X-Venice-TEE-Signing-Algo': 'ecdsa',
+      };
+
+      // 6. Suppress plaintext logging: encrypted metadata only.
+      _logRequest(endpoint, requestData, config, isE2ee: true);
+
+      final response = await _dio.post<ResponseBody>(
+        endpoint,
+        options: Options(
+          headers: headers,
+          responseType: ResponseType.stream,
+          validateStatus: (status) => true,
+        ),
+        data: requestData,
+        cancelToken: _newCancelToken(),
+      );
+
+      if (response.statusCode == null ||
+          response.statusCode! < 200 ||
+          response.statusCode! >= 300) {
+        final errorBytes = await response.data!.stream.toList();
+        final errorData = utf8.decode(errorBytes.expand((x) => x).toList());
+        _log('HTTP Error in Venice E2EE stream: ${response.statusCode}');
+        var errorMsg = errorData;
+        try {
+          final errorJson = jsonDecode(errorData);
+          errorMsg = _extractErrorMessage(errorJson);
+        } catch (_) {
+          // Use raw errorData
+        }
+        _setVeniceFailedState(
+          modelId: config.model,
+          modelCapabilities: cap,
+          attestation: attestation,
+          errorMessage: 'HTTP ${response.statusCode}: $errorMsg',
+        );
+        throw Exception(
+          'HTTP ${response.statusCode} at $endpoint. Check the API base URL and selected model.\n$errorMsg',
+        );
+      }
+
+      // 7. Strict chunk decryption.
+      final stream =
+          response.data!.stream.cast<List<int>>().transform(utf8.decoder);
+      final buffer = StringBuffer();
+      final fullDecryptedContent = StringBuffer();
+      var encryptedChunkCount = 0;
+      String? completionId;
+      var loggedStart = false;
+
+      String decryptChunkStrict(String rawHex) {
+        if (!VeniceE2eeCrypto.isValidEncryptedHex(rawHex)) {
+          const ex = VeniceE2eeSecurityException(
+            'unencrypted_or_invalid_chunk',
+            'Received unencrypted or malformed chunk in Venice E2EE response stream.',
+          );
+          _setVeniceFailedState(
+            modelId: config.model,
+            modelCapabilities: cap,
+            attestation: attestation,
+            errorMessage: ex.message,
+          );
+          throw ex;
+        }
+        try {
+          return VeniceE2eeCrypto.decryptChunk(
+            rawHex,
+            activeKeyPair.privateKey,
+          );
+        } catch (e) {
+          final ex = VeniceE2eeSecurityException(
+            'unencrypted_or_invalid_chunk',
+            'Failed to authenticate or decrypt Venice E2EE chunk: $e',
+          );
+          _setVeniceFailedState(
+            modelId: config.model,
+            modelCapabilities: cap,
+            attestation: attestation,
+            errorMessage: ex.message,
+          );
+          throw ex;
+        }
+      }
+
+      Iterable<LLMStreamChunk> processSseLine(String rawLine) sync* {
+        final line = rawLine.trimRight();
+        if (!line.startsWith('data: ')) return;
+        final payload = line.substring(6).trim();
+        if (payload.isEmpty || payload == '[DONE]') return;
+
+        Map<String, dynamic> json;
+        try {
+          final decoded = jsonDecode(payload);
+          if (decoded is! Map<String, dynamic>) return;
+          json = decoded;
+        } catch (e) {
+          _log('Skipping malformed SSE JSON line in Venice E2EE stream: $e');
+          return;
+        }
+
+        final id = json['id']?.toString();
+        if (id != null && id.isNotEmpty) {
+          completionId = id;
+        }
+
+        final choices = json['choices'] as List<dynamic>?;
+        if (choices == null || choices.isEmpty) return;
+
+        final choice = choices[0] as Map<String, dynamic>;
+        final delta = choice['delta'] as Map<String, dynamic>?;
+        final finishReason = choice['finish_reason'];
+        if (finishReason != null) {
+          _log('🏁 VENICE E2EE STREAM FINISH - finish_reason: $finishReason');
+        }
+
+        final rawReasoning = delta?['reasoning_content'] as String?;
+        if (rawReasoning != null && rawReasoning.isNotEmpty) {
+          final decryptedReasoning = decryptChunkStrict(rawReasoning);
+          encryptedChunkCount++;
+          if (!loggedStart) {
+            _log('📥 E2EE STREAM START from venice');
+            loggedStart = true;
+          }
+          yield LLMStreamChunk(
+            reasoning: decryptedReasoning,
+            isReasoningChunk: true,
+          );
+        }
+
+        final rawContent = delta?['content'] as String?;
+        if (rawContent != null && rawContent.isNotEmpty) {
+          final decryptedContent = decryptChunkStrict(rawContent);
+          encryptedChunkCount++;
+          if (!loggedStart) {
+            _log('📥 E2EE STREAM START from venice');
+            loggedStart = true;
+          }
+          fullDecryptedContent.write(decryptedContent);
+          yield LLMStreamChunk(content: decryptedContent);
+        }
+      }
+
+      await for (final chunk in stream) {
+        buffer.write(chunk);
+        final lines = buffer.toString().split('\n');
+        buffer.clear();
+
+        for (var i = 0; i < lines.length - 1; i++) {
+          for (final item in processSseLine(lines[i])) {
+            yield item;
+          }
+        }
+        if (lines.isNotEmpty) {
+          buffer.write(lines.last);
+        }
+      }
+
+      final trailing = buffer.toString();
+      if (trailing.isNotEmpty) {
+        for (final item in processSseLine(trailing)) {
+          yield item;
+        }
+      }
+
+      _log(
+        '📥 E2EE STREAM COMPLETE from venice '
+        '(encrypted chunks decrypted: $encryptedChunkCount, '
+        'decrypted chars: ${fullDecryptedContent.length})',
+      );
+
+      // 9. Update security state and enforce response signature verification
+      //    bound to the locally attested enclave signing key.
+      final signingAddress =
+          VeniceE2eeCrypto.deriveSigningAddressFromKey(modelPubKey);
+      _lastVeniceCompletionId = completionId;
+      _lastVeniceModelId = config.model;
+      _lastVeniceResponseContent = fullDecryptedContent.toString();
+      _lastVeniceSigningAddress = signingAddress;
+
+      veniceSecurityState.value = veniceSecurityState.value.copyWith(
+        status: _statusForVeniceAttestation(attestation, isE2eeTarget: true),
+        modelId: config.model,
+        modelCapabilities: cap,
+        attestation: attestation,
+        lastRequestId: completionId,
+        clearLastSignatureVerification: true,
+        signatureStatus: VeniceSignatureStatus.none,
+        encryptedChunksDecrypted: encryptedChunkCount,
+        hasPlaintextAssistantHistory: hasPlaintextAssistantHistory,
+        clearErrorMessage: true,
+        updatedAt: DateTime.now().toUtc(),
+      );
+
+      if (config.veniceAutoVerifySignatures &&
+          completionId != null &&
+          completionId!.isNotEmpty &&
+          signingAddress != null &&
+          signingAddress.isNotEmpty) {
+        VeniceSignatureVerificationResult sigResult;
+        try {
+          sigResult = await verifyLastVeniceSignature(config);
+        } catch (e) {
+          sigResult = VeniceSignatureVerificationResult(
+            requestId: completionId!,
+            verified: false,
+            status: VeniceSignatureStatus.error,
+            expectedAddress: signingAddress,
+            error: 'Venice response signature check threw an error: $e',
+            verifiedAt: DateTime.now().toUtc(),
+          );
+          veniceSecurityState.value = veniceSecurityState.value.copyWith(
+            lastSignatureVerification: sigResult,
+            signatureStatus: VeniceSignatureStatus.error,
+            errorMessage: sigResult.error,
+            updatedAt: DateTime.now().toUtc(),
+          );
+        }
+
+        if (throwOnSignatureFailure &&
+            config.veniceStrictE2ee &&
+            sigResult.status == VeniceSignatureStatus.failed) {
+          throw VeniceE2eeSecurityException(
+            'signature_verification_failed',
+            sigResult.error ??
+                'Venice response signature failed verification against attested enclave key.',
+          );
+        }
+      }
+    } on VeniceE2eeSecurityException {
+      rethrow;
+    } on DioException catch (e) {
+      if (e.type == DioExceptionType.cancel || CancelToken.isCancel(e)) {
+        rethrow;
+      }
+      _log('DioException in Venice E2EE stream: ${e.type}', error: e.message);
+      final errorMessage = _formatDioException(e);
+      throw Exception(errorMessage);
+    } finally {
+      // 8. Always zero ephemeral session private key.
+      activeKeyPair.dispose();
+    }
+  }
+
   /// OpenAI streaming with reasoning support (for o1/o3 models)
   Stream<LLMStreamChunk> _streamOpenAIWithReasoning(
     List<Map<String, dynamic>> messages,
     LLMConfig config,
   ) async* {
+    if (_isVeniceE2eeModel(config)) {
+      yield* _streamVeniceE2eeWithReasoning(messages, config);
+      return;
+    }
+
     try {
       final endpoint = '${config.apiUrl}/chat/completions';
       final requestData = <String, dynamic>{
@@ -2723,6 +3881,7 @@ class LLMService {
         'stream': true,
       };
       _applyOpenRouterRouting(requestData, config);
+      _applyVeniceNonE2eeConfig(requestData, config);
 
       // Add extended parameters for compatible providers (OpenRouter, local, etc)
       if (config.provider != LLMProvider.openai) {

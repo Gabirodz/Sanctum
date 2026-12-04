@@ -208,7 +208,7 @@ final class PdfrxDataBankPdfTextExtractor implements DataBankPdfTextExtractor {
         pages.add(
           DataBankPdfPage(
             pageNumber: index + 1,
-            text: pageText.fullText,
+            text: pageText?.fullText ?? '',
           ),
         );
         onProgress(index + 1, totalPages);
@@ -235,18 +235,31 @@ final class PdfrxDataBankPdfTextExtractor implements DataBankPdfTextExtractor {
 typedef DataBankStagingDirectoryProvider = Future<Directory> Function();
 
 final class DataBankIngestionService {
+  static const int defaultMaxEpubCompressedBytes = 50 * 1024 * 1024;
+  static const int defaultMaxEpubEntryCount = 5000;
+  static const int defaultMaxEpubUncompressedBytes = 100 * 1024 * 1024;
+
   final DataBankPdfTextExtractor _pdfTextExtractor;
   final DataBankStagingDirectoryProvider _createStagingDirectory;
+  final int _maxEpubCompressedBytes;
+  final int _maxEpubEntryCount;
+  final int _maxEpubUncompressedBytes;
 
   DataBankIngestionService({
     DataBankPdfTextExtractor pdfTextExtractor =
         const PdfrxDataBankPdfTextExtractor(),
     DataBankStagingDirectoryProvider? createStagingDirectory,
+    int maxEpubCompressedBytes = defaultMaxEpubCompressedBytes,
+    int maxEpubEntryCount = defaultMaxEpubEntryCount,
+    int maxEpubUncompressedBytes = defaultMaxEpubUncompressedBytes,
   })  : _pdfTextExtractor = pdfTextExtractor,
         _createStagingDirectory = createStagingDirectory ??
             (() => Directory.systemTemp.createTemp(
                   'native_tavern_data_bank_',
-                ));
+                )),
+        _maxEpubCompressedBytes = maxEpubCompressedBytes,
+        _maxEpubEntryCount = maxEpubEntryCount,
+        _maxEpubUncompressedBytes = maxEpubUncompressedBytes;
 
   Future<DataBankIngestionResult> ingest(
     DataBankIngestionRequest request,
@@ -437,6 +450,14 @@ final class DataBankIngestionService {
       case DataBankDocumentFormat.pdf:
         return _parsePdf(stagedFile, request);
       case DataBankDocumentFormat.epub:
+        final fileLength = await stagedFile.length();
+        if (fileLength > _maxEpubCompressedBytes) {
+          throw DataBankIngestionException(
+            DataBankIngestionFailureCode.corruptDocument,
+            'The EPUB archive exceeds the maximum allowed size of '
+            '$_maxEpubCompressedBytes bytes.',
+          );
+        }
         return _parseEpub(await stagedFile.readAsBytes(), request);
     }
   }
@@ -534,9 +555,48 @@ final class DataBankIngestionService {
     DataBankIngestionRequest request,
   ) {
     request.cancellationToken.throwIfCancelled();
+    if (bytes.length > _maxEpubCompressedBytes) {
+      throw DataBankIngestionException(
+        DataBankIngestionFailureCode.corruptDocument,
+        'The EPUB archive exceeds the maximum allowed size of '
+        '$_maxEpubCompressedBytes bytes.',
+      );
+    }
+
+    var entryCount = 0;
+    var declaredUncompressedBytes = 0;
     final Archive archive;
     try {
-      archive = ZipDecoder().decodeBytes(bytes, verify: true);
+      archive = ZipDecoder().decodeBytes(
+        bytes,
+        verify: true,
+        callback: (ArchiveFile entry) {
+          entryCount++;
+          if (entryCount > _maxEpubEntryCount) {
+            throw DataBankIngestionException(
+              DataBankIngestionFailureCode.corruptDocument,
+              'The EPUB archive exceeds the maximum entry count of '
+              '$_maxEpubEntryCount.',
+            );
+          }
+          if (entry.size < 0) {
+            throw const DataBankIngestionException(
+              DataBankIngestionFailureCode.corruptDocument,
+              'The EPUB archive contains an invalid entry size.',
+            );
+          }
+          declaredUncompressedBytes += entry.size;
+          if (declaredUncompressedBytes > _maxEpubUncompressedBytes) {
+            throw DataBankIngestionException(
+              DataBankIngestionFailureCode.corruptDocument,
+              'The EPUB archive uncompressed size exceeds the maximum '
+              'allowed limit of $_maxEpubUncompressedBytes bytes.',
+            );
+          }
+        },
+      );
+    } on DataBankIngestionException {
+      rethrow;
     } catch (error) {
       throw DataBankIngestionException(
         DataBankIngestionFailureCode.corruptDocument,
@@ -545,6 +605,7 @@ final class DataBankIngestionService {
       );
     }
 
+    final budget = _EpubExtractionBudget(_maxEpubUncompressedBytes);
     final entries = <String, ArchiveFile>{
       for (final entry in archive.files)
         if (entry.isFile) path.posix.normalize(entry.name): entry,
@@ -553,6 +614,7 @@ final class DataBankIngestionService {
       entries,
       'META-INF/container.xml',
       description: 'EPUB container',
+      budget: budget,
     );
     final containerXml = XmlDocument.parse(container);
     final rootFile = containerXml.descendants
@@ -574,6 +636,7 @@ final class DataBankIngestionService {
         entries,
         normalizedPackagePath,
         description: 'EPUB package',
+        budget: budget,
       ),
     );
     final manifest = <String, _EpubManifestItem>{};
@@ -609,7 +672,7 @@ final class DataBankIngestionService {
       );
     }
 
-    final encryptedPaths = _readEncryptedEpubPaths(entries);
+    final encryptedPaths = _readEncryptedEpubPaths(entries, budget: budget);
     if (spine.any((item) => encryptedPaths.contains(item.archivePath))) {
       throw const DataBankIngestionException(
         DataBankIngestionFailureCode.encryptedDocument,
@@ -617,7 +680,11 @@ final class DataBankIngestionService {
       );
     }
 
-    final titlesByPath = _readEpubNavigationTitles(entries, manifest);
+    final titlesByPath = _readEpubNavigationTitles(
+      entries,
+      manifest,
+      budget: budget,
+    );
     final segments = <_SourceSegment>[];
     for (var spineIndex = 0; spineIndex < spine.length; spineIndex++) {
       request.cancellationToken.throwIfCancelled();
@@ -630,6 +697,7 @@ final class DataBankIngestionService {
         entries,
         item.archivePath,
         description: 'EPUB chapter',
+        budget: budget,
       );
       final parts = _parseStructuredHtml(chapterHtml);
       final navigationTitle = titlesByPath[item.archivePath];
@@ -1101,10 +1169,13 @@ bool _hasSelectedBlockAncestor(
   return false;
 }
 
-Set<String> _readEncryptedEpubPaths(Map<String, ArchiveFile> entries) {
+Set<String> _readEncryptedEpubPaths(
+  Map<String, ArchiveFile> entries, {
+  required _EpubExtractionBudget budget,
+}) {
   final entry = entries['META-INF/encryption.xml'];
   if (entry == null) return const {};
-  final document = XmlDocument.parse(_archiveEntryText(entry));
+  final document = XmlDocument.parse(_archiveEntryText(entry, budget: budget));
   return document.descendants
       .whereType<XmlElement>()
       .where((element) => element.name.local == 'CipherReference')
@@ -1116,14 +1187,15 @@ Set<String> _readEncryptedEpubPaths(Map<String, ArchiveFile> entries) {
 
 Map<String, String> _readEpubNavigationTitles(
   Map<String, ArchiveFile> entries,
-  Map<String, _EpubManifestItem> manifest,
-) {
+  Map<String, _EpubManifestItem> manifest, {
+  required _EpubExtractionBudget budget,
+}) {
   final titles = <String, String>{};
   for (final item in manifest.values) {
     if (item.properties.contains('nav')) {
       final nav = entries[item.archivePath];
       if (nav == null) continue;
-      final document = html_parser.parse(_archiveEntryText(nav));
+      final document = html_parser.parse(_archiveEntryText(nav, budget: budget));
       for (final anchor in document.querySelectorAll('a[href]')) {
         final href = anchor.attributes['href'];
         final title = _nonBlank(_normalizeInlineText(anchor.text));
@@ -1135,7 +1207,7 @@ Map<String, String> _readEpubNavigationTitles(
     if (item.mediaType == 'application/x-dtbncx+xml') {
       final ncx = entries[item.archivePath];
       if (ncx == null) continue;
-      final document = XmlDocument.parse(_archiveEntryText(ncx));
+      final document = XmlDocument.parse(_archiveEntryText(ncx, budget: budget));
       for (final point in document.descendants
           .whereType<XmlElement>()
           .where((element) => element.name.local == 'navPoint')) {
@@ -1165,6 +1237,7 @@ String _readArchiveText(
   Map<String, ArchiveFile> entries,
   String archivePath, {
   required String description,
+  required _EpubExtractionBudget budget,
 }) {
   final entry = entries[path.posix.normalize(archivePath)];
   if (entry == null) {
@@ -1173,10 +1246,13 @@ String _readArchiveText(
       'The $description is missing.',
     );
   }
-  return _archiveEntryText(entry);
+  return _archiveEntryText(entry, budget: budget);
 }
 
-String _archiveEntryText(ArchiveFile entry) {
+String _archiveEntryText(
+  ArchiveFile entry, {
+  required _EpubExtractionBudget budget,
+}) {
   final content = entry.content;
   if (content is! List<int>) {
     throw const DataBankIngestionException(
@@ -1184,7 +1260,26 @@ String _archiveEntryText(ArchiveFile entry) {
       'An EPUB entry could not be decoded.',
     );
   }
+  budget.consume(content.length);
   return utf8.decode(content, allowMalformed: false);
+}
+
+final class _EpubExtractionBudget {
+  final int maxBytes;
+  int _consumed = 0;
+
+  _EpubExtractionBudget(this.maxBytes);
+
+  void consume(int byteCount) {
+    _consumed += byteCount;
+    if (_consumed > maxBytes) {
+      throw DataBankIngestionException(
+        DataBankIngestionFailureCode.corruptDocument,
+        'The EPUB archive uncompressed size exceeds the maximum allowed limit '
+        'of $maxBytes bytes.',
+      );
+    }
+  }
 }
 
 String _resolveEpubPath(String baseDirectory, String reference) {

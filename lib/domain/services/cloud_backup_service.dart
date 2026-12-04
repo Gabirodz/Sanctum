@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
+import 'package:native_tavern/core/security/vault_service.dart';
+import 'package:native_tavern/domain/services/encrypted_backup_crypto.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as path;
 import 'package:intl/intl.dart';
@@ -387,22 +389,43 @@ class CloudBackupService {
   Future<File> createCloudBackupFile({
     required Map<String, dynamic> data,
     required CloudProvider provider,
+    String? encryptionPassphrase,
+    bool requireEncryption = false,
   }) async {
     final artifacts = await createCloudBackupArtifacts(
       data: data,
       provider: provider,
+      encryptionPassphrase: encryptionPassphrase,
+      requireEncryption: requireEncryption,
     );
     return artifacts.dataFile;
   }
 
-  /// Creates the normal JSON backup and, when selected, an independent media
-  /// sidecar. A sidecar failure never invalidates the JSON backup.
+  /// Creates the canonical JSON backup (wrapped in an AES-256-GCM encrypted
+  /// envelope when [encryptionPassphrase] is provided) and, when selected, an
+  /// independent media sidecar. A sidecar failure never invalidates the data
+  /// backup.
+  ///
+  /// UI callers should always pass `requireEncryption: true` and a validated
+  /// user passphrase so cloud backups are never uploaded in plaintext.
   Future<CloudBackupArtifacts> createCloudBackupArtifacts({
     required Map<String, dynamic> data,
     required CloudProvider provider,
     CloudBackupOptions options = const CloudBackupOptions(),
     void Function(CloudBackupArtifactProgress progress)? onProgress,
+    String? encryptionPassphrase,
+    bool requireEncryption = false,
   }) async {
+    final hasPassphrase =
+        encryptionPassphrase != null && encryptionPassphrase.isNotEmpty;
+    if (requireEncryption && !hasPassphrase) {
+      throw ArgumentError.value(
+        encryptionPassphrase,
+        'encryptionPassphrase',
+        'A backup encryption passphrase is required for cloud backups.',
+      );
+    }
+
     lastMediaWarning = null;
     final cacheDir = await getCloudCacheDirectory();
     final timestamp = DateFormat('yyyy-MM-dd_HH-mm-ss').format(DateTime.now());
@@ -442,7 +465,7 @@ class CloudBackupService {
     );
 
     // Create backup package with metadata
-    final backupPackage = {
+    final backupPackage = <String, dynamic>{
       'version': 2,
       'app': 'NativeTavern',
       'createdAt': DateTime.now().toIso8601String(),
@@ -463,14 +486,97 @@ class CloudBackupService {
         },
     };
 
+    final serializedPayload = hasPassphrase
+        ? await EncryptedBackupCrypto.encryptJsonPayload(
+            backupPackage,
+            encryptionPassphrase,
+          )
+        : jsonEncode(backupPackage);
+
     final file = File(filePath);
-    await file.writeAsString(jsonEncode(backupPackage));
+    await file.writeAsString(serializedPayload, flush: true);
 
     return CloudBackupArtifacts(
       dataFile: file,
       mediaFile: mediaFile,
       mediaFileCount: mediaFileCount,
     );
+  }
+
+  /// Deletes temporary backup files created under `cloud_cache`.
+  Future<void> cleanupArtifacts(CloudBackupArtifacts artifacts) async {
+    await _deleteTemporaryCacheFile(artifacts.dataFile);
+    if (artifacts.mediaFile != null) {
+      await _deleteTemporaryCacheFile(artifacts.mediaFile!);
+    }
+  }
+
+  Future<void> _deleteTemporaryCacheFile(File file) async {
+    try {
+      final cacheDir = await getCloudCacheDirectory();
+      final normalizedCache = path.normalize(path.absolute(cacheDir.path));
+      final normalizedFile = path.normalize(path.absolute(file.path));
+      if (path.isWithin(normalizedCache, normalizedFile) &&
+          await file.exists()) {
+        await file.delete();
+      }
+    } catch (_) {
+      // Best-effort cleanup of temporary backup files.
+    }
+  }
+
+  /// Returns `true` if a decoded JSON backup map is an authenticated
+  /// [EncryptedBackupCrypto] envelope rather than a plaintext backup package.
+  static bool isEncryptedBackupMap(Map<String, dynamic> map) {
+    return map['format'] == EncryptedBackupCrypto.envelopeFormat &&
+        map['version'] is int &&
+        map['kdf'] is String &&
+        map['iterations'] is int &&
+        map['salt'] is String &&
+        map['nonce'] is String &&
+        map['ciphertext'] is String;
+  }
+
+  /// Decrypts [rawPackage] when it is an [EncryptedBackupCrypto] envelope, or
+  /// returns it unchanged if it is a legacy plaintext package.
+  Future<Map<String, dynamic>> decryptBackupPackageIfNeeded(
+    Map<String, dynamic> rawPackage, {
+    String? passphrase,
+  }) async {
+    if (!isEncryptedBackupMap(rawPackage)) {
+      return rawPackage;
+    }
+    if (passphrase == null || passphrase.isEmpty) {
+      throw const InvalidVaultPassphraseException(
+        'This cloud backup is encrypted. Enter the backup passphrase to restore it.',
+      );
+    }
+    return EncryptedBackupCrypto.decryptJsonPayload(
+      jsonEncode(rawPackage),
+      passphrase,
+    );
+  }
+
+  Future<Map<String, dynamic>> _decodeBackupContent(
+    String content, {
+    String? decryptionPassphrase,
+  }) async {
+    if (EncryptedBackupCrypto.isEncryptedBackupEnvelope(content)) {
+      if (decryptionPassphrase == null || decryptionPassphrase.isEmpty) {
+        throw const InvalidVaultPassphraseException(
+          'This cloud backup is encrypted. Enter the backup passphrase to restore it.',
+        );
+      }
+      return EncryptedBackupCrypto.decryptJsonPayload(
+        content,
+        decryptionPassphrase,
+      );
+    }
+    final decoded = jsonDecode(content);
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('Backup content must be a JSON object.');
+    }
+    return decoded;
   }
 
   Future<(File?, int)> _createMediaSidecar({
@@ -681,11 +787,59 @@ class CloudBackupService {
     '.avif',
   };
 
+  /// Explicit allowlist of non-secret preference keys permitted in cloud
+  /// backup export and restore. Unknown keys and provider/credential settings
+  /// are excluded by default.
+  @visibleForTesting
+  static const Set<String> allowedPreferenceKeys = <String>{
+    'locale',
+    'app_locale',
+    'active_theme_id',
+    'custom_themes',
+    'app_settings',
+    'global_chat_background',
+    'sprite_settings',
+    'tokenizer_settings',
+    'regex_settings',
+    'global_regex_scripts',
+    'prompt_manager_config',
+    'prompt_manager_custom_presets',
+    'prompt_manager_active_preset_id',
+    'cfg_scale_settings',
+    'logit_bias_settings',
+    'logprobs_settings',
+    'data_bank_context_settings',
+  };
+
+  /// Explicit allowlist of non-secret preference key prefixes permitted in
+  /// cloud backup export and restore.
+  @visibleForTesting
+  static const List<String> allowedPreferenceKeyPrefixes = <String>[
+    'character_background_',
+    'character_regex_scripts_',
+    'chat_cfg_settings_',
+    'rpg.mode.enabled.',
+  ];
+
+  /// Returns `true` only when [key] is explicitly allowlisted as a safe,
+  /// non-secret preference key.
+  static bool isAllowedPreferenceKey(String key) {
+    if (allowedPreferenceKeys.contains(key)) {
+      return true;
+    }
+    for (final prefix in allowedPreferenceKeyPrefixes) {
+      if (key.startsWith(prefix)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   Future<Map<String, dynamic>> _exportPreferences() async {
     final preferences = await SharedPreferences.getInstance();
     final result = <String, dynamic>{};
     for (final key in preferences.getKeys()) {
-      if (_isSensitiveName(key) || _excludedPreferenceKeys.contains(key)) {
+      if (!isAllowedPreferenceKey(key)) {
         continue;
       }
       final value = preferences.get(key);
@@ -725,13 +879,7 @@ class CloudBackupService {
     return result;
   }
 
-  static const _excludedPreferenceKeys = {
-    'cloud_backup_settings',
-    'ai_data_sharing_choice',
-    'ai_data_sharing_disclosure_version',
-  };
-
-  bool _isSensitiveName(String name) {
+  bool _isSensitivePayloadField(String name) {
     final normalized = name.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
     return const [
       'apikey',
@@ -747,6 +895,7 @@ class CloudBackupService {
       'credential',
       'privatekey',
       'cookie',
+      'customheaders',
     ].any(normalized.contains);
   }
 
@@ -754,7 +903,7 @@ class CloudBackupService {
     if (value is Map) {
       return {
         for (final entry in value.entries)
-          if (!_isSensitiveName(entry.key.toString()))
+          if (!_isSensitivePayloadField(entry.key.toString()))
             entry.key.toString(): _sanitizeBackupValue(entry.value),
       };
     }
@@ -797,7 +946,7 @@ class CloudBackupService {
         final preferences = await SharedPreferences.getInstance();
         for (final entry in preferencesData.entries) {
           final key = entry.key.toString();
-          if (_isSensitiveName(key) || _excludedPreferenceKeys.contains(key)) {
+          if (!isAllowedPreferenceKey(key)) {
             continue;
           }
           final value = entry.value;
@@ -888,6 +1037,7 @@ class CloudBackupService {
     File? mediaFile,
     void Function(double progress)? onProgress,
     void Function(CloudBackupTransferPart part)? onPartChanged,
+    bool deleteLocalTempFiles = true,
   }) async {
     final iCloudDir = await getICloudDirectory();
     if (iCloudDir == null) {
@@ -944,6 +1094,13 @@ class CloudBackupService {
     } catch (e) {
       print('CloudBackupService: Failed to upload to iCloud: $e');
       rethrow;
+    } finally {
+      if (deleteLocalTempFiles) {
+        await _deleteTemporaryCacheFile(backupFile);
+        if (mediaFile != null) {
+          await _deleteTemporaryCacheFile(mediaFile);
+        }
+      }
     }
   }
 
@@ -958,7 +1115,9 @@ class CloudBackupService {
 
     try {
       await for (final entity in iCloudDir.list()) {
-        if (entity is File && entity.path.endsWith('.ntb')) {
+        if (entity is File &&
+            (entity.path.endsWith('.ntb') ||
+                entity.path.endsWith('.ntb.enc'))) {
           final stat = await entity.stat();
           final fileName = path.basename(entity.path);
 
@@ -986,6 +1145,7 @@ class CloudBackupService {
   /// Download backup from iCloud
   Future<Map<String, dynamic>> downloadFromICloud({
     required CloudBackupInfo backup,
+    String? decryptionPassphrase,
     void Function(double progress)? onProgress,
     void Function(CloudBackupTransferPart part)? onPartChanged,
     void Function(int processed, int total)? onMediaProgress,
@@ -1003,7 +1163,10 @@ class CloudBackupService {
     }
 
     final content = await file.readAsString();
-    var data = jsonDecode(content) as Map<String, dynamic>;
+    var data = await _decodeBackupContent(
+      content,
+      decryptionPassphrase: decryptionPassphrase,
+    );
     data = await restoreTextStateSafely(data);
     onProgress?.call(0.5);
 
@@ -1060,11 +1223,15 @@ class CloudBackupService {
   Future<File> exportForGoogleDrive({
     required Map<String, dynamic> data,
     CloudBackupOptions options = const CloudBackupOptions(),
+    String? encryptionPassphrase,
+    bool requireEncryption = false,
   }) async {
     final artifacts = await createCloudBackupArtifacts(
       data: data,
       provider: CloudProvider.googleDrive,
       options: options,
+      encryptionPassphrase: encryptionPassphrase,
+      requireEncryption: requireEncryption,
     );
     return artifacts.dataFile;
   }
@@ -1073,9 +1240,13 @@ class CloudBackupService {
   Future<Map<String, dynamic>> importFromFile(
     File file, {
     File? mediaFile,
+    String? decryptionPassphrase,
   }) async {
     final content = await file.readAsString();
-    var data = jsonDecode(content) as Map<String, dynamic>;
+    var data = await _decodeBackupContent(
+      content,
+      decryptionPassphrase: decryptionPassphrase,
+    );
 
     // Validate backup format
     if (data['app'] != 'NativeTavern') {

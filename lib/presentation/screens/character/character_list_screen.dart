@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -260,46 +259,52 @@ class _EmptyState extends StatelessWidget {
     final l10n = AppLocalizations.of(context);
 
     return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(
-            Icons.people_outline,
-            size: 80,
-            color: AppTheme.textMuted,
-          ),
-          const SizedBox(height: 16),
-          Text(
-            l10n.noCharactersYet,
-            style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                  color: AppTheme.textSecondary,
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Icon(
+              Icons.people_outline,
+              size: 80,
+              color: AppTheme.textMuted,
+            ),
+            const SizedBox(height: 16),
+            Text(
+              l10n.noCharactersYet,
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                    color: AppTheme.textSecondary,
+                  ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              l10n.importCharacter,
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: AppTheme.textMuted,
+                  ),
+            ),
+            const SizedBox(height: 24),
+            Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 16,
+              runSpacing: 12,
+              children: [
+                ElevatedButton.icon(
+                  onPressed: () => context.push(AppRoutes.characterCreate),
+                  icon: const Icon(Icons.add),
+                  label: Text(l10n.createCharacter),
                 ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            l10n.importCharacter,
-            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                  color: AppTheme.textMuted,
+                OutlinedButton.icon(
+                  onPressed: () => context.push(AppRoutes.import_),
+                  icon: const Icon(Icons.file_download),
+                  label: Text(l10n.import),
                 ),
-          ),
-          const SizedBox(height: 24),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              ElevatedButton.icon(
-                onPressed: () => context.push(AppRoutes.characterCreate),
-                icon: const Icon(Icons.add),
-                label: Text(l10n.createCharacter),
-              ),
-              const SizedBox(width: 16),
-              OutlinedButton.icon(
-                onPressed: () => context.push(AppRoutes.import_),
-                icon: const Icon(Icons.file_download),
-                label: Text(l10n.import),
-              ),
-            ],
-          ),
-        ],
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -366,8 +371,7 @@ class _CharacterGridCard extends ConsumerWidget {
   }
 
   Widget _defaultAvatar() {
-    final icon = _getCharacterIcon(character);
-    final color = _getCharacterColor(character);
+    const color = AppTheme.darkDivider;
 
     return Container(
       decoration: BoxDecoration(
@@ -380,42 +384,14 @@ class _CharacterGridCard extends ConsumerWidget {
           ],
         ),
       ),
-      child: Center(
+      child: const Center(
         child: Icon(
-          icon,
+          Icons.person,
           size: 60,
           color: Colors.white,
         ),
       ),
     );
-  }
-
-  IconData _getCharacterIcon(Character character) {
-    // Check if it's a built-in character by ID
-    switch (character.id) {
-      case 'builtin_coding_assistant':
-        return Icons.code;
-      case 'builtin_image_gen_assistant':
-        return Icons.image;
-      case 'builtin_xiaohongshu_copywriter':
-        return Icons.edit_note;
-      default:
-        return Icons.person;
-    }
-  }
-
-  Color _getCharacterColor(Character character) {
-    // Check if it's a built-in character by ID
-    switch (character.id) {
-      case 'builtin_coding_assistant':
-        return const Color(0xFF2196F3); // Blue for coding
-      case 'builtin_image_gen_assistant':
-        return const Color(0xFFE91E63); // Pink for image generation
-      case 'builtin_xiaohongshu_copywriter':
-        return const Color(0xFFFF5722); // Orange/Red for social media
-      default:
-        return AppTheme.darkDivider;
-    }
   }
 }
 
@@ -472,8 +448,7 @@ class _CharacterCompactGridCard extends ConsumerWidget {
   }
 
   Widget _defaultCompactAvatar() {
-    final icon = _getCharacterIcon(character);
-    final color = _getCharacterColor(character);
+    const color = AppTheme.darkDivider;
 
     return Container(
       decoration: BoxDecoration(
@@ -486,40 +461,14 @@ class _CharacterCompactGridCard extends ConsumerWidget {
           ],
         ),
       ),
-      child: Center(
+      child: const Center(
         child: Icon(
-          icon,
+          Icons.person,
           size: 40,
           color: Colors.white,
         ),
       ),
     );
-  }
-
-  IconData _getCharacterIcon(Character character) {
-    switch (character.id) {
-      case 'builtin_coding_assistant':
-        return Icons.code;
-      case 'builtin_image_gen_assistant':
-        return Icons.image;
-      case 'builtin_xiaohongshu_copywriter':
-        return Icons.edit_note;
-      default:
-        return Icons.person;
-    }
-  }
-
-  Color _getCharacterColor(Character character) {
-    switch (character.id) {
-      case 'builtin_coding_assistant':
-        return const Color(0xFF2196F3);
-      case 'builtin_image_gen_assistant':
-        return const Color(0xFFE91E63);
-      case 'builtin_xiaohongshu_copywriter':
-        return const Color(0xFFFF5722);
-      default:
-        return AppTheme.darkDivider;
-    }
   }
 }
 
@@ -662,43 +611,14 @@ class _CharacterListTile extends ConsumerWidget {
       );
     }
 
-    final icon = _getCharacterIcon(character);
-    final color = _getCharacterColor(character);
-
-    return CircleAvatar(
+    return const CircleAvatar(
       radius: 28,
-      backgroundColor: color,
+      backgroundColor: AppTheme.primaryColor,
       child: Icon(
-        icon,
+        Icons.person,
         color: Colors.white,
         size: 28,
       ),
     );
-  }
-
-  IconData _getCharacterIcon(Character character) {
-    switch (character.id) {
-      case 'builtin_coding_assistant':
-        return Icons.code;
-      case 'builtin_image_gen_assistant':
-        return Icons.image;
-      case 'builtin_xiaohongshu_copywriter':
-        return Icons.edit_note;
-      default:
-        return Icons.person;
-    }
-  }
-
-  Color _getCharacterColor(Character character) {
-    switch (character.id) {
-      case 'builtin_coding_assistant':
-        return const Color(0xFF2196F3);
-      case 'builtin_image_gen_assistant':
-        return const Color(0xFFE91E63);
-      case 'builtin_xiaohongshu_copywriter':
-        return const Color(0xFFFF5722);
-      default:
-        return AppTheme.primaryColor;
-    }
   }
 }

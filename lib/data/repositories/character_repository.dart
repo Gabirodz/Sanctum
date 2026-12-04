@@ -1,13 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:drift/drift.dart';
-import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:native_tavern/data/database/database.dart' hide Character;
 import 'package:native_tavern/data/database/database.dart' as db;
 import 'package:native_tavern/data/models/character.dart' as models;
-import 'package:native_tavern/core/utils/png_text_chunks.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
@@ -163,7 +160,7 @@ class CharacterRepository {
   /// Save character avatar
   Future<String> saveAvatar(String characterId, Uint8List imageData) async {
     final avatarDir = Directory(p.join(_dataPath, 'avatars'));
-    if (!await avatarDir.exists()) {
+    if (!avatarDir.existsSync()) {
       await avatarDir.create(recursive: true);
     }
 
@@ -185,66 +182,8 @@ class CharacterRepository {
     return count.length;
   }
 
-  /// Load built-in characters from PNG assets (with embedded character data)
-  Future<void> loadBuiltInCharacters() async {
-    try {
-      final builtInCharacterFiles = [
-        'assets/characters/images/image_generation_assistant.png',
-        'assets/characters/images/xiaohongshu_copywriter.png',
-        'assets/characters/images/coding_assistant.png',
-        'assets/characters/images/cultivation_survival_game.png',
-        'assets/characters/images/marvel_crisis_manager.png',
-        'assets/characters/images/hyrule_adventure_quest.png',
-      ];
-
-      for (final assetPath in builtInCharacterFiles) {
-        try {
-          // Load PNG bytes from assets
-          final byteData = await rootBundle.load(assetPath);
-          final bytes = byteData.buffer.asUint8List();
-
-          // Extract character data from PNG tEXt chunk
-          final base64Data = extractPngTextChunk(bytes, 'ccv3') ??
-              extractPngTextChunk(bytes, 'chara');
-          if (base64Data == null) {
-            debugPrint('No character data found in $assetPath');
-            continue;
-          }
-
-          // Decode base64 and parse JSON (V2/V3 character card format)
-          final jsonString = utf8.decode(base64Decode(base64Data));
-          final json = jsonDecode(jsonString) as Map<String, dynamic>;
-
-          // Extract character ID from embedded data (V2/V3 format has it in data.id)
-          final data = json['data'] as Map<String, dynamic>? ?? json;
-          final characterId = data['id'] as String? ?? _uuid.v4();
-
-          final existing = await getCharacter(characterId);
-          if (existing != null) {
-            // Character already exists, skip
-            continue;
-          }
-
-          // Parse character card (V2/V3 format) - same logic as importFromJson
-          final character = _parseCharacterCard(json, characterId);
-
-          // Save avatar image
-          final avatarPath = await _saveBuiltInAvatar(characterId, bytes);
-          final characterWithAvatar = character.copyWith(
-            assets: models.CharacterAssets(avatarPath: avatarPath),
-          );
-
-          await createCharacter(characterWithAvatar);
-
-          debugPrint('Loaded built-in character: ${character.name}');
-        } catch (e) {
-          debugPrint('Failed to load built-in character from $assetPath: $e');
-        }
-      }
-    } catch (e) {
-      debugPrint('Failed to load built-in characters: $e');
-    }
-  }
+  /// Preinstalled characters are no longer bundled; keep as a no-op for compatibility.
+  Future<void> loadBuiltInCharacters() async {}
 
   /// Parse character card from V1/V2/V3 format JSON
   models.Character _parseCharacterCard(
@@ -353,20 +292,6 @@ class CharacterRepository {
       createdAt: DateTime.now(),
       modifiedAt: DateTime.now(),
     );
-  }
-
-  /// Save built-in avatar to data directory
-  Future<String> _saveBuiltInAvatar(
-      String characterId, Uint8List imageData) async {
-    final avatarDir = Directory(p.join(_dataPath, 'avatars'));
-    if (!await avatarDir.exists()) {
-      await avatarDir.create(recursive: true);
-    }
-
-    final avatarPath = p.join(avatarDir.path, '$characterId.png');
-    await File(avatarPath).writeAsBytes(imageData);
-
-    return avatarPath;
   }
 
   /// Import character from JSON data
@@ -497,17 +422,5 @@ class CharacterRepository {
   String _serializeCharacterBook(models.CharacterBook? book) {
     if (book == null) return '';
     return jsonEncode(book.toJson());
-  }
-
-  Future<void> _deleteCharacterAvatar(String characterId) async {
-    try {
-      final avatarPath = p.join(_dataPath, 'avatars', '$characterId.png');
-      final file = File(avatarPath);
-      if (await file.exists()) {
-        await file.delete();
-      }
-    } catch (e) {
-      debugPrint('Failed to delete avatar: $e');
-    }
   }
 }

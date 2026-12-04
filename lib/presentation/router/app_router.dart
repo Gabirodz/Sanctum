@@ -12,6 +12,8 @@ import 'package:native_tavern/presentation/screens/settings/prompt_manager_scree
 import 'package:native_tavern/presentation/screens/settings/advanced_settings_screen.dart';
 import 'package:native_tavern/presentation/screens/settings/quick_reply_screen.dart';
 import 'package:native_tavern/presentation/screens/settings/background_settings_screen.dart';
+import 'package:native_tavern/presentation/screens/settings/chat_appearance_screen.dart';
+import 'package:native_tavern/presentation/screens/settings/security_settings_screen.dart';
 import 'package:native_tavern/presentation/screens/settings/theme_settings_screen.dart';
 import 'package:native_tavern/presentation/screens/settings/statistics_screen.dart';
 import 'package:native_tavern/presentation/screens/settings/ai_presets_screen.dart';
@@ -62,6 +64,8 @@ abstract class AppRoutes {
   static const advancedSettings = '/advanced-settings';
   static const quickReplies = '/quick-replies';
   static const backgroundSettings = '/background-settings';
+  static const chatAppearance = '/chat-appearance';
+  static const securitySettings = '/security-settings';
   static const themeSettings = '/theme-settings';
   static const statistics = '/statistics';
   static const chatStatistics = '/chat/:id/statistics';
@@ -241,6 +245,12 @@ final appRouterProvider = Provider<GoRouter>((ref) {
         name: 'backgroundSettings',
         parentNavigatorKey: _rootNavigatorKey,
         builder: (context, state) => const BackgroundSettingsScreen(),
+      ),
+      GoRoute(
+        path: AppRoutes.chatAppearance,
+        name: 'chatAppearance',
+        parentNavigatorKey: _rootNavigatorKey,
+        builder: (context, state) => const ChatAppearanceScreen(),
       ),
       GoRoute(
         path: AppRoutes.themeSettings,
@@ -458,6 +468,12 @@ final appRouterProvider = Provider<GoRouter>((ref) {
         name: 'storageManagement',
         parentNavigatorKey: _rootNavigatorKey,
         builder: (context, state) => const StorageManagementScreen(),
+      ),
+      GoRoute(
+        path: AppRoutes.securitySettings,
+        name: 'securitySettings',
+        parentNavigatorKey: _rootNavigatorKey,
+        builder: (context, state) => const SecuritySettingsScreen(),
       ),
     ],
     errorBuilder: (context, state) => Scaffold(

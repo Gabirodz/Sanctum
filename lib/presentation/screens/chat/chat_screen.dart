@@ -10,6 +10,7 @@ import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:native_tavern/data/models/character.dart';
 import 'package:native_tavern/data/models/chat.dart';
+import 'package:native_tavern/data/models/chat_appearance_settings.dart';
 import 'package:native_tavern/data/models/chat_background.dart';
 import 'package:native_tavern/data/models/live2d.dart';
 import 'package:native_tavern/data/models/rpg/rpg.dart';
@@ -61,6 +62,7 @@ import 'package:native_tavern/presentation/widgets/chat/visual_novel_message_vie
 import 'package:native_tavern/presentation/widgets/chat/tts_playback_controls.dart';
 import 'package:native_tavern/presentation/widgets/chat/tool_activity_panel.dart';
 import 'package:native_tavern/presentation/widgets/chat/sprite_display.dart';
+import 'package:native_tavern/presentation/widgets/chat/venice_security_inspector_sheet.dart';
 import 'package:native_tavern/presentation/widgets/live2d/live2d_character_view.dart';
 import 'package:native_tavern/presentation/widgets/live2d/live2d_stage_gestures.dart';
 import 'package:native_tavern/presentation/widgets/rpg/rpg_game_panel.dart';
@@ -1306,6 +1308,17 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             tooltip: l10n.regenerate,
             onPressed: _regenerateMessage,
           ),
+        if (llmConfig.provider == LLMProvider.venice)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            child: Center(
+              child: VeniceSecurityBadge(
+                isE2eeModelHint: llmConfig.veniceE2eeEnabled &&
+                    llmConfig.model.toLowerCase().contains('e2ee'),
+                onTap: () => VeniceSecurityInspectorSheet.show(context),
+              ),
+            ),
+          ),
         AdaptivePopupMenuButton<String>(
           itemBuilder: (context) => [
             PopupMenuItem(
@@ -1451,6 +1464,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                 contentPadding: EdgeInsets.zero,
               ),
             ),
+            const PopupMenuItem(
+              key: Key('chat-appearance-menu'),
+              value: 'chat_appearance',
+              child: ListTile(
+                leading: Icon(Icons.format_color_text),
+                title: Text('Chat Appearance'),
+                contentPadding: EdgeInsets.zero,
+              ),
+            ),
             PopupMenuItem(
               value: 'export',
               child: ListTile(
@@ -1537,6 +1559,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                 break;
               case 'memory_usage':
                 _showMemoryUsage();
+                break;
+              case 'chat_appearance':
+                context.push(AppRoutes.chatAppearance);
                 break;
               case 'export':
                 _showExportDialog();
@@ -1686,6 +1711,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   Widget _buildVisualNovelView(ActiveChatState chatState) {
     final character = chatState.character;
     final live2d = character?.assets?.live2d;
+    final appearance = ref.watch(
+      appSettingsProvider.select((s) => s.chatAppearance),
+    );
 
     Widget buildContent(Live2DConfig? configOverride) {
       return Live2DBackgroundTapRegion(
@@ -1711,6 +1739,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                 character: chatState.character,
                 characterForMessage: chatState.characterForMessage,
                 isGenerating: chatState.isGenerating,
+                appearance: appearance,
                 onLongPress: (message) => _showMessageOptionsForVisualNovel(
                   context,
                   message,
@@ -1936,6 +1965,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final background = backgroundAsync.valueOrNull ?? ChatBackground.none;
     final hasBackground = background.type != BackgroundType.none ||
         chatState.character?.assets?.live2d?.enabled == true;
+    final appearance = ref.watch(
+      appSettingsProvider.select((s) => s.chatAppearance),
+    );
+    final layoutMode = ref.watch(
+      appSettingsProvider.select((s) => s.chatLayoutMode),
+    );
 
     return NotificationListener<ScrollNotification>(
       onNotification: (notification) {
@@ -1984,10 +2019,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           final message = chatState.messages[actualIndex];
           final isLast = actualIndex == chatState.messages.length - 1;
 
-          final layoutMode = ref.watch(
-            appSettingsProvider.select((s) => s.chatLayoutMode),
-          );
-
           return _MessageBubble(
             key: _messageKeys.putIfAbsent(
               message.id,
@@ -2005,7 +2036,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                     chatState.generatingMessageIds.isEmpty),
             isLast: isLast,
             hasBackground: hasBackground,
-            bubbleOpacity: background.bubbleOpacity,
+            bubbleOpacity: appearance.effectiveBubbleOpacity,
+            appearance: appearance,
             layoutMode: layoutMode,
             highlighted: _highlightedMessageId == message.id,
             onSwipe: (swipeIndex) {
@@ -3222,6 +3254,7 @@ class _MessageBubble extends StatefulWidget {
   final bool isLast;
   final bool hasBackground;
   final double bubbleOpacity;
+  final ChatAppearanceSettings appearance;
   final String layoutMode;
   final bool highlighted;
   final void Function(int) onSwipe;
@@ -3243,7 +3276,8 @@ class _MessageBubble extends StatefulWidget {
     required this.isGenerating,
     required this.isLast,
     this.hasBackground = false,
-    this.bubbleOpacity = 0.8,
+    this.bubbleOpacity = 1.0,
+    this.appearance = const ChatAppearanceSettings(),
     this.layoutMode = 'bubble',
     this.highlighted = false,
     required this.onSwipe,
@@ -3279,8 +3313,14 @@ class _MessageBubbleState extends State<_MessageBubble> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
     final isUser = widget.message.role == MessageRole.user;
     final hasSwipes = widget.message.swipes.length > 1;
+    final appearance = widget.appearance;
+    final userTextColor = appearance.userTextColorValue ?? Colors.white;
+    final assistantTextColor =
+        appearance.assistantTextColorValue ?? theme.colorScheme.onSurface;
+    final messageTextColor = isUser ? userTextColor : assistantTextColor;
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
@@ -3305,7 +3345,7 @@ class _MessageBubbleState extends State<_MessageBubble> {
                     ),
                     decoration: _buildMessageDecoration(isUser),
                     child: _isEditing
-                        ? _buildEditField()
+                        ? _buildEditField(messageTextColor)
                         : Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
@@ -3321,9 +3361,14 @@ class _MessageBubbleState extends State<_MessageBubble> {
                               else
                                 MessageContentWidget(
                                   content: widget.message.content,
-                                  textColor: isUser
-                                      ? Colors.white
-                                      : AppTheme.textPrimary,
+                                  textColor: messageTextColor,
+                                  fontSize: appearance.fontSize,
+                                  actionTextColor:
+                                      appearance.actionTextColorValue,
+                                  italicizeActions: appearance.italicizeActions,
+                                  dialogueTextColor:
+                                      appearance.dialogueTextColorValue,
+                                  boldTextColor: appearance.boldTextColorValue,
                                   selectable: true,
                                   onLongPress: () =>
                                       _showMessageOptions(context),
@@ -3424,20 +3469,30 @@ class _MessageBubbleState extends State<_MessageBubble> {
   }
 
   BoxDecoration _buildMessageDecoration(bool isUser) {
-    final isTransparent = widget.layoutMode == 'transparent';
+    final theme = Theme.of(context);
+    final appearance = widget.appearance;
+    final effectiveOpacity = appearance.effectiveBubbleOpacity;
+    final userBubbleBase =
+        appearance.userBubbleColorValue ?? theme.colorScheme.secondary;
+    final assistantBubbleBase =
+        appearance.assistantBubbleColorValue ?? theme.cardColor;
+    final isTransparent =
+        widget.layoutMode == 'transparent' && !appearance.removeBubbleTransparency;
 
     if (isTransparent && widget.hasBackground) {
-      // Transparent mode: very light background with blur effect
+      // Transparent mode: translucent glass effect
+      final glassAlpha = math.min(effectiveOpacity, 0.35);
       return BoxDecoration(
         color: isUser
-            ? AppTheme.accentColor.withValues(alpha: 0.35)
-            : Colors.black.withValues(alpha: 0.35),
+            ? userBubbleBase.withValues(alpha: glassAlpha)
+            : (appearance.assistantBubbleColorValue ?? Colors.black)
+                .withValues(alpha: glassAlpha),
         borderRadius: BorderRadius.circular(16),
         border: Border.all(
           color: widget.highlighted
-              ? Theme.of(context).colorScheme.tertiary
+              ? theme.colorScheme.tertiary
               : isUser
-                  ? AppTheme.accentColor.withValues(alpha: 0.5)
+                  ? userBubbleBase.withValues(alpha: 0.5)
                   : Colors.white.withValues(alpha: 0.3),
           width: widget.highlighted ? 3 : 1,
         ),
@@ -3451,19 +3506,17 @@ class _MessageBubbleState extends State<_MessageBubble> {
         ],
       );
     } else {
-      // Classic bubble mode
+      // Classic bubble mode (solid opaque when removeBubbleTransparency is true)
+      final baseColor = isUser ? userBubbleBase : assistantBubbleBase;
+      final bubbleColor = effectiveOpacity < 1.0
+          ? baseColor.withValues(alpha: effectiveOpacity)
+          : baseColor;
       return BoxDecoration(
-        color: isUser
-            ? (widget.hasBackground
-                ? AppTheme.accentColor.withValues(alpha: widget.bubbleOpacity)
-                : AppTheme.accentColor)
-            : (widget.hasBackground
-                ? AppTheme.darkCard.withValues(alpha: widget.bubbleOpacity)
-                : AppTheme.darkCard),
+        color: bubbleColor,
         borderRadius: BorderRadius.circular(16),
         border: widget.highlighted
             ? Border.all(
-                color: Theme.of(context).colorScheme.tertiary,
+                color: theme.colorScheme.tertiary,
                 width: 3,
               )
             : null,
@@ -3619,7 +3672,7 @@ class _MessageBubbleState extends State<_MessageBubble> {
     );
   }
 
-  Widget _buildEditField() {
+  Widget _buildEditField(Color textColor) {
     final l10n = AppLocalizations.of(context);
     return Column(
       children: [
@@ -3627,6 +3680,10 @@ class _MessageBubbleState extends State<_MessageBubble> {
           controller: _editController,
           maxLines: null,
           autofocus: true,
+          style: TextStyle(
+            color: textColor,
+            fontSize: widget.appearance.fontSize,
+          ),
           decoration: const InputDecoration(
             border: InputBorder.none,
             isDense: true,

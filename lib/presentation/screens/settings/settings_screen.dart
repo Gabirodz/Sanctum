@@ -85,6 +85,16 @@ class SettingsScreen extends ConsumerWidget {
             onTap: () => context.push(AppRoutes.backgroundSettings),
           ),
           ListTile(
+            key: const Key('chat-appearance-settings-tile'),
+            leading: const Icon(Icons.format_color_text),
+            title: const Text('Chat Appearance'),
+            subtitle: const Text(
+              'Font size, bubble colors, action & dialogue highlights',
+            ),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => context.push(AppRoutes.chatAppearance),
+          ),
+          ListTile(
             key: const Key('memory-inbox-settings-tile'),
             leading: const Icon(Icons.memory),
             title: Text(l10n.memoryInbox),
@@ -209,6 +219,16 @@ class SettingsScreen extends ConsumerWidget {
           ),
           const Divider(height: 32),
           _buildSectionHeader(context, l10n.settings),
+          ListTile(
+            key: const Key('security-settings-tile'),
+            leading: const Icon(Icons.enhanced_encryption),
+            title: const Text('Security & Vault'),
+            subtitle: const Text(
+              'Encrypted database lock, passphrase & screen security',
+            ),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => context.push(AppRoutes.securitySettings),
+          ),
           const _LanguageTile(),
           ListTile(
             leading: const Icon(Icons.palette),

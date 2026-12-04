@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui';
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:native_tavern/data/models/chat.dart';
 import 'package:native_tavern/data/models/character.dart';
@@ -11,6 +12,16 @@ import 'package:file_picker/file_picker.dart';
 /// Compatible with SillyTavern JSONL format
 class ChatExportService {
   static const List<String> _supportedImportExtensions = ['jsonl', 'json'];
+  static const String _tempExportSubdir = 'chat_exports';
+
+  final Future<Directory> Function() _tempDirectoryProvider;
+  final Future<ShareResult> Function(ShareParams params) _shareHandler;
+
+  ChatExportService({
+    Future<Directory> Function()? tempDirectoryProvider,
+    Future<ShareResult> Function(ShareParams params)? shareHandler,
+  })  : _tempDirectoryProvider = tempDirectoryProvider ?? getTemporaryDirectory,
+        _shareHandler = shareHandler ?? SharePlus.instance.share;
 
   /// Export chat to SillyTavern-compatible JSONL format
   ///
@@ -103,7 +114,41 @@ class ChatExportService {
     return const JsonEncoder.withIndent('  ').convert(data);
   }
 
-  /// Save exported chat to file and share
+  String _safeFileNameSegment(String value, {String fallback = 'chat'}) {
+    final sanitized = value
+        .replaceAll(RegExp(r'[^A-Za-z0-9._-]+'), '_')
+        .replaceAll(RegExp(r'_+'), '_')
+        .replaceAll(RegExp(r'^\.+|\.+$'), '');
+    if (sanitized.isEmpty) return fallback;
+    return sanitized.length > 64 ? sanitized.substring(0, 64) : sanitized;
+  }
+
+  /// Removes any temporary plaintext chat export files left in the temporary
+  /// export directory. Returns the number of files deleted.
+  Future<int> cleanupTemporaryExports() async {
+    var deleted = 0;
+    try {
+      final tempDir = await _tempDirectoryProvider();
+      final exportDir = Directory(p.join(tempDir.path, _tempExportSubdir));
+      if (!await exportDir.exists()) return 0;
+      await for (final entity in exportDir.list(followLinks: false)) {
+        if (entity is File) {
+          try {
+            await entity.delete();
+            deleted++;
+          } catch (_) {
+            // Best-effort cleanup.
+          }
+        }
+      }
+    } catch (_) {
+      // Best-effort cleanup.
+    }
+    return deleted;
+  }
+
+  /// Save exported chat to a transient temp file, invoke the share sheet, and
+  /// immediately delete the temporary plaintext file once sharing finishes.
   Future<void> exportAndShare(
     Chat chat,
     List<ChatMessage> messages,
@@ -117,18 +162,34 @@ class ChatExportService {
         : await exportToJson(chat, messages, character, userName: userName);
 
     final extension = useJsonl ? 'jsonl' : 'json';
-    final fileName = '${character.name}_${chat.id}.$extension';
+    final safeName = _safeFileNameSegment(character.name, fallback: 'character');
+    final safeChatId = _safeFileNameSegment(chat.id, fallback: 'chat');
+    final fileName = '${safeName}_$safeChatId.$extension';
 
-    // Get temp directory
-    final tempDir = await getTemporaryDirectory();
-    final file = File('${tempDir.path}/$fileName');
-    await file.writeAsString(content);
+    // Prune any stale temp exports from interrupted prior shares first.
+    await cleanupTemporaryExports();
 
-    await SharePlus.instance.share(ShareParams(
-      files: [XFile(file.path)],
-      subject: 'Chat with ${character.name}',
-      sharePositionOrigin: sharePositionOrigin,
-    ));
+    final tempDir = await _tempDirectoryProvider();
+    final exportDir = Directory(p.join(tempDir.path, _tempExportSubdir));
+    await exportDir.create(recursive: true);
+    final file = File(p.join(exportDir.path, fileName));
+    await file.writeAsString(content, flush: true);
+
+    try {
+      await _shareHandler(ShareParams(
+        files: [XFile(file.path)],
+        subject: 'Chat with ${character.name}',
+        sharePositionOrigin: sharePositionOrigin,
+      ));
+    } finally {
+      try {
+        if (await file.exists()) {
+          await file.delete();
+        }
+      } catch (_) {
+        // Best-effort cleanup.
+      }
+    }
   }
 
   /// Save exported chat to downloads folder

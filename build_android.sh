@@ -40,27 +40,60 @@ require_file() {
     [ -f "$1" ] || fail "Required file not found: $1"
 }
 
-# Set environment variables for build
-export JAVA_HOME="/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home"
-export PATH="$JAVA_HOME/bin:$PATH"
-export ANDROID_HOME="/opt/homebrew/share/android-commandlinetools"
+sha256_file() {
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    elif command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        fail "Neither shasum nor sha256sum is available to compute SHA-256 checksums"
+    fi
+}
+
+# Set environment variables for build. The Homebrew paths are used on the macOS
+# release machine; elsewhere (Windows/Linux) the existing environment is kept and
+# Flutter resolves the JDK and Android SDK from its own configuration.
+MACOS_JAVA_HOME="/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home"
+MACOS_ANDROID_HOME="/opt/homebrew/share/android-commandlinetools"
+if [ -d "$MACOS_JAVA_HOME" ]; then
+    export JAVA_HOME="$MACOS_JAVA_HOME"
+    export PATH="$JAVA_HOME/bin:$PATH"
+fi
+if [ -d "$MACOS_ANDROID_HOME" ]; then
+    export ANDROID_HOME="$MACOS_ANDROID_HOME"
+fi
 
 echo "Environment configured:"
-echo "JAVA_HOME: $JAVA_HOME"
-echo "ANDROID_HOME: $ANDROID_HOME"
+echo "JAVA_HOME: ${JAVA_HOME:-<unset; resolved by Flutter>}"
+echo "ANDROID_HOME: ${ANDROID_HOME:-<unset; resolved by Flutter>}"
+
+# ANDROID_DEBUG_SIGNING=true builds a release-mode APK signed with the local
+# debug key, for device testing on machines without the release keystore.
+# Such artifacts get a distinct filename and must never be distributed.
+ANDROID_DEBUG_SIGNING="${ANDROID_DEBUG_SIGNING:-false}"
 
 require_file "pubspec.yaml"
-require_file "config/upload-keystore.jks"
-require_file "config/key.properties"
-require_file "config/backcloud.config"
 require_file "tool/build_android_release.dart"
+if [ "$ANDROID_DEBUG_SIGNING" = true ]; then
+    echo "WARNING: ANDROID_DEBUG_SIGNING=true: signing with the local debug key."
+    echo "WARNING: The APK is for local device testing only. Do not upload or distribute it."
+else
+    require_file "config/upload-keystore.jks"
+    require_file "config/key.properties"
+    require_file "config/backcloud.config"
+fi
 
-VERSION=$(awk '/^version:/ {print $2; exit}' pubspec.yaml)
+VERSION=$(awk '/^version:/ {print $2; exit}' pubspec.yaml | tr -d '\r')
 [[ "$VERSION" == *+* ]] || fail "pubspec version must include a build number"
-FINAL_APK="release/NativeTavern_v${VERSION}_Android.apk"
-FINAL_AAB="release/NativeTavern_v${VERSION}_Android.aab"
+if [ "$ANDROID_DEBUG_SIGNING" = true ]; then
+    FINAL_APK="release/NativeTavern_v${VERSION}_Android_debugsigned.apk"
+    FINAL_AAB=""
+else
+    FINAL_APK="release/NativeTavern_v${VERSION}_Android.apk"
+    FINAL_AAB="release/NativeTavern_v${VERSION}_Android.aab"
+    [[ ! -e "$FINAL_AAB" ]] || fail "Release artifact already exists: $FINAL_AAB"
+fi
 [[ ! -e "$FINAL_APK" ]] || fail "Release artifact already exists: $FINAL_APK"
-[[ ! -e "$FINAL_AAB" ]] || fail "Release artifact already exists: $FINAL_AAB"
 
 echo "Cleaning previous Flutter build output..."
 flutter clean
@@ -73,7 +106,20 @@ echo "Restoring committed Flutter dependencies..."
 flutter pub get --offline
 
 echo "Generating App Icons..."
-flutter pub run flutter_launcher_icons
+if [ -d "ios/Runner/Assets.xcassets/AppIcon.appiconset" ]; then
+    flutter pub run flutter_launcher_icons
+else
+    # The iOS asset catalog is not tracked in Git, so checkouts without a
+    # generated iOS project (e.g. Windows) generate the Android icons only.
+    ANDROID_ICON_CONFIG="$FLUTTER_STATE_DIR/flutter_launcher_icons_android.yaml"
+    {
+        echo "flutter_launcher_icons:"
+        grep -E '^  [A-Za-z_]+:[[:space:]]*[^[:space:]#]' flutter_launcher_icons.yaml | grep -vE '^  ios:' || true
+        echo "  ios: false"
+    } > "$ANDROID_ICON_CONFIG"
+    echo "iOS asset catalog not found; generating Android launcher icons only"
+    flutter pub run flutter_launcher_icons -f "$ANDROID_ICON_CONFIG"
+fi
 
 echo "=== Configuring Release Signing ==="
 CONFIG_KEYSTORE="config/upload-keystore.jks"
@@ -81,12 +127,18 @@ CONFIG_KEY_PROPERTIES="config/key.properties"
 KEYSTORE_PATH="android/app/upload-keystore.jks"
 KEY_PROPERTIES="android/key.properties"
 
-# Copy keystore and key.properties to android directory
-echo "Copying signing files to android directory..."
 mkdir -p android/app
-cp "$CONFIG_KEYSTORE" "$KEYSTORE_PATH"
-cp "$CONFIG_KEY_PROPERTIES" "$KEY_PROPERTIES"
-echo "Signing files copied to android directory"
+if [ "$ANDROID_DEBUG_SIGNING" = true ]; then
+    # Without android/key.properties the Gradle template falls back to the debug key.
+    rm -f "$KEYSTORE_PATH" "$KEY_PROPERTIES"
+    echo "Debug signing: removed any copied release signing files from android/"
+else
+    # Copy keystore and key.properties to android directory
+    echo "Copying signing files to android directory..."
+    cp "$CONFIG_KEYSTORE" "$KEYSTORE_PATH"
+    cp "$CONFIG_KEY_PROPERTIES" "$KEY_PROPERTIES"
+    echo "Signing files copied to android directory"
+fi
 
 # Configure build.gradle.kts for release signing (Kotlin DSL - new Flutter format)
 BUILD_GRADLE_KTS="android/app/build.gradle.kts"
@@ -95,9 +147,17 @@ BUILD_GRADLE="android/app/build.gradle"
 if [ -f "$BUILD_GRADLE_KTS" ]; then
     echo "Configuring signing for build.gradle.kts (Kotlin DSL)..."
 
-    # Check if signing config already exists
-    if ! grep -q "keystoreProperties" "$BUILD_GRADLE_KTS"; then
+    # Check if the current signing template already exists
+    if ! grep -q "build_android.sh signing template v2" "$BUILD_GRADLE_KTS"; then
         echo "Adding signing configuration to build.gradle.kts..."
+
+        # Newer Flutter templates (Kotlin 2.2+) set the JVM target with
+        # `kotlin { compilerOptions { ... } }`; the legacy `kotlinOptions` DSL is a
+        # compile error there. Follow whichever form `flutter create` generated.
+        USE_KOTLIN_COMPILER_OPTIONS=false
+        if grep -q "compilerOptions" "$BUILD_GRADLE_KTS"; then
+            USE_KOTLIN_COMPILER_OPTIONS=true
+        fi
 
         # Create a new build.gradle.kts with proper signing config
         cat > "$BUILD_GRADLE_KTS" << 'GRADLE_KTS_CONTENT'
@@ -150,7 +210,14 @@ android {
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release")
+            // build_android.sh signing template v2: android/key.properties is
+            // absent only when ANDROID_DEBUG_SIGNING=true; the script otherwise
+            // requires config/key.properties and copies it here.
+            signingConfig = if (keystorePropertiesFile.exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 }
@@ -159,6 +226,11 @@ flutter {
     source = "../.."
 }
 GRADLE_KTS_CONTENT
+        if [ "$USE_KOTLIN_COMPILER_OPTIONS" = true ]; then
+            perl -0777 -i -pe 's|\n    kotlinOptions \{\n        jvmTarget = JavaVersion\.VERSION_17\.toString\(\)\n    \}\n||; s|\nflutter \{|\nkotlin {\n    compilerOptions {\n        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17\n    }\n}\n\nflutter {|' "$BUILD_GRADLE_KTS"
+            grep -q "kotlinOptions" "$BUILD_GRADLE_KTS" && fail "Could not migrate kotlinOptions in $BUILD_GRADLE_KTS"
+            echo "Using kotlin.compilerOptions for the JVM target"
+        fi
         echo "Signing configuration added to build.gradle.kts"
     else
         echo "Signing configuration already exists in build.gradle.kts"
@@ -184,6 +256,22 @@ elif [ -f "$BUILD_GRADLE" ]; then
     fi
 else
     echo "Warning: Neither build.gradle.kts nor build.gradle found"
+fi
+
+echo "=== Configuring Gradle properties ==="
+GRADLE_PROPERTIES="android/gradle.properties"
+AGP_MAJOR=$(grep -hoE 'com\.android\.application"?\)?[[:space:]]+version[[:space:]]+"[0-9]+' \
+    android/settings.gradle.kts android/settings.gradle 2>/dev/null | grep -oE '[0-9]+$' | head -1 || true)
+if [ -n "$AGP_MAJOR" ] && [ "$AGP_MAJOR" -ge 9 ]; then
+    # AGP 9 rejects getDefaultProguardFile('proguard-android.txt') by default, and
+    # flutter_inappwebview_android (1.1.3, latest on pub.dev) still uses it.
+    touch "$GRADLE_PROPERTIES"
+    if grep -q '^android\.r8\.proguardAndroidTxt\.disallowed=' "$GRADLE_PROPERTIES"; then
+        perl -i -pe 's|^android\.r8\.proguardAndroidTxt\.disallowed=.*|android.r8.proguardAndroidTxt.disallowed=false|' "$GRADLE_PROPERTIES"
+    else
+        printf '\n# Added by build_android.sh: flutter_inappwebview_android uses proguard-android.txt\nandroid.r8.proguardAndroidTxt.disallowed=false\n' >> "$GRADLE_PROPERTIES"
+    fi
+    echo "AGP $AGP_MAJOR detected: allowed proguard-android.txt for legacy plugins"
 fi
 
 echo "Configuring Android permissions..."
@@ -239,10 +327,84 @@ if [ -f "$ANDROID_MANIFEST" ]; then
         fi
     done
 
-    # Add usesCleartextTraffic if not present
-    if ! grep -q "android:usesCleartextTraffic" "$ANDROID_MANIFEST"; then
-        perl -i -pe 's|<application|<application android:usesCleartextTraffic="true"|' "$ANDROID_MANIFEST"
-        echo "Added usesCleartextTraffic to AndroidManifest.xml"
+    # Write Android security XML configs (cleartext network policy + Android 12+ data extraction rules)
+    ANDROID_RES_XML_DIR="android/app/src/main/res/xml"
+    NETWORK_SECURITY_CONFIG_XML="$ANDROID_RES_XML_DIR/network_security_config.xml"
+    DATA_EXTRACTION_RULES_XML="$ANDROID_RES_XML_DIR/data_extraction_rules.xml"
+    mkdir -p "$ANDROID_RES_XML_DIR"
+
+    cat > "$NETWORK_SECURITY_CONFIG_XML" << 'NETWORK_SECURITY_CONFIG_CONTENT'
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">10.0.2.2</domain>
+    </domain-config>
+</network-security-config>
+NETWORK_SECURITY_CONFIG_CONTENT
+    echo "Wrote $NETWORK_SECURITY_CONFIG_XML"
+
+    cat > "$DATA_EXTRACTION_RULES_XML" << 'DATA_EXTRACTION_RULES_CONTENT'
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="external" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="external" path="." />
+    </device-transfer>
+</data-extraction-rules>
+DATA_EXTRACTION_RULES_CONTENT
+    echo "Wrote $DATA_EXTRACTION_RULES_XML"
+
+    # Remove app-wide cleartext traffic flag; cleartext is restricted via network_security_config.xml
+    if grep -q "android:usesCleartextTraffic" "$ANDROID_MANIFEST"; then
+        perl -i -pe 's|\s*android:usesCleartextTraffic="[^"]*"||g' "$ANDROID_MANIFEST"
+        echo "Removed android:usesCleartextTraffic from AndroidManifest.xml"
+    fi
+
+    # Restrict cleartext HTTP to loopback/emulator hosts via networkSecurityConfig
+    if grep -q "android:networkSecurityConfig" "$ANDROID_MANIFEST"; then
+        perl -i -pe 's|android:networkSecurityConfig="[^"]*"|android:networkSecurityConfig="\@xml/network_security_config"|g' "$ANDROID_MANIFEST"
+        echo "Set android:networkSecurityConfig=\"@xml/network_security_config\" in AndroidManifest.xml"
+    else
+        perl -i -pe 's|<application\b|<application android:networkSecurityConfig="\@xml/network_security_config"|' "$ANDROID_MANIFEST"
+        echo "Added android:networkSecurityConfig=\"@xml/network_security_config\" to AndroidManifest.xml"
+    fi
+
+    # Disable Android Auto Backup and Android 12+ cloud/device-to-device extraction so local vault files are never transferred automatically
+    if grep -q "android:allowBackup" "$ANDROID_MANIFEST"; then
+        perl -i -pe 's|android:allowBackup="[^"]*"|android:allowBackup="false"|g' "$ANDROID_MANIFEST"
+        echo "Set android:allowBackup=\"false\" in AndroidManifest.xml"
+    else
+        perl -i -pe 's|<application\b|<application android:allowBackup="false"|' "$ANDROID_MANIFEST"
+        echo "Added android:allowBackup=\"false\" to AndroidManifest.xml"
+    fi
+
+    if grep -q "android:fullBackupContent" "$ANDROID_MANIFEST"; then
+        perl -i -pe 's|android:fullBackupContent="[^"]*"|android:fullBackupContent="false"|g' "$ANDROID_MANIFEST"
+        echo "Set android:fullBackupContent=\"false\" in AndroidManifest.xml"
+    else
+        perl -i -pe 's|<application\b|<application android:fullBackupContent="false"|' "$ANDROID_MANIFEST"
+        echo "Added android:fullBackupContent=\"false\" to AndroidManifest.xml"
+    fi
+
+    if grep -q "android:dataExtractionRules" "$ANDROID_MANIFEST"; then
+        perl -i -pe 's|android:dataExtractionRules="[^"]*"|android:dataExtractionRules="\@xml/data_extraction_rules"|g' "$ANDROID_MANIFEST"
+        echo "Set android:dataExtractionRules=\"@xml/data_extraction_rules\" in AndroidManifest.xml"
+    else
+        perl -i -pe 's|<application\b|<application android:dataExtractionRules="\@xml/data_extraction_rules"|' "$ANDROID_MANIFEST"
+        echo "Added android:dataExtractionRules=\"@xml/data_extraction_rules\" to AndroidManifest.xml"
     fi
 
     # Set app name to "Native Tavern"
@@ -264,7 +426,7 @@ STRINGS_XML="android/app/src/main/res/values/strings.xml"
 
 if [ -f "$BACKCLOUD_CONFIG" ]; then
     # Android server auth requires the Web OAuth client, not the iOS client.
-    WEB_CLIENT_ID=$(grep '^desk_client_id=' "$BACKCLOUD_CONFIG" | cut -d'=' -f2)
+    WEB_CLIENT_ID=$(grep '^desk_client_id=' "$BACKCLOUD_CONFIG" | cut -d'=' -f2 | tr -d '\r')
     if [ -n "$WEB_CLIENT_ID" ]; then
         # Create or update strings.xml with web client ID
         mkdir -p "$(dirname "$STRINGS_XML")"
@@ -283,17 +445,21 @@ else
     echo "Warning: $BACKCLOUD_CONFIG not found, skipping Google Sign-In configuration"
 fi
 
-echo "=== Adding Region Detection Code to MainActivity ==="
-# Create the correct package directory and MainActivity.kt with region detection code
+echo "=== Adding Region Detection & Security Channel Code to MainActivity ==="
+# Create the correct package directory and MainActivity.kt with region detection and FLAG_SECURE support
 MAIN_ACTIVITY_DIR="android/app/src/main/kotlin/com/miaomiaoxworld/nativetavern"
 MAIN_ACTIVITY_PATH="$MAIN_ACTIVITY_DIR/MainActivity.kt"
+# Remove the duplicate default package path generated by `flutter create` (`native_tavern` vs `nativetavern`)
+rm -rf "android/app/src/main/kotlin/com/miaomiaoxworld/native_tavern"
 mkdir -p "$MAIN_ACTIVITY_DIR"
 if true; then
     cat > "$MAIN_ACTIVITY_PATH" << 'MAIN_ACTIVITY_CONTENT'
 package com.miaomiaoxworld.nativetavern
 
 import android.content.Context
+import android.os.Bundle
 import android.telephony.TelephonyManager
+import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -301,6 +467,12 @@ import java.util.Locale
 
 class MainActivity : FlutterActivity() {
     private val CHANNEL = "com.nativetavern/region"
+    private val SECURITY_CHANNEL = "com.nativetavern/security"
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        super.onCreate(savedInstanceState)
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -309,6 +481,25 @@ class MainActivity : FlutterActivity() {
             when (call.method) {
                 "isChinaRegion" -> {
                     result.success(isChinaRegion())
+                }
+                else -> {
+                    result.notImplemented()
+                }
+            }
+        }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SECURITY_CHANNEL).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "setFlagSecure" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    runOnUiThread {
+                        if (enabled) {
+                            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                        } else {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                        }
+                        result.success(true)
+                    }
                 }
                 else -> {
                     result.notImplemented()
@@ -345,7 +536,7 @@ class MainActivity : FlutterActivity() {
     }
 }
 MAIN_ACTIVITY_CONTENT
-    echo "Created MainActivity.kt with region detection code"
+    echo "Created MainActivity.kt with region detection and security channel code"
 fi
 
 echo "Android configuration complete!"
@@ -363,6 +554,18 @@ flutter build apk --release --no-pub
 echo "Copying APK to release directory..."
 cp build/app/outputs/flutter-apk/app-release.apk "$FINAL_APK"
 echo "APK saved to $FINAL_APK"
+
+if [ "$ANDROID_DEBUG_SIGNING" = true ]; then
+    echo ""
+    echo "=============================================="
+    echo "Debug-signed Build Complete! (local testing only)"
+    echo "=============================================="
+    echo "APK (debug-signed, do not distribute): $FINAL_APK"
+    echo "APK SHA-256: $(sha256_file "$FINAL_APK")"
+    echo "AAB skipped: Google Play rejects debug-signed bundles"
+    echo "=============================================="
+    exit 0
+fi
 
 echo ""
 echo "Building Android App Bundle (AAB) for Google Play..."
@@ -382,8 +585,8 @@ echo "Build Complete!"
 echo "=============================================="
 echo "APK (直接分发): $FINAL_APK"
 echo "AAB (Google Play): $FINAL_AAB"
-echo "APK SHA-256: $(shasum -a 256 "$FINAL_APK" | awk '{print $1}')"
-echo "AAB SHA-256: $(shasum -a 256 "$FINAL_AAB" | awk '{print $1}')"
+echo "APK SHA-256: $(sha256_file "$FINAL_APK")"
+echo "AAB SHA-256: $(sha256_file "$FINAL_AAB")"
 echo ""
 echo "Note: 上传到 Google Play 请使用 .aab 文件"
 echo "=============================================="

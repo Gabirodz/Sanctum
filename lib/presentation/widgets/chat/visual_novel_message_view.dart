@@ -3,8 +3,10 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:native_tavern/data/models/chat.dart';
+import 'package:native_tavern/data/models/chat_appearance_settings.dart';
 import 'package:native_tavern/data/models/character.dart';
 import 'package:native_tavern/l10n/generated/app_localizations.dart';
+import 'package:native_tavern/presentation/providers/settings_providers.dart';
 import 'package:native_tavern/presentation/theme/app_theme.dart';
 import 'package:native_tavern/presentation/widgets/chat/message_content_widget.dart';
 import 'package:native_tavern/presentation/widgets/chat/data_bank_citation_preview.dart';
@@ -18,6 +20,7 @@ class VisualNovelMessageView extends ConsumerStatefulWidget {
   final Character? character;
   final Character? Function(ChatMessage message)? characterForMessage;
   final bool isGenerating;
+  final ChatAppearanceSettings? appearance;
   final void Function(ChatMessage message) onLongPress;
   final void Function(int swipeIndex, String messageId) onSwipe;
 
@@ -27,6 +30,7 @@ class VisualNovelMessageView extends ConsumerStatefulWidget {
     this.character,
     this.characterForMessage,
     this.isGenerating = false,
+    this.appearance,
     required this.onLongPress,
     required this.onSwipe,
   });
@@ -81,6 +85,13 @@ class _VisualNovelMessageViewState
       return const SizedBox.shrink();
     }
 
+    final ChatAppearanceSettings appearance = widget.appearance ??
+        ref.watch(
+          appSettingsProvider.select<ChatAppearanceSettings>(
+            (s) => s.chatAppearance,
+          ),
+        );
+
     return LayoutBuilder(builder: (context, constraints) {
       final availableHeight = constraints.maxHeight;
       final navigationHeight = math.min(64.0, availableHeight);
@@ -97,7 +108,7 @@ class _VisualNovelMessageViewState
             child: SingleChildScrollView(child: _buildNavigationBar()),
           ),
           // Message content area
-          _buildMessageArea(panelHeight),
+          _buildMessageArea(panelHeight, appearance),
         ],
       );
     });
@@ -162,23 +173,43 @@ class _VisualNovelMessageViewState
     );
   }
 
-  Widget _buildMessageArea(double height) {
-    final messagePanel = Container(
-      height: height,
-      decoration: BoxDecoration(
+  Widget _buildMessageArea(double height, ChatAppearanceSettings appearance) {
+    final theme = Theme.of(context);
+    final customPanelColor = appearance.assistantBubbleColorValue;
+
+    final BoxDecoration panelDecoration;
+    if (appearance.useOpaqueVnPanel) {
+      panelDecoration = BoxDecoration(
+        color: customPanelColor ?? theme.cardColor,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+        border: Border(
+          top: BorderSide(
+            color: theme.colorScheme.onSurface.withValues(alpha: 0.15),
+            width: 1,
+          ),
+        ),
+      );
+    } else {
+      final translucentBase = customPanelColor ?? Colors.black;
+      panelDecoration = BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
           colors: [
-            Colors.black.withValues(alpha: 0.6),
-            Colors.black.withValues(alpha: 0.8),
+            translucentBase.withValues(alpha: 0.6),
+            translucentBase.withValues(alpha: 0.8),
           ],
         ),
         borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
         border: Border(
           top: BorderSide(color: Colors.white.withValues(alpha: 0.2), width: 1),
         ),
-      ),
+      );
+    }
+
+    final messagePanel = Container(
+      height: height,
+      decoration: panelDecoration,
       child: PageView.builder(
         controller: _pageController,
         itemCount: widget.messages.length,
@@ -190,10 +221,17 @@ class _VisualNovelMessageViewState
           final isLast = index == widget.messages.length - 1;
           final isGenerating = isLast && widget.isGenerating;
 
-          return _buildMessageCard(message, isGenerating);
+          return _buildMessageCard(message, isGenerating, appearance);
         },
       ),
     );
+
+    if (appearance.useOpaqueVnPanel) {
+      return ClipRRect(
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+        child: messagePanel,
+      );
+    }
 
     return ClipRRect(
       borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
@@ -204,11 +242,21 @@ class _VisualNovelMessageViewState
     );
   }
 
-  Widget _buildMessageCard(ChatMessage message, bool isGenerating) {
+  Widget _buildMessageCard(
+    ChatMessage message,
+    bool isGenerating,
+    ChatAppearanceSettings appearance,
+  ) {
+    final theme = Theme.of(context);
     final isUser = message.role == MessageRole.user;
     final hasSwipes = message.swipes.length > 1;
     final isLast =
         widget.messages.isNotEmpty && message == widget.messages.last;
+    final defaultTextColor =
+        appearance.useOpaqueVnPanel ? theme.colorScheme.onSurface : Colors.white;
+    final textColor = isUser
+        ? (appearance.userTextColorValue ?? defaultTextColor)
+        : (appearance.assistantTextColorValue ?? defaultTextColor);
 
     return GestureDetector(
       onLongPress: () => widget.onLongPress(message),
@@ -225,11 +273,16 @@ class _VisualNovelMessageViewState
               _buildReasoningSection(message, isGenerating && isLast),
             // Message content
             if (isGenerating && message.content.isEmpty)
-              _buildTypingIndicator()
+              _buildTypingIndicator(textColor)
             else
               MessageContentWidget(
                 content: message.content,
-                textColor: Colors.white,
+                textColor: textColor,
+                fontSize: appearance.fontSize,
+                actionTextColor: appearance.actionTextColorValue,
+                italicizeActions: appearance.italicizeActions,
+                dialogueTextColor: appearance.dialogueTextColorValue,
+                boldTextColor: appearance.boldTextColorValue,
                 selectable: true,
                 onLongPress: () => widget.onLongPress(message),
                 isStreaming: isGenerating,
@@ -238,7 +291,8 @@ class _VisualNovelMessageViewState
             if (!isUser && !isGenerating)
               DataBankCitationPreview(message: message),
             // Swipe controls
-            if (hasSwipes && !isGenerating) _buildSwipeControls(message),
+            if (hasSwipes && !isGenerating)
+              _buildSwipeControls(message, textColor),
           ],
         ),
       ),
@@ -340,7 +394,7 @@ class _VisualNovelMessageViewState
     );
   }
 
-  Widget _buildTypingIndicator() {
+  Widget _buildTypingIndicator(Color dotColor) {
     return Row(
       children: [
         for (int i = 0; i < 3; i++)
@@ -357,7 +411,7 @@ class _VisualNovelMessageViewState
                 width: 8,
                 height: 8,
                 decoration: BoxDecoration(
-                  color: Colors.white,
+                  color: dotColor,
                   shape: BoxShape.circle,
                 ),
               ),
@@ -367,7 +421,7 @@ class _VisualNovelMessageViewState
     );
   }
 
-  Widget _buildSwipeControls(ChatMessage message) {
+  Widget _buildSwipeControls(ChatMessage message, Color textColor) {
     final currentSwipeIndex = message.currentSwipeIndex;
     final totalSwipes = message.swipes.length;
 
@@ -380,7 +434,9 @@ class _VisualNovelMessageViewState
             icon: Icon(
               Icons.arrow_back_ios,
               size: 16,
-              color: currentSwipeIndex > 0 ? Colors.white70 : Colors.white24,
+              color: currentSwipeIndex > 0
+                  ? textColor.withValues(alpha: 0.7)
+                  : textColor.withValues(alpha: 0.24),
             ),
             onPressed: currentSwipeIndex > 0
                 ? () => widget.onSwipe(currentSwipeIndex - 1, message.id)
@@ -389,12 +445,15 @@ class _VisualNovelMessageViewState
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
             decoration: BoxDecoration(
-              color: Colors.white10,
+              color: textColor.withValues(alpha: 0.1),
               borderRadius: BorderRadius.circular(12),
             ),
             child: Text(
               '${currentSwipeIndex + 1} / $totalSwipes',
-              style: const TextStyle(color: Colors.white70, fontSize: 12),
+              style: TextStyle(
+                color: textColor.withValues(alpha: 0.7),
+                fontSize: 12,
+              ),
             ),
           ),
           IconButton(
@@ -402,8 +461,8 @@ class _VisualNovelMessageViewState
               Icons.arrow_forward_ios,
               size: 16,
               color: currentSwipeIndex < totalSwipes - 1
-                  ? Colors.white70
-                  : Colors.white24,
+                  ? textColor.withValues(alpha: 0.7)
+                  : textColor.withValues(alpha: 0.24),
             ),
             onPressed: currentSwipeIndex < totalSwipes - 1
                 ? () => widget.onSwipe(currentSwipeIndex + 1, message.id)

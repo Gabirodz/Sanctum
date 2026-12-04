@@ -1,12 +1,16 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:intl/intl.dart';
+import 'package:native_tavern/core/security/vault_key_derivation.dart';
 import 'package:native_tavern/core/services/initialization_service.dart';
 import 'package:native_tavern/domain/services/backup_service.dart';
 import 'package:native_tavern/domain/services/cloud_backup_service.dart';
 import 'package:native_tavern/domain/services/database_backup_service.dart';
+import 'package:native_tavern/domain/services/encrypted_backup_crypto.dart';
 import 'package:native_tavern/domain/services/google_drive_service.dart';
 import 'package:native_tavern/l10n/generated/app_localizations.dart';
 import 'package:native_tavern/presentation/providers/backup_providers.dart';
@@ -50,6 +54,9 @@ String _restoreModeDescription(RestoreMode mode, AppLocalizations l10n) =>
 
 class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
   bool _isAutoLoggingIn = false;
+  bool _isEncryptedBackupBusy = false;
+  String? _encryptedOperationStatus;
+  String? _encryptedOperationError;
 
   @override
   void initState() {
@@ -98,9 +105,11 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
     final isGoogleDriveSignedIn = ref.watch(googleDriveSignedInProvider);
     final googleDriveBackupsAsync = ref.watch(googleDriveBackupsProvider);
 
-    final isLoading =
-        localOperationState.isLoading || cloudOperationState.isLoading;
-    final currentOperation = localOperationState.currentOperation ??
+    final isLoading = localOperationState.isLoading ||
+        cloudOperationState.isLoading ||
+        _isEncryptedBackupBusy;
+    final currentOperation = _encryptedOperationStatus ??
+        localOperationState.currentOperation ??
         cloudOperationState.currentOperation;
 
     return Scaffold(
@@ -219,6 +228,48 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
                         subtitle: Text(_formatDateTime(
                             context, localSettings.lastAutoBackup!)),
                       ),
+                  ],
+                ),
+
+                const SizedBox(height: 16),
+
+                // Encrypted local backup section
+                _buildSection(
+                  context: context,
+                  title: 'Encrypted File Backup (.ntb.enc)',
+                  children: [
+                    ListTile(
+                      leading: const Icon(
+                        Icons.enhanced_encryption_rounded,
+                        color: AppTheme.accentColor,
+                      ),
+                      title: const Text('Export Encrypted Backup (.ntb.enc)'),
+                      subtitle: const Text(
+                        'Passphrase-encrypted AES-256-GCM database backup file',
+                      ),
+                      trailing: ElevatedButton.icon(
+                        icon: const Icon(Icons.lock_outline, size: 18),
+                        label: const Text('Export'),
+                        onPressed: () =>
+                            _exportEncryptedLocalBackup(context, ref),
+                      ),
+                    ),
+                    ListTile(
+                      leading: const Icon(
+                        Icons.restore_page_rounded,
+                        color: AppTheme.accentColor,
+                      ),
+                      title: const Text('Import Encrypted Backup (.ntb.enc)'),
+                      subtitle: const Text(
+                        'Decrypt and restore a passphrase-protected backup file',
+                      ),
+                      trailing: ElevatedButton.icon(
+                        icon: const Icon(Icons.lock_open, size: 18),
+                        label: const Text('Import'),
+                        onPressed: () =>
+                            _importEncryptedLocalBackup(context, ref),
+                      ),
+                    ),
                   ],
                 ),
 
@@ -727,7 +778,8 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
                 ),
 
                 // Error display
-                if (localOperationState.error != null ||
+                if (_encryptedOperationError != null ||
+                    localOperationState.error != null ||
                     cloudOperationState.error != null) ...[
                   const SizedBox(height: 16),
                   Container(
@@ -743,7 +795,8 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
-                            localOperationState.error ??
+                            _encryptedOperationError ??
+                                localOperationState.error ??
                                 cloudOperationState.error!,
                             style: const TextStyle(color: Colors.red),
                           ),
@@ -751,6 +804,7 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
                         IconButton(
                           icon: const Icon(Icons.close, color: Colors.red),
                           onPressed: () {
+                            setState(() => _encryptedOperationError = null);
                             ref
                                 .read(backupOperationProvider.notifier)
                                 .clearError();
@@ -847,29 +901,39 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
         content: SizedBox(
           width: double.maxFinite,
           height: 400,
-          child: SingleChildScrollView(
-            child: SelectableText(
-              jsonContent,
-              style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
-            ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Container(
+                padding: const EdgeInsets.all(8),
+                margin: const EdgeInsets.only(bottom: 8),
+                decoration: BoxDecoration(
+                  color: Colors.amber.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: Colors.amber.withValues(alpha: 0.5)),
+                ),
+                child: const Text(
+                  'Clipboard export is disabled to prevent leaking chat data to '
+                  'other apps. Use Encrypted File Backup (.ntb.enc) to export safely.',
+                  style: TextStyle(fontSize: 11),
+                ),
+              ),
+              Expanded(
+                child: SingleChildScrollView(
+                  child: Text(
+                    jsonContent,
+                    style:
+                        const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
             child: Text(AppLocalizations.of(context).close),
-          ),
-          ElevatedButton.icon(
-            onPressed: () {
-              Clipboard.setData(ClipboardData(text: jsonContent));
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                    content:
-                        Text(AppLocalizations.of(context).copiedToClipboard)),
-              );
-            },
-            icon: const Icon(Icons.copy),
-            label: Text(AppLocalizations.of(context).copy),
           ),
         ],
       ),
@@ -975,24 +1039,221 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
     });
   }
 
+  // ============ Encrypted Local Backup Methods ============
+
+  Future<String?> _promptCreateBackupPassphrase(
+    BuildContext context, {
+    required String title,
+  }) {
+    return showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => _BackupPassphraseCreateDialog(title: title),
+    );
+  }
+
+  Future<void> _exportEncryptedLocalBackup(
+    BuildContext context,
+    WidgetRef ref,
+  ) async {
+    final passphrase = await _promptCreateBackupPassphrase(
+      context,
+      title: 'Encrypt Local Backup',
+    );
+    if (passphrase == null || passphrase.isEmpty || !mounted) return;
+
+    setState(() {
+      _isEncryptedBackupBusy = true;
+      _encryptedOperationStatus = 'Encrypting backup...';
+      _encryptedOperationError = null;
+    });
+
+    try {
+      final db = ref.read(databaseProvider);
+      final dbBackupService = DatabaseBackupService(db);
+      final envelope = await dbBackupService.exportEncryptedBackup(passphrase);
+      final stamp = DateFormat('yyyy-MM-dd_HH-mm-ss').format(DateTime.now());
+      final fileName = 'NativeTavern_backup_$stamp.ntb.enc';
+      final bytes = Uint8List.fromList(utf8.encode(envelope));
+
+      final savedPath = await FilePicker.platform.saveFile(
+        dialogTitle: 'Save Encrypted Backup (.ntb.enc)',
+        fileName: fileName,
+        type: FileType.any,
+        bytes: bytes,
+      );
+      if (savedPath != null && !Platform.isAndroid && !Platform.isIOS) {
+        await File(savedPath).writeAsString(envelope, flush: true);
+      }
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              savedPath == null
+                  ? 'Encrypted backup export cancelled.'
+                  : 'Encrypted backup saved successfully.',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _encryptedOperationError = e.toString());
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isEncryptedBackupBusy = false;
+          _encryptedOperationStatus = null;
+        });
+      }
+    }
+  }
+
+  Future<void> _importEncryptedLocalBackup(
+    BuildContext context,
+    WidgetRef ref,
+  ) async {
+    final picked = await FilePicker.platform.pickFiles(
+      type: FileType.any,
+      allowMultiple: false,
+      withData: true,
+      dialogTitle: 'Select Encrypted Backup (.ntb.enc)',
+    );
+    if (picked == null || picked.files.isEmpty || !mounted) return;
+
+    final selected = picked.files.single;
+    final String? content;
+    if (selected.path != null) {
+      content = await File(selected.path!).readAsString();
+    } else if (selected.bytes != null) {
+      content = utf8.decode(selected.bytes!);
+    } else {
+      content = null;
+    }
+
+    if (content == null || !mounted) return;
+    if (!EncryptedBackupCrypto.isEncryptedBackupEnvelope(content)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Selected file is not a valid NativeTavern encrypted backup (.ntb.enc).',
+          ),
+        ),
+      );
+      return;
+    }
+
+    final settings = ref.read(cloudBackupSettingsProvider);
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) => _RestoreDialog(
+        backupName: selected.name,
+        defaultMode: settings.defaultRestoreMode,
+        requirePassphrase: true,
+        onRestore: (mode, passphrase) async {
+          Navigator.pop(dialogContext);
+          setState(() {
+            _isEncryptedBackupBusy = true;
+            _encryptedOperationStatus = 'Decrypting and restoring backup...';
+            _encryptedOperationError = null;
+          });
+          try {
+            final db = ref.read(databaseProvider);
+            final dbBackupService = DatabaseBackupService(db);
+            final result = await dbBackupService.importEncryptedBackup(
+              encryptedEnvelope: content!,
+              passphrase: passphrase,
+              mode: _convertToImportMode(mode),
+            );
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    AppLocalizations.of(context).restoreComplete(
+                      result.totalAdded,
+                      result.totalUpdated,
+                      result.totalSkipped,
+                    ),
+                  ),
+                ),
+              );
+            }
+          } catch (e) {
+            if (mounted) {
+              setState(() => _encryptedOperationError = e.toString());
+            }
+          } finally {
+            if (mounted) {
+              setState(() {
+                _isEncryptedBackupBusy = false;
+                _encryptedOperationStatus = null;
+              });
+            }
+          }
+        },
+      ),
+    );
+  }
+
   // ============ Cloud Backup Methods ============
 
   void _backupToICloud(BuildContext context, WidgetRef ref) async {
     final l10n = AppLocalizations.of(context);
+    final passphrase = await _promptCreateBackupPassphrase(
+      context,
+      title: 'Encrypt iCloud Backup',
+    );
+    if (passphrase == null || passphrase.isEmpty || !mounted) return;
 
-    // Get actual data from database
-    final db = ref.read(databaseProvider);
-    final dbBackupService = DatabaseBackupService(db);
-    final data = await dbBackupService.exportAllData();
+    setState(() {
+      _isEncryptedBackupBusy = true;
+      _encryptedOperationStatus = 'Encrypting and uploading to iCloud...';
+      _encryptedOperationError = null;
+    });
 
-    final result = await ref
-        .read(cloudBackupOperationProvider.notifier)
-        .uploadToICloud(data);
-
-    if (result != null && context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(l10n.backupCreated)),
+    final cloudService = ref.read(cloudBackupServiceProvider);
+    CloudBackupArtifacts? artifacts;
+    try {
+      final db = ref.read(databaseProvider);
+      final dbBackupService = DatabaseBackupService(db);
+      final settings = ref.read(cloudBackupSettingsProvider);
+      final data = await dbBackupService.exportAllData();
+      artifacts = await cloudService.createCloudBackupArtifacts(
+        data: data,
+        provider: CloudProvider.iCloud,
+        options: settings.backupOptions,
+        encryptionPassphrase: passphrase,
+        requireEncryption: true,
       );
+      final uploaded = await cloudService.uploadToICloud(
+        backupFile: artifacts.dataFile,
+        mediaFile: artifacts.mediaFile,
+      );
+      if (uploaded != null) {
+        ref.read(cloudBackupSettingsProvider.notifier).updateLastICloudSync();
+        ref.invalidate(iCloudBackupsProvider);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(l10n.backupCreated)),
+          );
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _encryptedOperationError = e.toString());
+      }
+    } finally {
+      if (artifacts != null) {
+        await cloudService.cleanupArtifacts(artifacts);
+      }
+      if (mounted) {
+        setState(() {
+          _isEncryptedBackupBusy = false;
+          _encryptedOperationStatus = null;
+        });
+      }
     }
   }
 
@@ -1003,46 +1264,55 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
 
     showDialog(
       context: context,
-      builder: (context) => _RestoreDialog(
+      builder: (dialogContext) => _RestoreDialog(
         backupName: backup.name,
         defaultMode: settings.defaultRestoreMode,
-        onRestore: (mode) async {
-          Navigator.pop(context);
+        onRestore: (mode, passphrase) async {
+          Navigator.pop(dialogContext);
 
-          // Get database service
-          final db = ref.read(databaseProvider);
-          final dbBackupService = DatabaseBackupService(db);
-          final localData = await dbBackupService.exportAllData();
+          setState(() {
+            _isEncryptedBackupBusy = true;
+            _encryptedOperationStatus = 'Downloading and decrypting backup...';
+            _encryptedOperationError = null;
+          });
 
-          final result = await ref
-              .read(cloudBackupOperationProvider.notifier)
-              .downloadFromICloud(
-                backup: backup,
-                mode: mode,
-                localData: localData,
-                restoreCallback: (data, restoreMode) async {
-                  // Actually restore data to database
-                  final importMode = _convertToImportMode(restoreMode);
-                  final actualData =
-                      data['data'] as Map<String, dynamic>? ?? data;
-
-                  await dbBackupService.importData(
-                    data: actualData,
-                    mode: importMode,
-                  );
-                },
-              );
-
-          if (result != null && context.mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(l10n.restoreComplete(
-                  result.totalAdded,
-                  result.totalUpdated,
-                  result.totalSkipped,
-                )),
-              ),
+          try {
+            final db = ref.read(databaseProvider);
+            final dbBackupService = DatabaseBackupService(db);
+            final cloudService = ref.read(cloudBackupServiceProvider);
+            final backupData = await cloudService.downloadFromICloud(
+              backup: backup,
+              decryptionPassphrase: passphrase.isEmpty ? null : passphrase,
             );
+            final actualData =
+                backupData['data'] as Map<String, dynamic>? ?? backupData;
+            final result = await dbBackupService.importData(
+              data: actualData,
+              mode: _convertToImportMode(mode),
+            );
+
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(l10n.restoreComplete(
+                    result.totalAdded,
+                    result.totalUpdated,
+                    result.totalSkipped,
+                  )),
+                ),
+              );
+            }
+          } catch (e) {
+            if (mounted) {
+              setState(() => _encryptedOperationError = e.toString());
+            }
+          } finally {
+            if (mounted) {
+              setState(() {
+                _isEncryptedBackupBusy = false;
+                _encryptedOperationStatus = null;
+              });
+            }
           }
         },
       ),
@@ -1100,20 +1370,64 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
 
   void _backupToGoogleDrive(BuildContext context, WidgetRef ref) async {
     final l10n = AppLocalizations.of(context);
+    final passphrase = await _promptCreateBackupPassphrase(
+      context,
+      title: 'Encrypt Google Drive Backup',
+    );
+    if (passphrase == null || passphrase.isEmpty || !mounted) return;
 
-    // Get actual data from database
-    final db = ref.read(databaseProvider);
-    final dbBackupService = DatabaseBackupService(db);
-    final data = await dbBackupService.exportAllData();
+    setState(() {
+      _isEncryptedBackupBusy = true;
+      _encryptedOperationStatus = 'Encrypting and uploading to Google Drive...';
+      _encryptedOperationError = null;
+    });
 
-    final result = await ref
-        .read(cloudBackupOperationProvider.notifier)
-        .uploadToGoogleDrive(data);
-
-    if (result != null && context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(l10n.backupCreated)),
+    final cloudService = ref.read(cloudBackupServiceProvider);
+    final googleDriveService = ref.read(googleDriveServiceProvider);
+    CloudBackupArtifacts? artifacts;
+    try {
+      final db = ref.read(databaseProvider);
+      final dbBackupService = DatabaseBackupService(db);
+      final settings = ref.read(cloudBackupSettingsProvider);
+      final data = await dbBackupService.exportAllData();
+      artifacts = await cloudService.createCloudBackupArtifacts(
+        data: data,
+        provider: CloudProvider.googleDrive,
+        options: settings.backupOptions,
+        encryptionPassphrase: passphrase,
+        requireEncryption: true,
       );
+      final uploaded = await googleDriveService.uploadBackupFiles(
+        dataFile: artifacts.dataFile,
+        mediaFile: artifacts.mediaFile,
+      );
+      if (uploaded == null) {
+        throw Exception('Failed to upload encrypted backup to Google Drive.');
+      }
+      ref
+          .read(cloudBackupSettingsProvider.notifier)
+          .updateLastGoogleDriveSync();
+      ref.invalidate(googleDriveBackupsProvider);
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(l10n.backupCreated)),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _encryptedOperationError = e.toString());
+      }
+    } finally {
+      if (artifacts != null) {
+        await cloudService.cleanupArtifacts(artifacts);
+      }
+      if (mounted) {
+        setState(() {
+          _isEncryptedBackupBusy = false;
+          _encryptedOperationStatus = null;
+        });
+      }
     }
   }
 
@@ -1124,46 +1438,82 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
 
     showDialog(
       context: context,
-      builder: (context) => _RestoreDialog(
+      builder: (dialogContext) => _RestoreDialog(
         backupName: backup.name,
         defaultMode: settings.defaultRestoreMode,
-        onRestore: (mode) async {
-          Navigator.pop(context);
+        onRestore: (mode, passphrase) async {
+          Navigator.pop(dialogContext);
 
-          // Get database service
-          final db = ref.read(databaseProvider);
-          final dbBackupService = DatabaseBackupService(db);
-          final localData = await dbBackupService.exportAllData();
+          setState(() {
+            _isEncryptedBackupBusy = true;
+            _encryptedOperationStatus =
+                'Downloading and decrypting Google Drive backup...';
+            _encryptedOperationError = null;
+          });
 
-          final result = await ref
-              .read(cloudBackupOperationProvider.notifier)
-              .downloadFromGoogleDrive(
-                fileId: backup.id,
-                mode: mode,
-                localData: localData,
-                restoreCallback: (data, restoreMode) async {
-                  // Actually restore data to database
-                  final importMode = _convertToImportMode(restoreMode);
-                  final actualData =
-                      data['data'] as Map<String, dynamic>? ?? data;
+          try {
+            final db = ref.read(databaseProvider);
+            final dbBackupService = DatabaseBackupService(db);
+            final cloudService = ref.read(cloudBackupServiceProvider);
+            final googleDriveService = ref.read(googleDriveServiceProvider);
 
-                  await dbBackupService.importData(
-                    data: actualData,
-                    mode: importMode,
-                  );
-                },
-              );
-
-          if (result != null && context.mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(l10n.restoreComplete(
-                  result.totalAdded,
-                  result.totalUpdated,
-                  result.totalSkipped,
-                )),
-              ),
+            final rawPackage = await googleDriveService.downloadBackup(
+              fileId: backup.id,
             );
+            if (rawPackage == null) {
+              throw Exception('Failed to download backup from Google Drive.');
+            }
+            var backupData = await cloudService.decryptBackupPackageIfNeeded(
+              rawPackage,
+              passphrase: passphrase.isEmpty ? null : passphrase,
+            );
+            backupData = await cloudService.restoreTextStateSafely(backupData);
+
+            final media = backupData['media'];
+            if (media is Map && media['fileName'] is String) {
+              final mediaBytes =
+                  await googleDriveService.downloadCompanionMedia(
+                backupFileId: backup.id,
+                fileName: media['fileName'] as String,
+              );
+              if (mediaBytes != null) {
+                final outcome = await cloudService.restoreMediaBytesSafely(
+                  backupPackage: backupData,
+                  bytes: mediaBytes,
+                );
+                backupData = outcome.backupPackage;
+              }
+            }
+
+            final actualData =
+                backupData['data'] as Map<String, dynamic>? ?? backupData;
+            final result = await dbBackupService.importData(
+              data: actualData,
+              mode: _convertToImportMode(mode),
+            );
+
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(l10n.restoreComplete(
+                    result.totalAdded,
+                    result.totalUpdated,
+                    result.totalSkipped,
+                  )),
+                ),
+              );
+            }
+          } catch (e) {
+            if (mounted) {
+              setState(() => _encryptedOperationError = e.toString());
+            }
+          } finally {
+            if (mounted) {
+              setState(() {
+                _isEncryptedBackupBusy = false;
+                _encryptedOperationStatus = null;
+              });
+            }
           }
         },
       ),
@@ -1382,15 +1732,151 @@ class _GoogleDriveBackupTile extends StatelessWidget {
   }
 }
 
-/// Dialog for selecting restore mode
+/// Dialog for setting and confirming a backup encryption passphrase.
+class _BackupPassphraseCreateDialog extends StatefulWidget {
+  final String title;
+
+  const _BackupPassphraseCreateDialog({required this.title});
+
+  @override
+  State<_BackupPassphraseCreateDialog> createState() =>
+      _BackupPassphraseCreateDialogState();
+}
+
+class _BackupPassphraseCreateDialogState
+    extends State<_BackupPassphraseCreateDialog> {
+  static const int _minBackupPassphraseLength = 12;
+
+  final TextEditingController _passphraseController = TextEditingController();
+  final TextEditingController _confirmController = TextEditingController();
+  bool _obscurePassphrase = true;
+  bool _obscureConfirm = true;
+
+  String get _passphrase => _passphraseController.text;
+  String get _confirm => _confirmController.text;
+
+  int get _effectiveMinLength =>
+      VaultKeyDerivation.minPassphraseLength > _minBackupPassphraseLength
+          ? VaultKeyDerivation.minPassphraseLength
+          : _minBackupPassphraseLength;
+
+  String? get _validationError {
+    if (_passphrase.isEmpty) return null;
+    final vaultError = VaultKeyDerivation.validatePassphrase(_passphrase);
+    if (vaultError != null) return vaultError;
+    if (_passphrase.length < _effectiveMinLength) {
+      return 'Passphrase must be at least $_effectiveMinLength characters.';
+    }
+    if (VaultKeyDerivation.evaluateStrength(_passphrase) ==
+        PassphraseStrength.weak) {
+      return 'Choose a stronger passphrase with mixed character types.';
+    }
+    return null;
+  }
+
+  bool get _hasMismatch => _confirm.isNotEmpty && _confirm != _passphrase;
+
+  bool get _canSubmit =>
+      _passphrase.isNotEmpty &&
+      _validationError == null &&
+      _confirm == _passphrase;
+
+  @override
+  void dispose() {
+    _passphraseController.clear();
+    _confirmController.clear();
+    _passphraseController.dispose();
+    _confirmController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    return AlertDialog(
+      title: Text(widget.title),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'All cloud and exported backups are encrypted with AES-256-GCM. '
+              'Remember this passphrase — it is required to restore the backup.',
+              style: TextStyle(fontSize: 12, color: AppTheme.textMuted),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _passphraseController,
+              obscureText: _obscurePassphrase,
+              autocorrect: false,
+              enableSuggestions: false,
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                labelText: 'Backup Passphrase',
+                hintText: 'At least $_effectiveMinLength characters',
+                errorText: _validationError,
+                suffixIcon: IconButton(
+                  icon: Icon(
+                    _obscurePassphrase
+                        ? Icons.visibility_outlined
+                        : Icons.visibility_off_outlined,
+                  ),
+                  onPressed: () =>
+                      setState(() => _obscurePassphrase = !_obscurePassphrase),
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _confirmController,
+              obscureText: _obscureConfirm,
+              autocorrect: false,
+              enableSuggestions: false,
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                labelText: 'Confirm Backup Passphrase',
+                errorText: _hasMismatch ? 'Passphrases do not match.' : null,
+                suffixIcon: IconButton(
+                  icon: Icon(
+                    _obscureConfirm
+                        ? Icons.visibility_outlined
+                        : Icons.visibility_off_outlined,
+                  ),
+                  onPressed: () =>
+                      setState(() => _obscureConfirm = !_obscureConfirm),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(l10n.cancel),
+        ),
+        ElevatedButton(
+          onPressed:
+              _canSubmit ? () => Navigator.pop(context, _passphrase) : null,
+          child: Text(l10n.backup),
+        ),
+      ],
+    );
+  }
+}
+
+/// Dialog for selecting restore mode and entering backup decryption passphrase
 class _RestoreDialog extends ConsumerStatefulWidget {
   final String backupName;
   final RestoreMode defaultMode;
-  final void Function(RestoreMode mode) onRestore;
+  final bool requirePassphrase;
+  final void Function(RestoreMode mode, String passphrase) onRestore;
 
   const _RestoreDialog({
     required this.backupName,
     required this.defaultMode,
+    this.requirePassphrase = false,
     required this.onRestore,
   });
 
@@ -1400,6 +1886,8 @@ class _RestoreDialog extends ConsumerStatefulWidget {
 
 class _RestoreDialogState extends ConsumerState<_RestoreDialog> {
   late RestoreMode _selectedMode;
+  final TextEditingController _passphraseController = TextEditingController();
+  bool _obscurePassphrase = true;
 
   @override
   void initState() {
@@ -1408,50 +1896,85 @@ class _RestoreDialogState extends ConsumerState<_RestoreDialog> {
   }
 
   @override
+  void dispose() {
+    _passphraseController.clear();
+    _passphraseController.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
+    final canSubmit =
+        !widget.requirePassphrase || _passphraseController.text.isNotEmpty;
 
     return AlertDialog(
       title: Text(l10n.restoreBackup),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(l10n.selectRestoreMode),
-          const SizedBox(height: 16),
-          ...RestoreMode.values.map((mode) => RadioListTile<RestoreMode>(
-                title: Text(_restoreModeName(mode, l10n)),
-                subtitle: Text(_restoreModeDescription(mode, l10n)),
-                value: mode,
-                groupValue: _selectedMode,
-                onChanged: (value) {
-                  if (value != null) {
-                    setState(() => _selectedMode = value);
-                  }
-                },
-              )),
-          const SizedBox(height: 16),
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: Colors.orange.withValues(alpha: 0.1),
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: Colors.orange),
-            ),
-            child: Row(
-              children: [
-                const Icon(Icons.warning, color: Colors.orange, size: 20),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    l10n.restoreWarning,
-                    style: const TextStyle(fontSize: 12),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _passphraseController,
+              obscureText: _obscurePassphrase,
+              autocorrect: false,
+              enableSuggestions: false,
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                labelText: 'Backup Passphrase',
+                helperText: widget.requirePassphrase
+                    ? 'Required to decrypt this backup'
+                    : 'Required for encrypted backups (leave blank for legacy)',
+                prefixIcon: const Icon(Icons.lock_open_rounded),
+                suffixIcon: IconButton(
+                  icon: Icon(
+                    _obscurePassphrase
+                        ? Icons.visibility_outlined
+                        : Icons.visibility_off_outlined,
                   ),
+                  onPressed: () =>
+                      setState(() => _obscurePassphrase = !_obscurePassphrase),
                 ),
-              ],
+              ),
             ),
-          ),
-        ],
+            const SizedBox(height: 16),
+            Text(l10n.selectRestoreMode),
+            const SizedBox(height: 8),
+            ...RestoreMode.values.map((mode) => RadioListTile<RestoreMode>(
+                  title: Text(_restoreModeName(mode, l10n)),
+                  subtitle: Text(_restoreModeDescription(mode, l10n)),
+                  value: mode,
+                  groupValue: _selectedMode,
+                  onChanged: (value) {
+                    if (value != null) {
+                      setState(() => _selectedMode = value);
+                    }
+                  },
+                )),
+            const SizedBox(height: 16),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.orange.withValues(alpha: 0.1),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.orange),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.warning, color: Colors.orange, size: 20),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      l10n.restoreWarning,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
       actions: [
         TextButton(
@@ -1459,7 +1982,12 @@ class _RestoreDialogState extends ConsumerState<_RestoreDialog> {
           child: Text(l10n.cancel),
         ),
         ElevatedButton(
-          onPressed: () => widget.onRestore(_selectedMode),
+          onPressed: canSubmit
+              ? () => widget.onRestore(
+                    _selectedMode,
+                    _passphraseController.text,
+                  )
+              : null,
           child: Text(l10n.restore),
         ),
       ],

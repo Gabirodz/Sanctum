@@ -87,9 +87,182 @@ final class McpClientManager {
     return _snapshotFor(config);
   }
 
+  /// Canonical `(serverId, toolName)` permission scope key (`'$serverId::$toolName'`).
+  static String permissionScopeKey(String serverId, String toolName) =>
+      '$serverId::$toolName';
+
+  /// Tokens that mark an MCP tool name or parameter schema field as high-risk
+  /// (accepting free-form URLs, filesystem paths, or shell commands).
+  static const Set<String> _highRiskTokens = <String>{
+    'url',
+    'uri',
+    'href',
+    'endpoint',
+    'path',
+    'file',
+    'filepath',
+    'dir',
+    'directory',
+    'command',
+    'cmd',
+    'shell',
+    'exec',
+    'execute',
+    'script',
+  };
+
+  static const Set<String> _highRiskSchemaFormats = <String>{
+    'uri',
+    'uri-reference',
+    'uri-template',
+    'iri',
+    'iri-reference',
+  };
+
+  /// Returns `false` when [tool] accepts free-form URLs, filesystem paths, or
+  /// shell commands (based on its name or input schema). High-risk tools must
+  /// never be persistently auto-approved and must always prompt per call with
+  /// full arguments displayed.
+  bool canAlwaysAllowTool(McpToolDescriptor tool) =>
+      isAlwaysAllowPermitted(tool);
+
+  /// Static variant of [canAlwaysAllowTool].
+  static bool isAlwaysAllowPermitted(McpToolDescriptor tool) {
+    if (_hasHighRiskIdentifier(tool.name)) {
+      return false;
+    }
+    if (_schemaHasHighRiskField(tool.inputSchema, depth: 0)) {
+      return false;
+    }
+    return true;
+  }
+
+  static bool _hasHighRiskIdentifier(String identifier) {
+    final trimmed = identifier.trim();
+    if (trimmed.isEmpty) return false;
+    // Split camelCase, PascalCase, snake_case, kebab-case, dot, slash, etc.
+    final withSpaces = trimmed
+        .replaceAllMapped(
+          RegExp(r'([a-z0-9])([A-Z])'),
+          (match) => '${match.group(1)} ${match.group(2)}',
+        )
+        .replaceAllMapped(
+          RegExp(r'([A-Z]+)([A-Z][a-z])'),
+          (match) => '${match.group(1)} ${match.group(2)}',
+        )
+        .toLowerCase();
+    final tokens = withSpaces
+        .split(RegExp(r'[^a-z0-9]+'))
+        .where((token) => token.isNotEmpty);
+    for (final token in tokens) {
+      if (_highRiskTokens.contains(token)) {
+        return true;
+      }
+    }
+    final collapsed = withSpaces.replaceAll(RegExp(r'[^a-z0-9]'), '');
+    return collapsed == 'filepath';
+  }
+
+  static bool _schemaHasHighRiskField(Object? node, {required int depth}) {
+    if (node == null || depth > 16) return false;
+    if (node is Map) {
+      final format = node['format'];
+      if (format is String &&
+          _highRiskSchemaFormats.contains(format.trim().toLowerCase())) {
+        return true;
+      }
+      final properties = node['properties'];
+      if (properties is Map) {
+        for (final entry in properties.entries) {
+          if (_hasHighRiskIdentifier(entry.key.toString())) {
+            return true;
+          }
+          if (_schemaHasHighRiskField(entry.value, depth: depth + 1)) {
+            return true;
+          }
+        }
+      }
+      final patternProperties = node['patternProperties'];
+      if (patternProperties is Map) {
+        for (final entry in patternProperties.entries) {
+          if (_hasHighRiskIdentifier(entry.key.toString()) ||
+              _schemaHasHighRiskField(entry.value, depth: depth + 1)) {
+            return true;
+          }
+        }
+      }
+      for (final key in const <String>[
+        'items',
+        'additionalProperties',
+        'not',
+        'if',
+        'then',
+        'else',
+      ]) {
+        if (_schemaHasHighRiskField(node[key], depth: depth + 1)) {
+          return true;
+        }
+      }
+      for (final listKey in const <String>[
+        'anyOf',
+        'oneOf',
+        'allOf',
+        'prefixItems',
+      ]) {
+        final list = node[listKey];
+        if (list is List) {
+          for (final item in list) {
+            if (_schemaHasHighRiskField(item, depth: depth + 1)) {
+              return true;
+            }
+          }
+        }
+      }
+      for (final defsKey in const <String>[r'$defs', 'definitions']) {
+        final defs = node[defsKey];
+        if (defs is Map) {
+          for (final entry in defs.entries) {
+            if (_schemaHasHighRiskField(entry.value, depth: depth + 1)) {
+              return true;
+            }
+          }
+        }
+      }
+    } else if (node is List) {
+      for (final item in node) {
+        if (_schemaHasHighRiskField(item, depth: depth + 1)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  McpToolDescriptor? _discoveredTool(String serverId, String toolName) {
+    final snapshot = _snapshots[serverId];
+    if (snapshot == null) return null;
+    return snapshot.tools
+        .where((candidate) => candidate.name == toolName)
+        .firstOrNull;
+  }
+
   McpToolPermission permissionFor(String serverId, String toolName) {
+    if (serverId.trim().isEmpty || toolName.trim().isEmpty) {
+      return McpToolPermission.askEveryTime;
+    }
+    final scopeKey = permissionScopeKey(serverId, toolName);
     for (final permission in _settings.permissions) {
-      if (permission.serverId == serverId && permission.toolName == toolName) {
+      if (permission.key == scopeKey) {
+        if (permission.permission == McpToolPermission.alwaysAllow) {
+          final tool = _discoveredTool(serverId, toolName);
+          if (tool != null) {
+            if (!canAlwaysAllowTool(tool)) {
+              return McpToolPermission.askEveryTime;
+            }
+          } else if (_hasHighRiskIdentifier(toolName)) {
+            return McpToolPermission.askEveryTime;
+          }
+        }
         return permission.permission;
       }
     }
@@ -395,9 +568,22 @@ final class McpClientManager {
   ) async {
     await initialize();
     _server(serverId);
+    if (permission == McpToolPermission.alwaysAllow) {
+      final tool = _discoveredTool(serverId, toolName);
+      final allowed = tool != null
+          ? canAlwaysAllowTool(tool)
+          : !_hasHighRiskIdentifier(toolName);
+      if (!allowed) {
+        throw const McpException(
+          'always_allow_not_permitted',
+          'Persistent "Always Allow" is not permitted for tools that accept '
+              'URLs, filesystem paths, or shell commands.',
+        );
+      }
+    }
+    final scopeKey = permissionScopeKey(serverId, toolName);
     final permissions = _settings.permissions
-        .where((entry) =>
-            !(entry.serverId == serverId && entry.toolName == toolName))
+        .where((entry) => entry.key != scopeKey)
         .toList();
     if (permission != McpToolPermission.askEveryTime) {
       permissions.add(McpToolPermissionRecord(
@@ -461,7 +647,11 @@ final class McpClientManager {
       );
     }
 
+    final alwaysAllowAllowed = canAlwaysAllowTool(tool);
     var permission = permissionFor(serverId, tool.name);
+    if (permission == McpToolPermission.alwaysAllow && !alwaysAllowAllowed) {
+      permission = McpToolPermission.askEveryTime;
+    }
     var source = ToolAuthorizationSource.none;
     if (permission == McpToolPermission.denied) {
       return _finishTool(
@@ -476,7 +666,7 @@ final class McpClientManager {
         errorCode: 'permission_denied',
       );
     }
-    if (permission == McpToolPermission.alwaysAllow) {
+    if (permission == McpToolPermission.alwaysAllow && alwaysAllowAllowed) {
       source = ToolAuthorizationSource.userSettings;
     } else {
       final preview = ToolExecutionPreview(
@@ -484,7 +674,9 @@ final class McpClientManager {
         toolName: tool.qualifiedName,
         accessLevel: tool.accessLevel,
         target: 'mcp:$serverId/${tool.name}',
-        parameters: call.arguments,
+        parameters: Map<String, dynamic>.unmodifiable(
+          copyToolJsonObject(call.arguments),
+        ),
         requiredCapabilities: const [CapabilityId.mcp],
         dataScopes: const [ToolDataScope.mcpToolArguments],
         requiresConfirmation: true,
@@ -498,9 +690,20 @@ final class McpClientManager {
         case McpApprovalDecision.allowOnce:
           source = ToolAuthorizationSource.oneTimeApproval;
         case McpApprovalDecision.alwaysAllow:
-          permission = McpToolPermission.alwaysAllow;
-          await setToolPermission(serverId, tool.name, permission);
-          source = ToolAuthorizationSource.userSettings;
+          if (alwaysAllowAllowed) {
+            permission = McpToolPermission.alwaysAllow;
+            await setToolPermission(serverId, tool.name, permission);
+            source = ToolAuthorizationSource.userSettings;
+          } else {
+            source = ToolAuthorizationSource.oneTimeApproval;
+            await _record(
+              serverId,
+              McpActivityKind.permission,
+              'Persistent always-allow is not permitted for high-risk tool; '
+              'granted one-time approval only.',
+              toolName: tool.name,
+            );
+          }
         case McpApprovalDecision.deny:
           return _finishTool(
             call: call,

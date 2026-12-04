@@ -8,6 +8,8 @@ import 'package:native_tavern/domain/services/chat_summarization_service.dart';
 import 'package:native_tavern/domain/services/tokenizer_service.dart';
 import 'package:drift/drift.dart' as drift;
 import 'package:native_tavern/data/database/database.dart';
+import 'package:native_tavern/data/models/chat_appearance_settings.dart';
+import 'package:native_tavern/data/models/chat_background.dart';
 import 'package:native_tavern/core/services/initialization_service.dart';
 
 /// Log a message to the console
@@ -98,6 +100,8 @@ class LLMConfigNotifier extends StateNotifier<LLMConfig> {
         return 'https://open.bigmodel.cn/api/paas/v4';
       case LLMProvider.miniMax:
         return 'https://api.minimaxi.com/v1';
+      case LLMProvider.venice:
+        return 'https://api.venice.ai/api/v1';
       case LLMProvider.openAICompatible:
         return 'http://localhost:8080/v1';
     }
@@ -130,6 +134,8 @@ class LLMConfigNotifier extends StateNotifier<LLMConfig> {
         return 'glm-5';
       case LLMProvider.miniMax:
         return 'MiniMax-M2';
+      case LLMProvider.venice:
+        return 'e2ee-qwen3-6-35b-a3b';
       case LLMProvider.openAICompatible:
         return '';
     }
@@ -173,7 +179,7 @@ class LLMConfigNotifier extends StateNotifier<LLMConfig> {
     };
     final jsonStr = jsonEncode(providerConfig);
 
-    // Save to DB
+    // Save exclusively to the encrypted SQLite database (never mirror API keys to SharedPreferences).
     await _db.into(_db.globalStates).insert(
           GlobalStatesCompanion(
             key: drift.Value(key),
@@ -183,8 +189,9 @@ class LLMConfigNotifier extends StateNotifier<LLMConfig> {
           mode: drift.InsertMode.insertOrReplace,
         );
 
-    // Keep syncing to prefs for backup safety until fully migrated (optional but good for now)
-    await _prefs.setString(key, jsonStr);
+    if (_prefs.containsKey(key)) {
+      await _prefs.remove(key);
+    }
     _log(
         'Saved config for provider ${config.provider.name}: apiUrl=${config.apiUrl}, model=${config.model}');
   }
@@ -291,7 +298,7 @@ class LLMConfigNotifier extends StateNotifier<LLMConfig> {
   Future<void> _saveConfig([LLMConfig? snapshot]) async {
     final jsonStr = jsonEncode((snapshot ?? state).toJson());
 
-    // Save to DB
+    // Save exclusively to the encrypted SQLite database (never mirror API keys to SharedPreferences).
     await _db.into(_db.globalStates).insert(
           GlobalStatesCompanion(
             key: const drift.Value(_configKey),
@@ -301,8 +308,9 @@ class LLMConfigNotifier extends StateNotifier<LLMConfig> {
           mode: drift.InsertMode.insertOrReplace,
         );
 
-    // Sync to Prefs for redundancy/legacy
-    await _prefs.setString(_configKey, jsonStr);
+    if (_prefs.containsKey(_configKey)) {
+      await _prefs.remove(_configKey);
+    }
   }
 
   Future<void> _enqueuePersistence({bool providerConfig = false}) {
@@ -483,6 +491,31 @@ class LLMConfigNotifier extends StateNotifier<LLMConfig> {
     _enqueuePersistence();
   }
 
+  void updateVeniceE2eeEnabled(bool enabled) {
+    state = state.copyWith(veniceE2eeEnabled: enabled);
+    _enqueuePersistence();
+  }
+
+  void updateVeniceStrictE2ee(bool enabled) {
+    state = state.copyWith(veniceStrictE2ee: enabled);
+    _enqueuePersistence();
+  }
+
+  void updateVeniceAutoVerifySignatures(bool enabled) {
+    state = state.copyWith(veniceAutoVerifySignatures: enabled);
+    _enqueuePersistence();
+  }
+
+  void updateVeniceRequireE2ee(bool value) {
+    state = state.copyWith(veniceRequireE2ee: value);
+    _enqueuePersistence();
+  }
+
+  void updateVeniceFoldAssistantHistory(bool value) {
+    state = state.copyWith(veniceFoldAssistantHistory: value);
+    _enqueuePersistence();
+  }
+
   /// Apply a full connection configuration (used by connection profiles)
   ///
   /// Profiles are snapshots, and a snapshot can legitimately carry an empty
@@ -609,7 +642,8 @@ class LLMConfigNotifier extends StateNotifier<LLMConfig> {
     return result;
   }
 
-  /// Restore configuration for all providers (writes to DB/prefs only).
+  /// Restore configuration for all providers (writes to the encrypted DB only;
+  /// never mirrors API keys to plaintext SharedPreferences).
   /// The caller is responsible for refreshing the active provider state
   /// (e.g., via forceSetProvider).
   Future<void> restoreProviderConfigs(
@@ -640,7 +674,8 @@ class LLMConfigNotifier extends StateNotifier<LLMConfig> {
           }
           final jsonStr = jsonEncode(restored);
 
-          // Save to DB
+          // Save exclusively to the encrypted SQLite database (never mirror
+          // API keys to plaintext SharedPreferences).
           await _db.into(_db.globalStates).insert(
                 GlobalStatesCompanion(
                   key: drift.Value(key),
@@ -650,8 +685,9 @@ class LLMConfigNotifier extends StateNotifier<LLMConfig> {
                 mode: drift.InsertMode.insertOrReplace,
               );
 
-          // Sync to Prefs
-          await _prefs.setString(key, jsonStr);
+          if (_prefs.containsKey(key)) {
+            await _prefs.remove(key);
+          }
           _log('Restored config for provider ${provider.name}');
         } catch (e) {
           _log('Failed to restore config for ${entry.key}: $e');
@@ -705,30 +741,73 @@ class ConnectionProfilesNotifier
     extends StateNotifier<List<ConnectionProfile>> {
   static const _storageKey = 'connection_profiles';
   final SharedPreferences _prefs;
+  final AppDatabase? _db;
   final Ref _ref;
 
-  ConnectionProfilesNotifier(this._prefs, this._ref) : super(const []) {
+  ConnectionProfilesNotifier(this._prefs, this._ref, {AppDatabase? db})
+      : _db = db,
+        super(const []) {
     _load();
   }
 
-  void _load() {
-    final jsonStr = _prefs.getString(_storageKey);
+  Future<void> _load() async {
+    String? jsonStr;
+    var migratedFromPrefs = false;
+
+    final db = _db;
+    if (db != null) {
+      try {
+        final row = await (db.select(db.globalStates)
+              ..where((t) => t.key.equals(_storageKey)))
+            .getSingleOrNull();
+        jsonStr = row?.value;
+      } catch (e) {
+        _log('Failed to load connection profiles from DB: $e');
+      }
+    }
+
+    if (jsonStr == null) {
+      jsonStr = _prefs.getString(_storageKey);
+      if (jsonStr != null && db != null) {
+        migratedFromPrefs = true;
+      }
+    }
+
     if (jsonStr == null) return;
     try {
       final list = jsonDecode(jsonStr) as List<dynamic>;
       state = list
           .map((e) => ConnectionProfile.fromJson(e as Map<String, dynamic>))
           .toList();
+      if (migratedFromPrefs) {
+        await _save();
+      }
     } catch (e) {
       _log('Failed to load connection profiles: $e');
     }
   }
 
   Future<void> _save() async {
-    await _prefs.setString(
-      _storageKey,
-      jsonEncode(state.map((p) => p.toJson()).toList()),
-    );
+    final encoded = jsonEncode(state.map((p) => p.toJson()).toList());
+    final db = _db;
+    if (db == null) {
+      _log(
+        'Skipped saving connection profiles: encrypted database is required '
+        'to prevent writing API keys to plaintext SharedPreferences.',
+      );
+      return;
+    }
+    await db.into(db.globalStates).insert(
+          GlobalStatesCompanion(
+            key: const drift.Value(_storageKey),
+            value: drift.Value(encoded),
+            updatedAt: drift.Value(DateTime.now()),
+          ),
+          mode: drift.InsertMode.insertOrReplace,
+        );
+    if (_prefs.containsKey(_storageKey)) {
+      await _prefs.remove(_storageKey);
+    }
   }
 
   /// Save the current connection settings under a name
@@ -778,7 +857,8 @@ final connectionProfilesProvider =
     StateNotifierProvider<ConnectionProfilesNotifier, List<ConnectionProfile>>(
         (ref) {
   final prefs = ref.watch(sharedPreferencesProvider);
-  return ConnectionProfilesNotifier(prefs, ref);
+  final db = ref.watch(databaseProvider);
+  return ConnectionProfilesNotifier(prefs, ref, db: db);
 });
 
 /// App settings state
@@ -796,6 +876,10 @@ class AppSettings {
   final bool useCharacterAvatarAsBackground;
   final bool enableBackgroundBlur;
   final double backgroundOpacity;
+  final BackgroundImageFit backgroundImageFit;
+  final double backgroundImageZoom;
+  final double backgroundImageAlignmentY;
+  final ChatAppearanceSettings chatAppearance;
   final String chatLayoutMode;
   final bool memoryAutoExtractionEnabled;
   final bool memoryContextEnabled;
@@ -818,6 +902,10 @@ class AppSettings {
     this.useCharacterAvatarAsBackground = true,
     this.enableBackgroundBlur = false,
     this.backgroundOpacity = 1.0,
+    this.backgroundImageFit = BackgroundImageFit.cover,
+    this.backgroundImageZoom = 1.0,
+    this.backgroundImageAlignmentY = 0.0,
+    this.chatAppearance = const ChatAppearanceSettings(),
     this.chatLayoutMode = 'bubble',
     this.memoryAutoExtractionEnabled = false,
     this.memoryContextEnabled = true,
@@ -841,6 +929,10 @@ class AppSettings {
     bool? useCharacterAvatarAsBackground,
     bool? enableBackgroundBlur,
     double? backgroundOpacity,
+    BackgroundImageFit? backgroundImageFit,
+    double? backgroundImageZoom,
+    double? backgroundImageAlignmentY,
+    ChatAppearanceSettings? chatAppearance,
     String? chatLayoutMode,
     bool? memoryAutoExtractionEnabled,
     bool? memoryContextEnabled,
@@ -865,6 +957,14 @@ class AppSettings {
           useCharacterAvatarAsBackground ?? this.useCharacterAvatarAsBackground,
       enableBackgroundBlur: enableBackgroundBlur ?? this.enableBackgroundBlur,
       backgroundOpacity: backgroundOpacity ?? this.backgroundOpacity,
+      backgroundImageFit: backgroundImageFit ?? this.backgroundImageFit,
+      backgroundImageZoom: backgroundImageZoom != null
+          ? ChatBackground.clampImageZoom(backgroundImageZoom)
+          : this.backgroundImageZoom,
+      backgroundImageAlignmentY: backgroundImageAlignmentY != null
+          ? ChatBackground.clampImageAlignmentY(backgroundImageAlignmentY)
+          : this.backgroundImageAlignmentY,
+      chatAppearance: chatAppearance ?? this.chatAppearance,
       chatLayoutMode: chatLayoutMode ?? this.chatLayoutMode,
       memoryAutoExtractionEnabled:
           memoryAutoExtractionEnabled ?? this.memoryAutoExtractionEnabled,
@@ -893,6 +993,10 @@ class AppSettings {
         'useCharacterAvatarAsBackground': useCharacterAvatarAsBackground,
         'enableBackgroundBlur': enableBackgroundBlur,
         'backgroundOpacity': backgroundOpacity,
+        'backgroundImageFit': backgroundImageFit.name,
+        'backgroundImageZoom': backgroundImageZoom,
+        'backgroundImageAlignmentY': backgroundImageAlignmentY,
+        'chatAppearance': chatAppearance.toJson(),
         'chatLayoutMode': chatLayoutMode,
         'memoryAutoExtractionEnabled': memoryAutoExtractionEnabled,
         'memoryContextEnabled': memoryContextEnabled,
@@ -905,6 +1009,7 @@ class AppSettings {
       };
 
   factory AppSettings.fromJson(Map<String, dynamic> json) {
+    final rawAppearance = json['chatAppearance'];
     return AppSettings(
       theme: json['theme'] as String? ?? 'dark',
       language: json['language'] as String? ?? 'en',
@@ -919,6 +1024,19 @@ class AppSettings {
           json['useCharacterAvatarAsBackground'] as bool? ?? true,
       enableBackgroundBlur: json['enableBackgroundBlur'] as bool? ?? false,
       backgroundOpacity: (json['backgroundOpacity'] as num?)?.toDouble() ?? 1.0,
+      backgroundImageFit: BackgroundImageFit.values.firstWhere(
+        (fit) => fit.name == json['backgroundImageFit'],
+        orElse: () => BackgroundImageFit.cover,
+      ),
+      backgroundImageZoom: ChatBackground.clampImageZoom(
+        (json['backgroundImageZoom'] as num?)?.toDouble(),
+      ),
+      backgroundImageAlignmentY: ChatBackground.clampImageAlignmentY(
+        (json['backgroundImageAlignmentY'] as num?)?.toDouble(),
+      ),
+      chatAppearance: rawAppearance is Map<String, dynamic>
+          ? ChatAppearanceSettings.fromJson(rawAppearance)
+          : const ChatAppearanceSettings(),
       chatLayoutMode: json['chatLayoutMode'] as String? ?? 'bubble',
       memoryAutoExtractionEnabled:
           json['memoryAutoExtractionEnabled'] as bool? ?? false,
@@ -1001,7 +1119,7 @@ class AppSettingsNotifier extends StateNotifier<AppSettings> {
   Future<void> _saveSettings() async {
     final jsonStr = jsonEncode(state.toJson());
 
-    // Save to DB
+    // Save exclusively to the encrypted SQLite database.
     await _db.into(_db.globalStates).insert(
           GlobalStatesCompanion(
             key: const drift.Value(_settingsKey),
@@ -1011,8 +1129,9 @@ class AppSettingsNotifier extends StateNotifier<AppSettings> {
           mode: drift.InsertMode.insertOrReplace,
         );
 
-    // Sync to Prefs
-    await _prefs.setString(_settingsKey, jsonStr);
+    if (_prefs.containsKey(_settingsKey)) {
+      await _prefs.remove(_settingsKey);
+    }
   }
 
   void updateTheme(String theme) {
@@ -1067,6 +1186,36 @@ class AppSettingsNotifier extends StateNotifier<AppSettings> {
 
   void updateBackgroundOpacity(double opacity) {
     state = state.copyWith(backgroundOpacity: opacity.clamp(0.1, 1.0));
+    _saveSettings();
+  }
+
+  void updateBackgroundImageFit(BackgroundImageFit fit) {
+    state = state.copyWith(backgroundImageFit: fit);
+    _saveSettings();
+  }
+
+  void updateBackgroundImageZoom(double zoom) {
+    state = state.copyWith(
+      backgroundImageZoom: ChatBackground.clampImageZoom(zoom),
+    );
+    _saveSettings();
+  }
+
+  void updateBackgroundImageAlignmentY(double alignmentY) {
+    state = state.copyWith(
+      backgroundImageAlignmentY:
+          ChatBackground.clampImageAlignmentY(alignmentY),
+    );
+    _saveSettings();
+  }
+
+  void updateChatAppearance(ChatAppearanceSettings appearance) {
+    state = state.copyWith(chatAppearance: appearance);
+    _saveSettings();
+  }
+
+  void resetChatAppearance() {
+    state = state.copyWith(chatAppearance: const ChatAppearanceSettings());
     _saveSettings();
   }
 
@@ -1173,8 +1322,7 @@ class ConnectionTestNotifier extends StateNotifier<ConnectionTestState> {
   Future<void> testConnection(LLMConfig config) async {
     _log('Starting connection test for ${config.provider.name}');
     _log('API URL: ${config.apiUrl}');
-    _log(
-        'API Key: ${config.apiKey.isEmpty ? "(empty)" : "${config.apiKey.substring(0, 8)}..."}');
+    _log('hasApiKey=${config.apiKey.isNotEmpty}');
     _log('Model: ${config.model}');
 
     state = const ConnectionTestState(status: ConnectionStatus.testing);
@@ -1297,6 +1445,7 @@ class ModelFetchNotifier extends StateNotifier<ModelFetchState> {
           case LLMProvider.moonshot:
           case LLMProvider.zai:
           case LLMProvider.miniMax:
+          case LLMProvider.venice:
           case LLMProvider.openAICompatible:
           case LLMProvider.openai:
             message = 'No models found. Check your API key.';

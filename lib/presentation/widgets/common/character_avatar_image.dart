@@ -88,16 +88,31 @@ class CharacterAvatarCircle extends StatelessWidget {
 /// Background image variant
 class CharacterBackgroundImage extends StatelessWidget {
   final String imagePath;
+  final BoxFit fit;
+  final Alignment alignment;
   final Widget Function(BuildContext, Object?, StackTrace?)? errorBuilder;
 
   const CharacterBackgroundImage({
     super.key,
     required this.imagePath,
+    this.fit = BoxFit.cover,
+    this.alignment = Alignment.center,
     this.errorBuilder,
   });
 
   @override
   Widget build(BuildContext context) {
+    final directFile = File(imagePath);
+    if (directFile.isAbsolute && directFile.existsSync()) {
+      return Image.file(
+        directFile,
+        fit: fit,
+        alignment: alignment,
+        errorBuilder:
+            errorBuilder ?? (_, __, ___) => Container(color: Colors.black),
+      );
+    }
+
     return FutureBuilder<String>(
       future: PathUtils.toAbsolutePath(imagePath),
       builder: (context, snapshot) {
@@ -105,15 +120,19 @@ class CharacterBackgroundImage extends StatelessWidget {
           final file = File(snapshot.data!);
           return Image.file(
             file,
-            fit: BoxFit.cover,
-            errorBuilder: errorBuilder ?? (_, __, ___) => Container(color: Colors.black),
+            fit: fit,
+            alignment: alignment,
+            errorBuilder:
+                errorBuilder ?? (_, __, ___) => Container(color: Colors.black),
           );
         } else if (snapshot.hasError) {
           final file = File(imagePath);
           return Image.file(
             file,
-            fit: BoxFit.cover,
-            errorBuilder: errorBuilder ?? (_, __, ___) => Container(color: Colors.black),
+            fit: fit,
+            alignment: alignment,
+            errorBuilder:
+                errorBuilder ?? (_, __, ___) => Container(color: Colors.black),
           );
         } else {
           return Container(color: Colors.black);

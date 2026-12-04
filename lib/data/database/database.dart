@@ -657,8 +657,57 @@ class DataBankBindings extends Table {
   MomentPostLikes,
 ])
 class AppDatabase extends _$AppDatabase {
+  static final RegExp _rawKeyHexPattern = RegExp(r'^[0-9a-fA-F]{64}$');
+
   AppDatabase() : super(_openConnection());
+  AppDatabase.encrypted(File file, String rawKeyHex)
+      : super(_openEncryptedConnection(file, rawKeyHex));
   AppDatabase.forTesting(super.executor);
+
+  /// Returns `true` when [rawKeyHex] is a valid 256-bit raw key encoded as
+  /// exactly 64 hexadecimal characters.
+  static bool isValidRawKeyHex(String rawKeyHex) {
+    return _rawKeyHexPattern.hasMatch(rawKeyHex);
+  }
+
+  static String _validateRawKeyHex(String rawKeyHex) {
+    if (!isValidRawKeyHex(rawKeyHex)) {
+      throw ArgumentError(
+        'SQLCipher raw key must be exactly 64 hexadecimal characters.',
+      );
+    }
+    return rawKeyHex.toLowerCase();
+  }
+
+  /// Reads the active SQLCipher library version string via
+  /// `PRAGMA cipher_version;`, or returns `null` when opened on an unencrypted
+  /// SQLite runtime (such as in-memory host tests).
+  Future<String?> readCipherVersion() async {
+    final rows = await customSelect('PRAGMA cipher_version;').get();
+    if (rows.isEmpty) {
+      return null;
+    }
+    final values = rows.first.data.values;
+    if (values.isEmpty) {
+      return null;
+    }
+    final version = values.first?.toString().trim();
+    if (version == null || version.isEmpty) {
+      return null;
+    }
+    return version;
+  }
+
+  /// Re-encrypts this SQLCipher database in place with [newRawKeyHex].
+  Future<void> rekeyEncryptedDatabase(String newRawKeyHex) async {
+    final validatedKey = _validateRawKeyHex(newRawKeyHex);
+    await customStatement("PRAGMA rekey = \"x'$validatedKey'\";");
+  }
+
+  /// Flushes and truncates the SQLite WAL file into the main database file.
+  Future<void> checkpointWal() async {
+    await customStatement('PRAGMA wal_checkpoint(TRUNCATE);');
+  }
 
   @override
   int get schemaVersion => 23;
@@ -1478,6 +1527,35 @@ class AppDatabase extends _$AppDatabase {
       await customStatement(statement);
     }
   }
+}
+
+LazyDatabase _openEncryptedConnection(File file, String rawKeyHex) {
+  final validatedKey = AppDatabase._validateRawKeyHex(rawKeyHex);
+  return LazyDatabase(() async {
+    await file.parent.create(recursive: true);
+
+    return NativeDatabase(
+      file,
+      setup: (database) {
+        database.execute("PRAGMA key = \"x'$validatedKey'\";");
+        database.execute('PRAGMA cipher_compatibility = 4;');
+
+        final rows = database.select('PRAGMA cipher_version;');
+        final cipherVersion = rows.isNotEmpty && rows.first.values.isNotEmpty
+            ? rows.first.values.first?.toString().trim() ?? ''
+            : '';
+        if (cipherVersion.isEmpty) {
+          throw StateError(
+            'SQLCipher is not active; refusing to open unencrypted database.',
+          );
+        }
+
+        database.execute('PRAGMA journal_mode=WAL;');
+        database.execute('PRAGMA synchronous=FULL;');
+        database.execute('PRAGMA foreign_keys=ON;');
+      },
+    );
+  });
 }
 
 LazyDatabase _openConnection() {

@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../../data/models/instruct_template.dart';
+import '../../../domain/models/venice_e2ee.dart';
 import '../../../domain/services/llm_service.dart';
 import '../../../domain/services/region_service.dart';
 import '../../providers/ai_preset_providers.dart';
@@ -10,6 +11,7 @@ import '../../providers/instruct_providers.dart';
 import '../../providers/settings_providers.dart';
 import '../../router/app_router.dart';
 import '../../theme/app_theme.dart';
+import '../../widgets/chat/venice_security_inspector_sheet.dart';
 import 'package:native_tavern/l10n/generated/app_localizations.dart';
 
 /// Provider for China region detection
@@ -129,6 +131,7 @@ class AIConfigScreen extends ConsumerWidget {
           const _ModelTile(),
           const _OpenRouterProviderTile(),
           const _ConnectionTestTile(),
+          const _VeniceE2eeSection(),
 
           const Divider(height: 32),
           _buildSectionHeader(
@@ -323,6 +326,8 @@ class _LLMProviderTile extends ConsumerWidget {
         return 'Z.AI (智谱 GLM)';
       case LLMProvider.miniMax:
         return 'MiniMax';
+      case LLMProvider.venice:
+        return 'Venice AI';
       case LLMProvider.openAICompatible:
         return 'OAI Compatible';
     }
@@ -441,6 +446,8 @@ class _LLMProviderTile extends ConsumerWidget {
         return 'GLM-5, GLM-5 Turbo';
       case LLMProvider.miniMax:
         return 'MiniMax M2 series';
+      case LLMProvider.venice:
+        return 'Private & End-to-End Encrypted (E2EE)';
       case LLMProvider.openAICompatible:
         return 'Custom OAI-compatible API';
     }
@@ -533,21 +540,102 @@ class _ApiKeyTileState extends ConsumerState<_ApiKeyTile> {
   }
 }
 
+/// Returns `true` when [apiUrl] targets a non-localhost host over cleartext
+/// `http://`, where API keys and prompts are exposed in transit and blocked on
+/// Android outside localhost/private networks.
+bool isInsecureCleartextHttpApiUrl(String apiUrl) {
+  final trimmed = apiUrl.trim();
+  if (trimmed.isEmpty) return false;
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null || uri.scheme.toLowerCase() != 'http') {
+    return false;
+  }
+  final host = uri.host.toLowerCase();
+  if (host.isEmpty) return false;
+  return host != 'localhost' && host != '127.0.0.1' && host != '::1';
+}
+
+class _CleartextHttpWarningCard extends StatelessWidget {
+  final EdgeInsetsGeometry margin;
+
+  const _CleartextHttpWarningCard({
+    super.key,
+    this.margin = const EdgeInsets.fromLTRB(16, 4, 16, 8),
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    const warningColor = Color(0xFFF59E0B);
+    return Container(
+      margin: margin,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: warningColor.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: warningColor.withValues(alpha: 0.5)),
+      ),
+      child: const Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(Icons.warning_amber_rounded, color: warningColor, size: 20),
+          SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Cleartext HTTP Warning',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 12,
+                    color: warningColor,
+                  ),
+                ),
+                SizedBox(height: 4),
+                Text(
+                  'API keys and chat messages sent over http:// are unencrypted '
+                  'and insecure outside localhost, and cleartext HTTP is blocked '
+                  'for external hosts on Android. Use an https:// endpoint.',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: AppTheme.textSecondary,
+                    height: 1.35,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _ApiUrlTile extends ConsumerWidget {
   const _ApiUrlTile();
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final config = ref.watch(llmConfigProvider);
+    final showCleartextWarning = isInsecureCleartextHttpApiUrl(config.apiUrl);
 
-    return ListTile(
-      leading: const Icon(Icons.link),
-      title: Text(AppLocalizations.of(context)!.apiUrl),
-      subtitle: Text(config.apiUrl),
-      onTap: () => _showApiUrlDialog(context, ref, config),
-      onLongPress: config.apiUrl.isNotEmpty
-          ? () => _copyToClipboard(context, config.apiUrl)
-          : null,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ListTile(
+          leading: const Icon(Icons.link),
+          title: Text(AppLocalizations.of(context)!.apiUrl),
+          subtitle: Text(config.apiUrl),
+          onTap: () => _showApiUrlDialog(context, ref, config),
+          onLongPress: config.apiUrl.isNotEmpty
+              ? () => _copyToClipboard(context, config.apiUrl)
+              : null,
+        ),
+        if (showCleartextWarning)
+          const _CleartextHttpWarningCard(
+            key: Key('cleartext-http-warning-card'),
+          ),
+      ],
     );
   }
 
@@ -568,30 +656,49 @@ class _ApiUrlTile extends ConsumerWidget {
 
     showDialog(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text(AppLocalizations.of(context)!.apiUrl),
-        content: TextField(
-          controller: controller,
-          decoration: InputDecoration(
-            labelText: AppLocalizations.of(context)!.apiEndpointUrl,
-          ),
-          autofocus: true,
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: Text(AppLocalizations.of(context)!.cancel),
-          ),
-          TextButton(
-            onPressed: () {
-              ref
-                  .read(llmConfigProvider.notifier)
-                  .updateApiUrl(controller.text);
-              Navigator.pop(context);
-            },
-            child: Text(AppLocalizations.of(context)!.save),
-          ),
-        ],
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) {
+          final isInsecure = isInsecureCleartextHttpApiUrl(controller.text);
+          return AlertDialog(
+            title: Text(AppLocalizations.of(context)!.apiUrl),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(
+                  controller: controller,
+                  decoration: InputDecoration(
+                    labelText: AppLocalizations.of(context)!.apiEndpointUrl,
+                  ),
+                  autofocus: true,
+                  onChanged: (_) => setDialogState(() {}),
+                ),
+                if (isInsecure) ...[
+                  const SizedBox(height: 12),
+                  const _CleartextHttpWarningCard(
+                    key: Key('cleartext-http-dialog-warning'),
+                    margin: EdgeInsets.zero,
+                  ),
+                ],
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: Text(AppLocalizations.of(context)!.cancel),
+              ),
+              TextButton(
+                onPressed: () {
+                  ref
+                      .read(llmConfigProvider.notifier)
+                      .updateApiUrl(controller.text);
+                  Navigator.pop(context);
+                },
+                child: Text(AppLocalizations.of(context)!.save),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -670,12 +777,16 @@ class _ModelTileState extends ConsumerState<_ModelTile> {
 
   void _showModelListSheet(BuildContext context, WidgetRef ref,
       LLMConfig config, List<String> models) {
+    final veniceCaps = config.provider == LLMProvider.venice
+        ? ref.read(llmServiceProvider).veniceModelCapabilities
+        : const <String, VeniceModelCapabilities>{};
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       builder: (sheetContext) => _ModelSelectionSheet(
         models: models,
         selectedModel: config.model,
+        veniceCapabilities: veniceCaps,
         onModelSelected: (model) {
           ref.read(llmConfigProvider.notifier).updateModel(model);
           Navigator.pop(sheetContext);
@@ -957,6 +1068,108 @@ class _ConnectionTestTile extends ConsumerWidget {
       case ConnectionStatus.error:
         return state.message ?? l10n.connectionFailedSimple;
     }
+  }
+}
+
+class _VeniceE2eeSection extends ConsumerWidget {
+  const _VeniceE2eeSection();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final config = ref.watch(llmConfigProvider);
+    if (config.provider != LLMProvider.venice) {
+      return const SizedBox.shrink();
+    }
+
+    final notifier = ref.read(llmConfigProvider.notifier);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+          child: Text(
+            'Venice E2EE & Enclave Security',
+            style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                  color: AppTheme.accentColor,
+                  fontWeight: FontWeight.bold,
+                ),
+          ),
+        ),
+        SwitchListTile(
+          secondary: const Icon(Icons.enhanced_encryption),
+          title: const Text('Enable E2EE for supported models'),
+          subtitle: const Text(
+            'Encrypt user & system messages client-side to an attested Intel TDX enclave',
+          ),
+          value: config.veniceE2eeEnabled,
+          onChanged: notifier.updateVeniceE2eeEnabled,
+        ),
+        SwitchListTile(
+          key: const Key('venice-require-e2ee-switch'),
+          secondary: const Icon(Icons.lock_outline),
+          title: const Text('Require E2EE (Block Plaintext Fallback)'),
+          subtitle: const Text(
+            'Refuse requests unless the selected model advertises E2EE support',
+          ),
+          value: config.veniceRequireE2ee,
+          onChanged: notifier.updateVeniceRequireE2ee,
+        ),
+        SwitchListTile(
+          key: const Key('venice-fold-assistant-history-switch'),
+          secondary: const Icon(Icons.layers_outlined),
+          title: const Text('Zero-Plaintext History (Fold Assistant Turns)'),
+          subtitle: const Text(
+            'Fold prior assistant replies into encrypted context so 100% of chat history is ciphertext on the wire',
+          ),
+          value: config.veniceFoldAssistantHistory,
+          onChanged: config.veniceE2eeEnabled
+              ? notifier.updateVeniceFoldAssistantHistory
+              : null,
+        ),
+        SwitchListTile(
+          secondary: const Icon(Icons.gpp_good_outlined),
+          title: const Text('Strict Fail-Closed E2EE'),
+          subtitle: const Text(
+            'Never fall back to plaintext if attestation, decryption, or signature checks fail',
+          ),
+          value: config.veniceStrictE2ee,
+          onChanged: config.veniceE2eeEnabled
+              ? notifier.updateVeniceStrictE2ee
+              : null,
+        ),
+        SwitchListTile(
+          secondary: const Icon(Icons.verified_outlined),
+          title: const Text('Auto-Verify Response Signatures'),
+          subtitle: const Text(
+            'Verify EIP-191 enclave signatures after each E2EE response',
+          ),
+          value: config.veniceAutoVerifySignatures,
+          onChanged: config.veniceE2eeEnabled
+              ? notifier.updateVeniceAutoVerifySignatures
+              : null,
+        ),
+        ListTile(
+          leading: const Icon(Icons.shield_outlined),
+          title: const Text('Inspect & Verify Enclave Security'),
+          subtitle: const Text(
+            'View TDX measurements, verify signatures & run NVIDIA NRAS GPU check',
+          ),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              VeniceSecurityBadge(
+                isE2eeModelHint: config.veniceE2eeEnabled &&
+                    config.model.toLowerCase().contains('e2ee'),
+              ),
+              const SizedBox(width: 4),
+              const Icon(Icons.chevron_right),
+            ],
+          ),
+          onTap: () => VeniceSecurityInspectorSheet.show(context),
+        ),
+      ],
+    );
   }
 }
 
@@ -1420,6 +1633,7 @@ class _StreamingTile extends ConsumerWidget {
 class _ModelSelectionSheet extends StatefulWidget {
   final List<String> models;
   final String selectedModel;
+  final Map<String, VeniceModelCapabilities> veniceCapabilities;
   final void Function(String model) onModelSelected;
   final VoidCallback onRefresh;
   final VoidCallback onManualEntry;
@@ -1427,6 +1641,7 @@ class _ModelSelectionSheet extends StatefulWidget {
   const _ModelSelectionSheet({
     required this.models,
     required this.selectedModel,
+    this.veniceCapabilities = const <String, VeniceModelCapabilities>{},
     required this.onModelSelected,
     required this.onRefresh,
     required this.onManualEntry,
@@ -1439,36 +1654,85 @@ class _ModelSelectionSheet extends StatefulWidget {
 class _ModelSelectionSheetState extends State<_ModelSelectionSheet> {
   final TextEditingController _searchController = TextEditingController();
   List<String> _filteredModels = [];
+  bool _e2eeOnly = false;
 
   @override
   void initState() {
     super.initState();
     _filteredModels = widget.models;
-    _searchController.addListener(_onSearchChanged);
+    _searchController.addListener(_applyFilters);
   }
 
   @override
   void dispose() {
-    _searchController.removeListener(_onSearchChanged);
+    _searchController.removeListener(_applyFilters);
     _searchController.dispose();
     super.dispose();
   }
 
-  void _onSearchChanged() {
+  void _applyFilters() {
     final query = _searchController.text.toLowerCase();
     setState(() {
-      if (query.isEmpty) {
-        _filteredModels = widget.models;
-      } else {
-        _filteredModels = widget.models
-            .where((model) => model.toLowerCase().contains(query))
-            .toList();
-      }
+      _filteredModels = widget.models.where((model) {
+        if (_e2eeOnly) {
+          final cap = widget.veniceCapabilities[model];
+          final isE2ee = cap?.supportsE2EE == true ||
+              model.toLowerCase().contains('e2ee');
+          if (!isE2ee) return false;
+        }
+        if (query.isNotEmpty && !model.toLowerCase().contains(query)) {
+          return false;
+        }
+        return true;
+      }).toList();
     });
+  }
+
+  Widget _buildCapabilityBadge(String label, Color color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.16),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: color.withValues(alpha: 0.45)),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 10,
+          fontWeight: FontWeight.w600,
+          color: color,
+        ),
+      ),
+    );
+  }
+
+  Widget? _buildVeniceBadges(String model) {
+    final cap = widget.veniceCapabilities[model];
+    if (cap == null) return null;
+    final badges = <Widget>[];
+    if (cap.supportsE2EE) {
+      badges.add(_buildCapabilityBadge('E2EE', const Color(0xFF22C55E)));
+    }
+    if (cap.supportsTeeAttestation) {
+      badges.add(_buildCapabilityBadge('TEE', const Color(0xFFF59E0B)));
+    }
+    final privacy = cap.privacy?.toLowerCase();
+    if (privacy == 'private') {
+      badges.add(_buildCapabilityBadge('Private', AppTheme.accentColor));
+    } else if (privacy == 'anonymized' || privacy == 'anon') {
+      badges.add(_buildCapabilityBadge('Anon', AppTheme.textSecondary));
+    }
+    if (badges.isEmpty) return null;
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Wrap(spacing: 6, runSpacing: 4, children: badges),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
+    final hasVeniceCaps = widget.veniceCapabilities.isNotEmpty;
     return DraggableScrollableSheet(
       initialChildSize: 0.7,
       minChildSize: 0.4,
@@ -1525,7 +1789,24 @@ class _ModelSelectionSheetState extends State<_ModelSelectionSheet> {
                 ),
               ),
             ),
-            if (_searchController.text.isNotEmpty)
+            if (hasVeniceCaps)
+              Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: FilterChip(
+                    avatar: const Icon(Icons.verified_user, size: 16),
+                    label: const Text('E2EE Only'),
+                    selected: _e2eeOnly,
+                    onSelected: (selected) {
+                      _e2eeOnly = selected;
+                      _applyFilters();
+                    },
+                  ),
+                ),
+              ),
+            if (_searchController.text.isNotEmpty || _e2eeOnly)
               Padding(
                 padding:
                     const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
@@ -1586,6 +1867,9 @@ class _ModelSelectionSheetState extends State<_ModelSelectionSheet> {
                               color: isSelected ? AppTheme.accentColor : null,
                             ),
                           ),
+                          subtitle: hasVeniceCaps
+                              ? _buildVeniceBadges(model)
+                              : null,
                           trailing: isSelected
                               ? const Icon(Icons.check,
                                   color: AppTheme.accentColor)

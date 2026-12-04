@@ -1,13 +1,20 @@
+import 'dart:convert';
 import 'package:drift/drift.dart';
 import 'package:flutter/foundation.dart';
+import 'package:native_tavern/core/security/vault_key_derivation.dart';
 import 'package:native_tavern/data/database/database.dart';
 import 'package:native_tavern/domain/services/database_backup_v15_adapter.dart';
+import 'package:native_tavern/domain/services/encrypted_backup_crypto.dart';
 
 /// Service for exporting and importing database data for backup purposes
 class DatabaseBackupService {
   final AppDatabase _db;
+  final int _defaultBackupIterations;
 
-  DatabaseBackupService(this._db);
+  DatabaseBackupService(
+    this._db, {
+    int defaultBackupIterations = VaultKeyDerivation.defaultIterations,
+  }) : _defaultBackupIterations = defaultBackupIterations;
 
   /// Export all database data to a map suitable for backup
   Future<Map<String, dynamic>> exportAllData() async {
@@ -49,10 +56,120 @@ class DatabaseBackupService {
       'characterTags': characterTags
           .map((ct) => {'characterId': ct.characterId, 'tagId': ct.tagId})
           .toList(),
-      'globalStates':
-          _listToMap(globalStates.map((g) => g.toJson()).toList(), 'key'),
+      'globalStates': _listToMap(
+        globalStates.map((g) => _redactGlobalStateSecrets(g.toJson())).toList(),
+        'key',
+      ),
       ...await DatabaseBackupV15Adapter(_db).exportData(),
     };
+  }
+
+  /// Exports all database data inside an authenticated AES-256-GCM encrypted
+  /// envelope derived from [passphrase] (credentials remain scrubbed).
+  Future<String> exportEncryptedBackup(
+    String passphrase, {
+    int? iterations,
+  }) async {
+    final data = await exportAllData();
+    return EncryptedBackupCrypto.encryptJsonPayload(
+      data,
+      passphrase,
+      iterations: iterations ?? _defaultBackupIterations,
+    );
+  }
+
+  /// Decrypts an encrypted backup envelope using [passphrase] and imports it.
+  ///
+  /// Unless [allowEndpointImport] is explicitly set to `true` after user
+  /// confirmation, endpoint and credential fields (`apiUrl`, `apiKey`,
+  /// `customHeaders`, `openRouterProvider`) in `globalStates` and existing
+  /// `llmConfigs` rows are stripped so an untrusted backup cannot redirect LLM
+  /// traffic to an attacker-controlled server.
+  Future<ImportResult> importEncryptedBackup({
+    required String encryptedEnvelope,
+    required String passphrase,
+    required ImportMode mode,
+    bool allowEndpointImport = false,
+  }) async {
+    final data = await EncryptedBackupCrypto.decryptJsonPayload(
+      encryptedEnvelope,
+      passphrase,
+    );
+    return importData(
+      data: data,
+      mode: mode,
+      allowEndpointImport: allowEndpointImport,
+    );
+  }
+
+  static const Set<String> _protectedLlmGlobalStateFields = <String>{
+    'apiKey',
+    'apiUrl',
+    'customHeaders',
+    'openRouterProvider',
+  };
+
+  /// Strips device-local API keys stored in `global_states` (`llm_config`,
+  /// `llm_provider_config_*`, `connection_profiles`) before backup export.
+  Map<String, dynamic> _redactGlobalStateSecrets(Map<String, dynamic> rowJson) {
+    final key = rowJson['key']?.toString() ?? '';
+    final value = rowJson['value'];
+    if (value is! String || value.isEmpty) {
+      return rowJson;
+    }
+
+    if (key == 'llm_config' || key.startsWith('llm_provider_config_')) {
+      try {
+        final decoded = jsonDecode(value);
+        if (decoded is Map<String, dynamic> &&
+            (decoded.containsKey('apiKey') ||
+                decoded.containsKey('customHeaders'))) {
+          final redacted = Map<String, dynamic>.from(decoded);
+          if (redacted.containsKey('apiKey')) {
+            redacted['apiKey'] = '';
+          }
+          redacted.remove('customHeaders');
+          return <String, dynamic>{
+            ...rowJson,
+            'value': jsonEncode(redacted),
+          };
+        }
+      } catch (_) {
+        // Leave malformed JSON unchanged.
+      }
+    } else if (key == 'connection_profiles') {
+      try {
+        final decoded = jsonDecode(value);
+        if (decoded is List<dynamic>) {
+          final redactedProfiles = decoded.map((dynamic entry) {
+            if (entry is Map<String, dynamic>) {
+              final copy = Map<String, dynamic>.from(entry);
+              final config = copy['config'];
+              if (config is Map<String, dynamic> &&
+                  (config.containsKey('apiKey') ||
+                      config.containsKey('customHeaders'))) {
+                final redactedConfig = Map<String, dynamic>.from(config);
+                if (redactedConfig.containsKey('apiKey')) {
+                  redactedConfig['apiKey'] = '';
+                }
+                redactedConfig.remove('customHeaders');
+                copy['config'] = redactedConfig;
+              }
+              return copy;
+            }
+            return entry;
+          }).toList();
+          return <String, dynamic>{
+            ...rowJson,
+            'value': jsonEncode(redactedProfiles),
+          };
+        }
+      } catch (_) {
+        // Leave malformed JSON unchanged.
+      }
+    }
+
+    return rowJson;
   }
 
   /// Convert a list of items to a map keyed by the specified field
@@ -84,10 +201,18 @@ class DatabaseBackupService {
     return null;
   }
 
-  /// Import data from a backup, with support for different restore modes
+  /// Import data from a backup, with support for different restore modes.
+  ///
+  /// By default ([allowEndpointImport] == `false`), endpoint and credential
+  /// fields (`apiUrl`, `apiKey`, `customHeaders`, `openRouterProvider`) in
+  /// imported `llm_config`, `llm_provider_config_*`, and `connection_profiles`
+  /// global state rows — as well as `endpoint` on existing `llmConfigs` rows —
+  /// are stripped/preserved from local state so a malicious backup cannot
+  /// hijack LLM traffic and exfiltrate a recovered API key.
   Future<ImportResult> importData({
     required Map<String, dynamic> data,
     required ImportMode mode,
+    bool allowEndpointImport = false,
   }) async {
     final result = ImportResult();
 
@@ -192,6 +317,7 @@ class DatabaseBackupService {
       final llmResult = await _importLlmConfigs(
         data['llmConfigs'] as Map<String, dynamic>,
         mode,
+        allowEndpointImport: allowEndpointImport,
       );
       result.llmConfigsAdded = llmResult.added;
       result.llmConfigsUpdated = llmResult.updated;
@@ -235,6 +361,7 @@ class DatabaseBackupService {
       final gsResult = await _importGlobalStates(
         data['globalStates'] as Map<String, dynamic>,
         mode,
+        allowEndpointImport: allowEndpointImport,
       );
       // We don't track stats for global states specifically in result object yet,
       // but migration happens successfully.
@@ -639,7 +766,10 @@ class DatabaseBackupService {
   }
 
   Future<_ImportEntityResult> _importLlmConfigs(
-      Map<String, dynamic> data, ImportMode mode) async {
+    Map<String, dynamic> data,
+    ImportMode mode, {
+    bool allowEndpointImport = false,
+  }) async {
     int added = 0, updated = 0, skipped = 0;
 
     for (final entry in data.entries) {
@@ -649,7 +779,19 @@ class DatabaseBackupService {
       final existing = await (_db.select(_db.llmConfigs)
             ..where((t) => t.id.equals(id)))
           .getSingleOrNull();
-      if (existing?.apiKey != null && json['apiKey'] == null) {
+      if (!allowEndpointImport) {
+        if (existing != null) {
+          // Never allow an untrusted backup to redirect an existing endpoint
+          // or overwrite a device-local API key.
+          json = {
+            ...json,
+            'endpoint': existing.endpoint,
+            'apiKey': existing.apiKey,
+          };
+        } else {
+          json = {...json, 'apiKey': null};
+        }
+      } else if (existing?.apiKey != null && json['apiKey'] == null) {
         json = {...json, 'apiKey': existing!.apiKey};
       }
 
@@ -726,30 +868,46 @@ class DatabaseBackupService {
   }
 
   Future<_ImportEntityResult> _importGlobalStates(
-      Map<String, dynamic> data, ImportMode mode) async {
+    Map<String, dynamic> data,
+    ImportMode mode, {
+    bool allowEndpointImport = false,
+  }) async {
     int added = 0, updated = 0, skipped = 0;
 
     for (final entry in data.entries) {
-      final json = entry.value as Map<String, dynamic>;
-      final key = json['key']?.toString() ?? entry.key;
+      final rawJson = Map<String, dynamic>.from(entry.value as Map);
+      final key = rawJson['key']?.toString() ?? entry.key;
 
       final existing = await (_db.select(_db.globalStates)
             ..where((t) => t.key.equals(key)))
           .getSingleOrNull();
 
+      final sanitizedJson = _sanitizeImportedGlobalState(
+        key: key,
+        incomingRow: rawJson,
+        existingRow: existing,
+        allowEndpointImport: allowEndpointImport,
+      );
+      if (sanitizedJson == null) {
+        skipped++;
+        continue;
+      }
+
       if (existing == null) {
-        await _db.into(_db.globalStates).insert(GlobalState.fromJson(json));
+        await _db
+            .into(_db.globalStates)
+            .insert(GlobalState.fromJson(sanitizedJson));
         added++;
       } else if (mode == ImportMode.replace) {
         await (_db.update(_db.globalStates)..where((t) => t.key.equals(key)))
-            .write(GlobalState.fromJson(json).toCompanion(true));
+            .write(GlobalState.fromJson(sanitizedJson).toCompanion(true));
         updated++;
       } else if (mode == ImportMode.merge) {
-        final backupTime = _parseDateTime(json['updatedAt']);
+        final backupTime = _parseDateTime(sanitizedJson['updatedAt']);
         // If backup is newer or existing has no timestamp, update
         if (backupTime != null && (existing.updatedAt.isBefore(backupTime))) {
           await (_db.update(_db.globalStates)..where((t) => t.key.equals(key)))
-              .write(GlobalState.fromJson(json).toCompanion(true));
+              .write(GlobalState.fromJson(sanitizedJson).toCompanion(true));
           updated++;
         } else {
           skipped++;
@@ -761,6 +919,140 @@ class DatabaseBackupService {
 
     return _ImportEntityResult(
         added: added, updated: updated, skipped: skipped);
+  }
+
+  /// Sanitizes imported `global_states` rows for LLM connection configs so an
+  /// untrusted backup cannot inject `apiUrl`, `apiKey`, `customHeaders`, or
+  /// `openRouterProvider` unless [allowEndpointImport] is explicitly enabled.
+  Map<String, dynamic>? _sanitizeImportedGlobalState({
+    required String key,
+    required Map<String, dynamic> incomingRow,
+    required GlobalState? existingRow,
+    required bool allowEndpointImport,
+  }) {
+    final isSingleLlmConfig =
+        key == 'llm_config' || key.startsWith('llm_provider_config_');
+    final isConnectionProfiles = key == 'connection_profiles';
+    if (!isSingleLlmConfig && !isConnectionProfiles) {
+      return incomingRow;
+    }
+
+    final rawValue = incomingRow['value'];
+    if (rawValue is! String || rawValue.isEmpty) {
+      return allowEndpointImport ? incomingRow : null;
+    }
+
+    if (isSingleLlmConfig) {
+      final Object? decodedIncoming;
+      try {
+        decodedIncoming = jsonDecode(rawValue);
+      } catch (_) {
+        return null;
+      }
+      if (decodedIncoming is! Map<String, dynamic>) {
+        return null;
+      }
+
+      Map<String, dynamic>? existingMap;
+      if (existingRow != null && existingRow.value.isNotEmpty) {
+        try {
+          final decodedExisting = jsonDecode(existingRow.value);
+          if (decodedExisting is Map<String, dynamic>) {
+            existingMap = decodedExisting;
+          }
+        } catch (_) {
+          // Ignore malformed existing row.
+        }
+      }
+
+      final sanitized = _sanitizeLlmConfigMap(
+        incoming: decodedIncoming,
+        existing: existingMap,
+        allowEndpointImport: allowEndpointImport,
+      );
+      return <String, dynamic>{
+        ...incomingRow,
+        'value': jsonEncode(sanitized),
+      };
+    }
+
+    // connection_profiles
+    final Object? decodedIncoming;
+    try {
+      decodedIncoming = jsonDecode(rawValue);
+    } catch (_) {
+      return null;
+    }
+    if (decodedIncoming is! List<dynamic>) {
+      return null;
+    }
+
+    final existingById = <String, Map<String, dynamic>>{};
+    if (existingRow != null && existingRow.value.isNotEmpty) {
+      try {
+        final decodedExisting = jsonDecode(existingRow.value);
+        if (decodedExisting is List<dynamic>) {
+          for (final item in decodedExisting) {
+            if (item is Map<String, dynamic>) {
+              final profileId = item['id']?.toString();
+              final config = item['config'];
+              if (profileId != null && config is Map<String, dynamic>) {
+                existingById[profileId] = config;
+              }
+            }
+          }
+        }
+      } catch (_) {
+        // Ignore malformed existing row.
+      }
+    }
+
+    final sanitizedProfiles = decodedIncoming.map((dynamic entry) {
+      if (entry is! Map<String, dynamic>) return entry;
+      final copy = Map<String, dynamic>.from(entry);
+      final config = copy['config'];
+      if (config is Map<String, dynamic>) {
+        final profileId = copy['id']?.toString();
+        copy['config'] = _sanitizeLlmConfigMap(
+          incoming: config,
+          existing: profileId == null ? null : existingById[profileId],
+          allowEndpointImport: allowEndpointImport,
+        );
+      }
+      return copy;
+    }).toList();
+
+    return <String, dynamic>{
+      ...incomingRow,
+      'value': jsonEncode(sanitizedProfiles),
+    };
+  }
+
+  Map<String, dynamic> _sanitizeLlmConfigMap({
+    required Map<String, dynamic> incoming,
+    required Map<String, dynamic>? existing,
+    required bool allowEndpointImport,
+  }) {
+    final sanitized = Map<String, dynamic>.from(incoming);
+    if (!allowEndpointImport) {
+      for (final field in _protectedLlmGlobalStateFields) {
+        sanitized.remove(field);
+        if (existing != null && existing.containsKey(field)) {
+          sanitized[field] = existing[field];
+        }
+      }
+      return sanitized;
+    }
+
+    // Even when endpoint import is explicitly approved, never overwrite a
+    // device-local API key with an empty/redacted imported key, and never
+    // import custom auth headers verbatim.
+    final incomingKey = sanitized['apiKey']?.toString().trim() ?? '';
+    final existingKey = existing?['apiKey']?.toString().trim() ?? '';
+    if (incomingKey.isEmpty && existingKey.isNotEmpty) {
+      sanitized['apiKey'] = existing!['apiKey'];
+    }
+    return sanitized;
   }
 }
 

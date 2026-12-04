@@ -121,6 +121,9 @@ final effectiveBackgroundProvider = FutureProvider.family<ChatBackground, String
   // Get global image background settings - applies to all image backgrounds
   final enableBlur = ref.watch(appSettingsProvider.select((s) => s.enableBackgroundBlur));
   final backgroundOpacity = ref.watch(appSettingsProvider.select((s) => s.backgroundOpacity));
+  final imageFit = ref.watch(appSettingsProvider.select((s) => s.backgroundImageFit));
+  final imageZoom = ref.watch(appSettingsProvider.select((s) => s.backgroundImageZoom));
+  final imageAlignmentY = ref.watch(appSettingsProvider.select((s) => s.backgroundImageAlignmentY));
   // Get global background (for fallback and bubbleOpacity)
   final globalBg = ref.watch(globalBackgroundProvider);
   
@@ -144,6 +147,9 @@ final effectiveBackgroundProvider = FutureProvider.family<ChatBackground, String
             blur: enableBlur,
             blurAmount: 10.0,
             bubbleOpacity: globalBg.bubbleOpacity,
+            imageFit: imageFit,
+            imageZoom: imageZoom,
+            imageAlignmentY: imageAlignmentY,
           );
         } else {
           // 3. Fall back to global background
@@ -168,6 +174,9 @@ final effectiveBackgroundProvider = FutureProvider.family<ChatBackground, String
       opacity: backgroundOpacity,
       blur: enableBlur,
       blurAmount: 10.0,
+      imageFit: imageFit,
+      imageZoom: imageZoom,
+      imageAlignmentY: imageAlignmentY,
     );
   }
   

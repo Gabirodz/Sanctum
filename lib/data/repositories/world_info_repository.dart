@@ -520,7 +520,9 @@ class WorldInfoRepository {
             try {
               await _db.into(_db.worldInfoEntries).insert(
                 WorldInfoEntriesCompanion(
-                  id: Value(entry['id'] as String),
+                  // Built-in books reuse short entry IDs (entry_001...), so
+                  // namespace them per book to avoid primary-key collisions.
+                  id: Value('${worldInfoId}_${entry['id'] as String}'),
                   worldInfoId: Value(worldInfoId),
                   keys: Value(jsonEncode(entry['keys'] ?? [])),
                   secondaryKeys: Value(jsonEncode(entry['secondaryKeys'] ?? [])),
