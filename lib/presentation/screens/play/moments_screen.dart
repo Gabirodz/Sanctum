@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:gal/gal.dart';
+import 'package:native_tavern/core/security/html_sanitizer.dart';
 import 'package:native_tavern/data/models/character.dart';
 import 'package:native_tavern/data/models/moment/moment_post.dart';
 import 'package:native_tavern/domain/services/moment_service.dart';
@@ -135,6 +136,8 @@ class MomentsScreen extends ConsumerWidget {
                             persona: persona,
                             selfName: selfName,
                             palette: palette,
+                            blockRemoteImages:
+                                settings.chatAppearance.blockRemoteImages,
                           ),
                         ),
                       ],
@@ -275,6 +278,7 @@ class _MomentRow extends ConsumerStatefulWidget {
     required this.persona,
     required this.selfName,
     required this.palette,
+    this.blockRemoteImages = true,
   });
 
   final MomentFeedItem item;
@@ -282,6 +286,7 @@ class _MomentRow extends ConsumerStatefulWidget {
   final Persona? persona;
   final String selfName;
   final _MomentsPalette palette;
+  final bool blockRemoteImages;
 
   @override
   ConsumerState<_MomentRow> createState() => _MomentRowState();
@@ -329,6 +334,7 @@ class _MomentRowState extends ConsumerState<_MomentRow> {
                     ? widget.persona?.avatarPath
                     : widget.character?.assets?.avatarPath,
                 imageUrl: isSelf ? null : widget.character?.assets?.avatarUrl,
+                blockRemoteImages: widget.blockRemoteImages,
               ),
             ),
             const SizedBox(width: 10),
@@ -834,6 +840,7 @@ class _SquareAvatar extends StatelessWidget {
     this.imagePath,
     this.imageUrl,
     this.border,
+    this.blockRemoteImages = true,
   });
 
   final String name;
@@ -842,21 +849,25 @@ class _SquareAvatar extends StatelessWidget {
   final String? imagePath;
   final String? imageUrl;
   final BoxBorder? border;
+  final bool blockRemoteImages;
 
   @override
   Widget build(BuildContext context) {
     final initial = name.trim().isEmpty ? '?' : name.trim().characters.first;
     Widget child;
     final path = imagePath?.trim();
-    final url = imageUrl?.trim();
+    final safeRemoteUrl = resolveAllowedMomentAvatarUrl(
+      imageUrl,
+      blockRemoteImages: blockRemoteImages,
+    );
     if (path != null && path.isNotEmpty) {
       child = CharacterAvatarImage(
         imagePath: path,
         errorBuilder: (_, __, ___) => _Initial(initial),
       );
-    } else if (url != null && url.isNotEmpty) {
+    } else if (safeRemoteUrl != null) {
       child = Image.network(
-        url,
+        safeRemoteUrl,
         fit: BoxFit.cover,
         errorBuilder: (_, __, ___) => _Initial(initial),
       );
@@ -1107,6 +1118,30 @@ String _personaName(Persona? persona, String fallback) {
   final name = persona?.name.trim();
   if (name == null || name.isEmpty) return fallback;
   return name;
+}
+
+/// R20: Routes remote Moments `avatarUrl` values through the app's remote-image
+/// policy. Returns a validated `https://` URL only when [blockRemoteImages] is
+/// `false`; otherwise returns `null` so no remote beacon request is issued.
+@visibleForTesting
+String? resolveAllowedMomentAvatarUrl(
+  String? rawUrl, {
+  required bool blockRemoteImages,
+}) {
+  final trimmed = rawUrl?.trim();
+  if (trimmed == null || trimmed.isEmpty) return null;
+  final sanitized = HtmlSanitizer.sanitizeImageSrc(
+    trimmed,
+    blockRemoteImages: blockRemoteImages,
+  );
+  if (sanitized == null) return null;
+  // Image.network only accepts http/https; sanitizeImageSrc already rejects
+  // http:// and non-https remote schemes, so ensure we only pass https:// here.
+  final uri = Uri.tryParse(sanitized);
+  if (uri == null || uri.scheme.toLowerCase() != 'https' || uri.host.isEmpty) {
+    return null;
+  }
+  return sanitized;
 }
 
 @visibleForTesting

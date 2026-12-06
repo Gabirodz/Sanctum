@@ -5,7 +5,6 @@ import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:native_tavern/core/security/vault_metadata.dart';
 import 'package:native_tavern/core/security/vault_service.dart';
 import 'package:native_tavern/core/utils/png_text_chunks.dart';
 import 'package:native_tavern/data/database/database.dart'
@@ -24,7 +23,6 @@ import 'package:native_tavern/domain/services/encrypted_backup_crypto.dart';
 import 'package:native_tavern/domain/services/llm_service.dart';
 import 'package:native_tavern/domain/services/mcp/mcp_client_manager.dart';
 import 'package:native_tavern/domain/services/mcp/mcp_protocol_client.dart';
-import 'package:native_tavern/domain/services/sqlite_backup_service.dart';
 import 'package:native_tavern/domain/services/tool_calling/tool_execution_audit_service.dart';
 import 'package:native_tavern/presentation/providers/settings_providers.dart';
 import 'package:path/path.dart' as p;
@@ -231,54 +229,6 @@ void main() {
       );
     });
 
-    test('SqliteBackupService rejects oversized archive, excessive entries, and uncompressed zip bombs',
-        () async {
-      final tempDir = await Directory.systemTemp.createTemp('sqlite_bounds_');
-      addTearDown(() => tempDir.delete(recursive: true));
-
-      final backupFile = File(p.join(tempDir.path, 'oversized.ntbackup'));
-      final archive = Archive();
-      final payload = Uint8List(32 * 1024);
-      archive.addFile(ArchiveFile('vault.sqlite', payload.length, payload));
-      await backupFile.writeAsBytes(ZipEncoder().encode(archive));
-
-      // Reject compressed archive size > maxArchiveBytes.
-      final smallArchiveService = SqliteBackupService.forTesting(
-        dataPath: p.join(tempDir.path, 'data1'),
-        maxArchiveBytes: 64,
-      );
-      await expectLater(
-        smallArchiveService.restoreBackup(backupFile: backupFile),
-        throwsA(isA<FormatException>()),
-      );
-
-      // Reject uncompressed size > maxUncompressedBytes.
-      final smallUncompressedService = SqliteBackupService.forTesting(
-        dataPath: p.join(tempDir.path, 'data2'),
-        maxUncompressedBytes: 4 * 1024,
-      );
-      await expectLater(
-        smallUncompressedService.restoreBackup(backupFile: backupFile),
-        throwsA(isA<FormatException>()),
-      );
-
-      // Reject entry count > maxEntryCount.
-      final manyArchive = Archive();
-      for (var i = 0; i < 8; i++) {
-        manyArchive.addFile(ArchiveFile('f$i.txt', 1, [65]));
-      }
-      final manyFile = File(p.join(tempDir.path, 'many.ntbackup'));
-      await manyFile.writeAsBytes(ZipEncoder().encode(manyArchive));
-      final lowEntriesService = SqliteBackupService.forTesting(
-        dataPath: p.join(tempDir.path, 'data3'),
-        maxEntryCount: 4,
-      );
-      await expectLater(
-        lowEntriesService.restoreBackup(backupFile: manyFile),
-        throwsA(isA<FormatException>()),
-      );
-    });
-
     test('EncryptedBackupCrypto rejects absurdly high (999999999) and low (1) iterations',
         () async {
       for (final iterations in const <int>[1, 999999999]) {
@@ -302,74 +252,23 @@ void main() {
     });
   });
 
-  group('M8: SqliteBackupService refuses plaintext restore and prunes safety copies', () {
-    test('refuses legacy plaintext database.sqlite backup restore', () async {
-      final tempDir = await Directory.systemTemp.createTemp('sqlite_m8_');
-      addTearDown(() => tempDir.delete(recursive: true));
-      final dataPath = p.join(tempDir.path, 'data');
-      final service = SqliteBackupService.forTesting(dataPath: dataPath);
-
-      final legacyArchive = Archive();
-      final legacyBytes = utf8.encode('SQLite format 3\x00plaintext');
-      legacyArchive.addFile(
-        ArchiveFile('database.sqlite', legacyBytes.length, legacyBytes),
+  group('R23: ChatExportService filename sanitization', () {
+    test('sanitizes traversal sequences, path separators, and control chars in exportToFile names',
+        () {
+      final safe = ChatExportService.buildSafeExportFileName(
+        '../../evil\\name\n\r\t:<>|?*',
+        '../chat/123',
+        useJsonl: true,
       );
-      final legacyFile = File(p.join(tempDir.path, 'legacy.ntbackup'));
-      await legacyFile.writeAsBytes(ZipEncoder().encode(legacyArchive));
-
-      await expectLater(
-        service.restoreBackup(backupFile: legacyFile),
-        throwsA(isA<UnsupportedError>()),
-      );
+      expect(safe, endsWith('.jsonl'));
+      expect(safe, isNot(contains('..')));
+      expect(safe, isNot(contains('/')));
+      expect(safe, isNot(contains('\\')));
+      expect(safe, isNot(contains('\n')));
+      expect(safe, isNot(contains('\r')));
       expect(
-        File(p.join(dataPath, 'database.sqlite')).existsSync(),
-        isFalse,
-      );
-    });
-
-    test('prunes vault_before_restore_* safety copies after verified encrypted restore',
-        () async {
-      final tempDir = await Directory.systemTemp.createTemp('sqlite_prune_');
-      addTearDown(() => tempDir.delete(recursive: true));
-      final dataPath = p.join(tempDir.path, 'data');
-      final service = SqliteBackupService.forTesting(
-        dataPath: dataPath,
-        backupDir: p.join(tempDir.path, 'backups'),
-      );
-
-      final vaultFile = await service.getVaultDatabaseFile();
-      final metaFile = await service.getVaultMetadataFile();
-      await vaultFile.parent.create(recursive: true);
-      await vaultFile.writeAsBytes(utf8.encode('encrypted-v1'));
-      await File('${vaultFile.path}-wal').writeAsBytes(utf8.encode('wal-v1'));
-      final originalMeta = VaultMetadata.create(iterations: 100000);
-      await originalMeta.writeAtomically(metaFile);
-
-      // Plant a stale safety copy to ensure pruning sweeps old copies too.
-      final staleCopy = File(
-        p.join(vaultFile.parent.path, 'vault_before_restore_12345.sqlite'),
-      );
-      await staleCopy.writeAsBytes(utf8.encode('old-passphrase-copy'));
-
-      final backupFile = await service.createBackup(customName: 'v1');
-
-      await vaultFile.writeAsBytes(utf8.encode('encrypted-v2'));
-      await VaultMetadata.create(iterations: 200000).writeAtomically(metaFile);
-
-      await service.restoreBackup(backupFile: backupFile);
-
-      expect(utf8.decode(await vaultFile.readAsBytes()), 'encrypted-v1');
-      final remainingNames = vaultFile.parent
-          .listSync()
-          .map((e) => p.basename(e.path))
-          .toList();
-      expect(
-        remainingNames.where((n) => n.startsWith('vault_before_restore_')),
-        isEmpty,
-      );
-      expect(
-        remainingNames.where((n) => n.startsWith('vault_meta_before_restore_')),
-        isEmpty,
+        ChatExportService.buildSafeExportFileName('   ', '   ', useJsonl: false),
+        'character_chat.json',
       );
     });
   });

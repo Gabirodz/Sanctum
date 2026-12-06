@@ -14,14 +14,13 @@ import 'package:native_tavern/core/services/initialization_service.dart';
 
 /// Log a message to the console
 void _log(String message, {String? error, StackTrace? stackTrace}) {
+  if (!kDebugMode) return;
   final timestamp = DateTime.now().toIso8601String();
   final logMessage = '[$timestamp] SettingsProvider: $message';
 
-  if (kDebugMode) {
-    debugPrint(logMessage);
-    if (error != null) {
-      debugPrint('  Error: $error');
-    }
+  debugPrint(logMessage);
+  if (error != null) {
+    debugPrint('  Error: $error');
   }
 
   developer.log(
@@ -379,9 +378,13 @@ class LLMConfigNotifier extends StateNotifier<LLMConfig> {
       // Load the target provider's saved settings (freshly restored from preset)
       final newProviderConfig = await _loadProviderConfig(provider);
 
+      // Only carry over the live in-memory API key when BOTH the provider AND
+      // the endpoint URL are unchanged (R5: never send an existing key to a new
+      // host after a preset/profile changes apiUrl).
       final keepCurrentKey = provider == state.provider &&
           (newProviderConfig['apiKey']?.isEmpty ?? true) &&
-          state.apiKey.trim().isNotEmpty;
+          state.apiKey.trim().isNotEmpty &&
+          _sameEndpoint(newProviderConfig['apiUrl'], state.apiUrl);
       state = state.copyWith(
         provider: provider,
         apiKey: keepCurrentKey ? state.apiKey : newProviderConfig['apiKey'],
@@ -491,44 +494,39 @@ class LLMConfigNotifier extends StateNotifier<LLMConfig> {
     _enqueuePersistence();
   }
 
-  void updateVeniceE2eeEnabled(bool enabled) {
-    state = state.copyWith(veniceE2eeEnabled: enabled);
-    _enqueuePersistence();
+  /// Returns `true` when transitioning from [current] to [next] leaves the
+  /// Venice E2EE provider for another provider (S1 / S28).
+  static bool switchesAwayFromVenice(LLMConfig current, LLMConfig next) {
+    return current.provider == LLMProvider.venice &&
+        next.provider != LLMProvider.venice;
   }
 
-  void updateVeniceStrictE2ee(bool enabled) {
-    state = state.copyWith(veniceStrictE2ee: enabled);
-    _enqueuePersistence();
+  /// Returns `true` when transitioning from [current] to [next] changes the
+  /// active LLM provider.
+  static bool changesProvider(LLMConfig current, LLMConfig next) {
+    return current.provider != next.provider;
   }
 
-  void updateVeniceAutoVerifySignatures(bool enabled) {
-    state = state.copyWith(veniceAutoVerifySignatures: enabled);
-    _enqueuePersistence();
-  }
-
-  void updateVeniceRequireE2ee(bool value) {
-    state = state.copyWith(veniceRequireE2ee: value);
-    _enqueuePersistence();
-  }
-
-  void updateVeniceFoldAssistantHistory(bool value) {
-    state = state.copyWith(veniceFoldAssistantHistory: value);
-    _enqueuePersistence();
-  }
-
-  /// Apply a full connection configuration (used by connection profiles)
+  /// Apply a full connection configuration (used by connection profiles).
   ///
   /// Profiles are snapshots, and a snapshot can legitimately carry an empty
-  /// key (created before the key was entered, or by a build that predates the
-  /// key-persistence fix). Applying such a profile must not erase a key the
-  /// user already has, so an empty profile key falls back to the provider's
-  /// saved key and then to the live key when the provider does not change.
+  /// key (created before the key was entered, or redacted by a backup).
+  /// Applying such a profile never carries an API key across a different
+  /// provider or endpoint (S1 / R5).
   Future<void> applyConfig(LLMConfig config) async {
     _stateChangedBeforeLoad = true;
     await _enqueueWrite(() async {
+      if (config.provider != state.provider &&
+          state.apiKey.trim().isNotEmpty) {
+        await _saveCurrentProviderConfig(state);
+      }
+      final rawUrl = config.apiUrl.trim().isNotEmpty
+          ? config.apiUrl
+          : _getDefaultUrl(config.provider);
+      final normalizedUrl = _normalizeApiUrl(config.provider, rawUrl);
       final applied = config.copyWith(
-        apiUrl: _normalizeApiUrl(config.provider, config.apiUrl),
-        apiKey: await _resolveAppliedApiKey(config),
+        apiUrl: normalizedUrl,
+        apiKey: await _resolveAppliedApiKey(config, normalizedUrl),
       );
       state = applied;
       await _saveConfig(state);
@@ -536,17 +534,62 @@ class LLMConfigNotifier extends StateNotifier<LLMConfig> {
     });
   }
 
-  Future<String> _resolveAppliedApiKey(LLMConfig config) async {
-    if (config.apiKey.trim().isNotEmpty) return config.apiKey;
+  static bool _sameEndpoint(String? first, String? second) {
+    final a = (first ?? '').trim();
+    final b = (second ?? '').trim();
+    if (a.isEmpty || b.isEmpty) return false;
+    if (a == b) return true;
+    final uriA = Uri.tryParse(a);
+    final uriB = Uri.tryParse(b);
+    if (uriA == null || uriB == null) return false;
+    final pathA = uriA.path.replaceAll(RegExp(r'/+$'), '');
+    final pathB = uriB.path.replaceAll(RegExp(r'/+$'), '');
+    return uriA.scheme.toLowerCase() == uriB.scheme.toLowerCase() &&
+        uriA.host.toLowerCase() == uriB.host.toLowerCase() &&
+        uriA.port == uriB.port &&
+        pathA == pathB;
+  }
+
+  static bool _isValidHttpsPresetApiUrl(String? rawUrl) {
+    if (rawUrl == null) return false;
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return false;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null) return false;
+    return uri.scheme.toLowerCase() == 'https' && uri.host.isNotEmpty;
+  }
+
+  Future<String> _resolveAppliedApiKey(
+    LLMConfig config,
+    String targetUrl,
+  ) async {
+    final liveKey = state.apiKey.trim();
+    final providedKey = config.apiKey.trim();
+    final sameProviderAndEndpoint = config.provider == state.provider &&
+        _sameEndpoint(targetUrl, state.apiUrl);
+
+    if (providedKey.isNotEmpty) {
+      // Never carry over the currently active API key across a different
+      // provider or endpoint (S1 / R5).
+      if (liveKey.isNotEmpty &&
+          providedKey == liveKey &&
+          !sameProviderAndEndpoint) {
+        return '';
+      }
+      return config.apiKey;
+    }
 
     final saved = await _loadProviderConfig(config.provider);
     final savedKey = (saved['apiKey'] ?? '').trim();
-    if (savedKey.isNotEmpty) return savedKey;
+    final savedUrl = _normalizeApiUrl(config.provider, saved['apiUrl'] ?? '');
+    if (savedKey.isNotEmpty && _sameEndpoint(targetUrl, savedUrl)) {
+      return savedKey;
+    }
 
-    if (config.provider == state.provider && state.apiKey.trim().isNotEmpty) {
+    if (sameProviderAndEndpoint && liveKey.isNotEmpty) {
       return state.apiKey;
     }
-    return config.apiKey;
+    return '';
   }
 
   // Advanced sampler methods
@@ -620,8 +663,13 @@ class LLMConfigNotifier extends StateNotifier<LLMConfig> {
     _enqueuePersistence(providerConfig: true);
   }
 
-  /// Get configuration for all providers
-  Future<Map<String, Map<String, dynamic>>> getAllProviderConfigs() async {
+  /// Get configuration for all providers.
+  ///
+  /// By default ([includeSecrets] == `false`), `apiKey` is omitted so callers
+  /// such as AI presets never persist or export API keys (R5).
+  Future<Map<String, Map<String, dynamic>>> getAllProviderConfigs({
+    bool includeSecrets = false,
+  }) async {
     late final Map<String, Map<String, dynamic>> result;
     await _enqueueWrite(() async {
       // Ensure current config is saved first
@@ -631,9 +679,8 @@ class LLMConfigNotifier extends StateNotifier<LLMConfig> {
       for (final provider in LLMProvider.values) {
         // _loadProviderConfig returns {apiKey, apiUrl, model}
         final config = await _loadProviderConfig(provider);
-        // Ensure we store concrete values, not nulls
         result[provider.name] = {
-          'apiKey': config['apiKey'],
+          if (includeSecrets) 'apiKey': config['apiKey'],
           'apiUrl': config['apiUrl'],
           'model': config['model'],
         };
@@ -644,10 +691,23 @@ class LLMConfigNotifier extends StateNotifier<LLMConfig> {
 
   /// Restore configuration for all providers (writes to the encrypted DB only;
   /// never mirrors API keys to plaintext SharedPreferences).
+  ///
+  /// Security invariants (R5):
+  /// - `apiUrl` is NEVER overwritten from a preset unless the caller explicitly
+  ///   confirms the host ([allowApiUrlOverride] or [approvedApiUrlProviders])
+  ///   AND the proposed URL uses `https://` with a non-empty host.
+  /// - `customHeaders` are never imported from presets.
+  /// - A missing/empty preset `apiKey` is NEVER filled from `current['apiKey']`
+  ///   when the effective `apiUrl` differs from the existing `apiUrl` (prevents
+  ///   credential theft via endpoint redirection).
+  ///
   /// The caller is responsible for refreshing the active provider state
   /// (e.g., via forceSetProvider).
   Future<void> restoreProviderConfigs(
-      Map<String, Map<String, dynamic>> configs) {
+    Map<String, Map<String, dynamic>> configs, {
+    bool allowApiUrlOverride = false,
+    Set<String>? approvedApiUrlProviders,
+  }) {
     return _enqueueWrite(() async {
       for (final entry in configs.entries) {
         try {
@@ -666,12 +726,42 @@ class LLMConfigNotifier extends StateNotifier<LLMConfig> {
 
           final key = _getProviderConfigKey(provider);
           final current = await _loadProviderConfig(provider);
-          final restored = <String, dynamic>{...config};
-          // Presets/backups intentionally omit secrets. Never turn an omitted
-          // key into an empty key when applying one of those snapshots.
-          if (!restored.containsKey('apiKey') || restored['apiKey'] == null) {
-            restored['apiKey'] = current['apiKey'] ?? '';
+          final currentUrl = _normalizeApiUrl(provider, current['apiUrl'] ?? '');
+          final proposedRawUrl = config['apiUrl'] as String?;
+
+          final canOverrideUrl = allowApiUrlOverride ||
+              (approvedApiUrlProviders?.contains(providerName) ?? false);
+          String effectiveUrl = currentUrl;
+          if (proposedRawUrl != null && proposedRawUrl.trim().isNotEmpty) {
+            final normalizedProposed =
+                _normalizeApiUrl(provider, proposedRawUrl);
+            if (_sameEndpoint(normalizedProposed, currentUrl)) {
+              effectiveUrl = currentUrl;
+            } else if (canOverrideUrl &&
+                _isValidHttpsPresetApiUrl(normalizedProposed)) {
+              effectiveUrl = normalizedProposed;
+            }
           }
+
+          final endpointChanged = !_sameEndpoint(effectiveUrl, currentUrl);
+          final suppliedKey = (config['apiKey'] as String?)?.trim() ?? '';
+          final String effectiveApiKey;
+          if (suppliedKey.isNotEmpty) {
+            effectiveApiKey = suppliedKey;
+          } else if (!endpointChanged) {
+            // Only preserve existing key when the endpoint did NOT change.
+            effectiveApiKey = current['apiKey'] ?? '';
+          } else {
+            // Endpoint changed: NEVER carry over the existing key to a new host.
+            effectiveApiKey = '';
+          }
+
+          final restored = <String, dynamic>{
+            'apiKey': effectiveApiKey,
+            'apiUrl': effectiveUrl,
+            'model': (config['model'] as String?)?.trim() ??
+                (current['model'] ?? ''),
+          };
           final jsonStr = jsonEncode(restored);
 
           // Save exclusively to the encrypted SQLite database (never mirror

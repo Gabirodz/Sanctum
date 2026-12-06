@@ -16,6 +16,23 @@ abstract class BuiltInToolExecutor {
 
   Map<String, dynamic> validateArguments(Map<String, dynamic> arguments);
 
+  /// Returns whether invoking this tool with [arguments] requires explicit
+  /// one-time user approval before execution (S23).
+  ///
+  /// Defaults to [BuiltInToolDescriptor.requiresOneTimeApproval]. Read tools
+  /// that access global / cross-chat state override this to require approval,
+  /// preventing silent prompt-injection exfiltration chains.
+  bool requiresApprovalFor(Map<String, dynamic> arguments) =>
+      descriptor.requiresOneTimeApproval;
+
+  /// Validates active-chat / active-character scope before prompting the user
+  /// or executing the tool. Throws [BuiltInToolException] with code
+  /// `'forbidden_scope'` if the call attempts to access out-of-scope data.
+  void validateScope(
+    Map<String, dynamic> arguments,
+    ToolInvocationContext context,
+  ) {}
+
   Future<Object?> execute(
     Map<String, dynamic> arguments,
     ToolInvocationContext context,
@@ -86,12 +103,14 @@ final class BuiltInToolExecutionPlan {
   final Object _registryIdentity;
   final BuiltInToolExecutor _executor;
   final Map<String, dynamic> _arguments;
+  final bool _requiresApproval;
   final ToolExecutionPreview preview;
 
   BuiltInToolExecutionPlan._(
     this._registryIdentity,
     this._executor,
     Map<String, dynamic> arguments,
+    this._requiresApproval,
     this.preview,
   ) : _arguments = copyToolJsonObject(arguments);
 }
@@ -132,6 +151,7 @@ final class BuiltInToolExecutionService {
     }
 
     final arguments = executor.validateArguments(call.arguments);
+    final requiresApproval = executor.requiresApprovalFor(arguments);
     final preview = ToolExecutionPreview(
       callId: call.id,
       toolName: call.name,
@@ -140,7 +160,7 @@ final class BuiltInToolExecutionService {
       parameters: arguments,
       requiredCapabilities: descriptor.requiredCapabilities,
       dataScopes: descriptor.dataScopes,
-      requiresConfirmation: descriptor.requiresOneTimeApproval && !dryRun,
+      requiresConfirmation: requiresApproval && !dryRun,
       supportsDryRun: descriptor.supportsDryRun,
       dryRun: dryRun,
     );
@@ -148,6 +168,7 @@ final class BuiltInToolExecutionService {
       registry._identity,
       executor,
       arguments,
+      requiresApproval,
       preview,
     );
   }
@@ -229,7 +250,10 @@ final class BuiltInToolExecutionService {
         );
       }
 
-      if (descriptor.requiresOneTimeApproval) {
+      // Fail closed on forbidden chat/character scope before prompting the user.
+      plan._executor.validateScope(plan._arguments, context);
+
+      if (plan._requiresApproval) {
         if (requestApproval == null) {
           return _finish(
             preview: preview,
@@ -312,7 +336,9 @@ final class BuiltInToolExecutionService {
         arguments: plan._arguments,
         stopwatch: stopwatch,
         authorizationSource: authorizationSource,
-        outcome: ToolExecutionOutcome.failed,
+        outcome: error.code == 'forbidden_scope'
+            ? ToolExecutionOutcome.denied
+            : ToolExecutionOutcome.failed,
         status: ToolResultStatus.failed,
         errorCode: error.code,
         errorMessage: error.message,
@@ -753,12 +779,6 @@ final class ReadVariableToolExecutor extends BuiltInToolExecutor {
     final name = input.requiredString('name', maxLength: 128);
     final chatId = input.optionalIdentifier('chat_id');
     final index = input.optionalString('index', maxLength: 128);
-    if (scope == 'local' && chatId == null) {
-      throw const BuiltInToolException(
-        'invalid_arguments',
-        'chat_id is required for local variables.',
-      );
-    }
     if (scope == 'global' && chatId != null) {
       throw const BuiltInToolException(
         'invalid_arguments',
@@ -774,21 +794,56 @@ final class ReadVariableToolExecutor extends BuiltInToolExecutor {
   }
 
   @override
+  bool requiresApprovalFor(Map<String, dynamic> arguments) {
+    // S23: Global variables span across chats and can contain sensitive state
+    // that prompt injection could feed into an always-allowed MCP tool. Require
+    // explicit per-call user approval for global reads while allowing strictly
+    // active-chat-scoped local reads without extra friction.
+    return arguments['scope'] != 'local';
+  }
+
+  @override
+  void validateScope(
+    Map<String, dynamic> arguments,
+    ToolInvocationContext context,
+  ) {
+    final scope = arguments['scope'] as String?;
+    if (scope == 'local') {
+      // R13: fail closed — scope local variable reads strictly to the active chat.
+      final activeChatId = context.currentChatId?.trim();
+      if (activeChatId == null || activeChatId.isEmpty) {
+        throw const BuiltInToolException(
+          'forbidden_scope',
+          'Local variable reads require an active chat scope.',
+        );
+      }
+      final requestedChatId = arguments['chat_id'] as String?;
+      if (requestedChatId != null && requestedChatId != activeChatId) {
+        throw const BuiltInToolException(
+          'forbidden_scope',
+          'Cannot read local variables from another chat.',
+        );
+      }
+    }
+  }
+
+  @override
   Future<Object?> execute(
     Map<String, dynamic> arguments,
     ToolInvocationContext context,
   ) async {
     context.cancellationToken.throwIfCancelled();
+    validateScope(arguments, context);
     final scope = arguments['scope'] as String;
     final name = arguments['name'] as String;
     final index = arguments['index'] as String?;
-    final result = scope == 'global'
-        ? await _reader.readGlobal(name, index: index)
-        : await _reader.readLocal(
-            arguments['chat_id'] as String,
-            name,
-            index: index,
-          );
+    final ToolVariableReadResult result;
+    if (scope == 'global') {
+      result = await _reader.readGlobal(name, index: index);
+    } else {
+      final activeChatId = context.currentChatId!.trim();
+      result = await _reader.readLocal(activeChatId, name, index: index);
+    }
     context.cancellationToken.throwIfCancelled();
     final bounded = _boundedJsonValue(result.value);
     return {
@@ -853,6 +908,10 @@ final class SearchWorldInfoToolExecutor extends BuiltInToolExecutor {
             'additionalProperties': false,
             'properties': {
               'query': {'type': 'string', 'minLength': 1, 'maxLength': 500},
+              'scope': {
+                'type': 'string',
+                'enum': ['character', 'global'],
+              },
               'world_info_id': {'type': 'string', 'maxLength': 128},
               'character_id': {'type': 'string', 'maxLength': 128},
               'limit': {'type': 'integer', 'minimum': 1, 'maximum': 10},
@@ -870,15 +929,34 @@ final class SearchWorldInfoToolExecutor extends BuiltInToolExecutor {
       );
 
   @override
+  bool requiresApprovalFor(Map<String, dynamic> arguments) {
+    // S23: Global world info / lorebooks are shared across chats and could be
+    // exfiltrated via prompt injection into an always-allowed MCP tool. Require
+    // explicit user approval whenever global lorebooks are in scope; only
+    // explicit active-character-only searches (`scope: 'character'`) may run
+    // without per-call approval.
+    return arguments['scope'] != 'character';
+  }
+
+  @override
   Map<String, dynamic> validateArguments(Map<String, dynamic> arguments) {
     final input = _StrictToolArguments(arguments, const {
       'query',
+      'scope',
       'world_info_id',
       'character_id',
       'limit',
     });
+    final scope = input.optionalString('scope', maxLength: 16);
+    if (scope != null && scope != 'character' && scope != 'global') {
+      throw const BuiltInToolException(
+        'invalid_arguments',
+        'scope contains an unsupported value.',
+      );
+    }
     return {
       'query': input.requiredString('query', maxLength: 500),
+      if (scope != null) 'scope': scope,
       if (input.optionalIdentifier('world_info_id') case final value?)
         'world_info_id': value,
       if (input.optionalIdentifier('character_id') case final value?)
@@ -888,16 +966,74 @@ final class SearchWorldInfoToolExecutor extends BuiltInToolExecutor {
   }
 
   @override
+  void validateScope(
+    Map<String, dynamic> arguments,
+    ToolInvocationContext context,
+  ) {
+    final requestedCharacterId = arguments['character_id'] as String?;
+    final activeCharacterId = context.currentCharacterId?.trim();
+    // R13: fail closed — never allow querying another character's world info.
+    if (requestedCharacterId != null &&
+        (activeCharacterId == null ||
+            activeCharacterId.isEmpty ||
+            requestedCharacterId != activeCharacterId)) {
+      throw const BuiltInToolException(
+        'forbidden_scope',
+        'Cannot search world info for another character.',
+      );
+    }
+    if (arguments['scope'] == 'character' &&
+        (activeCharacterId == null || activeCharacterId.isEmpty)) {
+      throw const BuiltInToolException(
+        'forbidden_scope',
+        'Character-scoped world info search requires an active character.',
+      );
+    }
+    final requestedWorldInfoId = arguments['world_info_id'] as String?;
+    final allowedIds = context.allowedWorldInfoIds;
+    if (allowedIds != null &&
+        requestedWorldInfoId != null &&
+        !allowedIds.contains(requestedWorldInfoId)) {
+      throw const BuiltInToolException(
+        'forbidden_scope',
+        'Requested world info is not available in this chat.',
+      );
+    }
+  }
+
+  @override
   Future<Object?> execute(
     Map<String, dynamic> arguments,
     ToolInvocationContext context,
   ) async {
     context.cancellationToken.throwIfCancelled();
+    validateScope(arguments, context);
     final query = (arguments['query'] as String).toLowerCase();
-    final worldInfos = await _source.readAllowedWorldInfos(
-      worldInfoId: arguments['world_info_id'] as String?,
-      characterId: arguments['character_id'] as String?,
+    final characterOnly = arguments['scope'] == 'character';
+    final activeCharacterId = context.currentCharacterId?.trim();
+    final requestedWorldInfoId = arguments['world_info_id'] as String?;
+    final allowedIds = context.allowedWorldInfoIds;
+    final scopedCharacterId =
+        activeCharacterId != null && activeCharacterId.isNotEmpty
+            ? activeCharacterId
+            : null;
+    final rawWorldInfos = await _source.readAllowedWorldInfos(
+      worldInfoId: requestedWorldInfoId,
+      characterId: scopedCharacterId,
     );
+    // Defense-in-depth: filter out any world info not global or bound to the
+    // active character, apply explicit chat allowlist when provided, and
+    // exclude global world infos when running in character-only scope (S23).
+    final worldInfos = rawWorldInfos.where((worldInfo) {
+      if (allowedIds != null && !allowedIds.contains(worldInfo.id)) {
+        return false;
+      }
+      if (worldInfo.isGlobal) {
+        return !characterOnly;
+      }
+      return scopedCharacterId != null &&
+          worldInfo.characterId == scopedCharacterId;
+    }).toList(growable: false);
     context.cancellationToken.throwIfCancelled();
     final matches = <_WorldInfoMatch>[];
     for (final worldInfo in worldInfos) {

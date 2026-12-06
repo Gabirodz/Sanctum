@@ -2,8 +2,11 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/domain/models/built_in_tool.dart';
 import 'package:native_tavern/domain/models/tool_generation.dart';
+import 'package:native_tavern/domain/services/mcp/mcp_client_manager.dart';
 import 'package:native_tavern/l10n/generated/app_localizations.dart';
+import 'package:native_tavern/presentation/providers/mcp_providers.dart';
 import 'package:native_tavern/presentation/providers/tool_calling_providers.dart';
 
 class ToolActivityPanel extends ConsumerWidget {
@@ -120,10 +123,13 @@ class _ApprovalPrompt extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final l10n = AppLocalizations.of(context);
     final preview = approval.preview;
-    final encoded = jsonEncode(preview.parameters);
+    // R13: Never truncate approval arguments; show the complete payload in a
+    // scrollable container so hidden arguments cannot evade user inspection.
     final parameters =
-        encoded.length <= 500 ? encoded : '${encoded.substring(0, 500)}...';
+        const JsonEncoder.withIndent('  ').convert(preview.parameters);
     final controller = ref.read(toolRuntimeProvider.notifier);
+    final allowsPersistentAlwaysAllow =
+        _allowsPersistentAlwaysAllow(ref, approval);
     return Column(
       key: const Key('tool-approval-prompt'),
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -135,19 +141,44 @@ class _ApprovalPrompt extends ConsumerWidget {
           ).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
         ),
         const SizedBox(height: 4),
-        Text(
-          '${preview.toolName}  ${preview.target}',
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
-        ),
+        SelectableText('${preview.toolName}  ${preview.target}'),
         const SizedBox(height: 4),
-        Text(
-          parameters,
-          key: const Key('tool-approval-parameters'),
-          maxLines: 4,
-          overflow: TextOverflow.ellipsis,
-          style: Theme.of(context).textTheme.bodySmall,
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(8),
+          decoration: BoxDecoration(
+            color: Theme.of(context)
+                .colorScheme
+                .surfaceContainerHighest
+                .withValues(alpha: 0.55),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 180),
+            child: SingleChildScrollView(
+              key: const Key('tool-approval-parameters-scroll'),
+              child: SelectableText(
+                parameters,
+                key: const Key('tool-approval-parameters'),
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      fontFamily: 'monospace',
+                    ),
+              ),
+            ),
+          ),
         ),
+        if (approval.kind == ToolApprovalKind.mcp &&
+            !allowsPersistentAlwaysAllow) ...[
+          const SizedBox(height: 6),
+          Text(
+            'Per-call approval required: persistent "Always allow" is only '
+            'available for closed-world read-only tools.',
+            key: const Key('tool-always-allow-unavailable-note'),
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+          ),
+        ],
         const SizedBox(height: 8),
         Wrap(
           spacing: 8,
@@ -161,7 +192,8 @@ class _ApprovalPrompt extends ConsumerWidget {
               icon: const Icon(Icons.play_arrow, size: 18),
               label: Text(l10n.toolAllowOnce),
             ),
-            if (approval.kind == ToolApprovalKind.mcp)
+            if (approval.kind == ToolApprovalKind.mcp &&
+                allowsPersistentAlwaysAllow)
               OutlinedButton.icon(
                 key: const Key('tool-always-allow'),
                 onPressed: () => controller.resolveApproval(
@@ -190,6 +222,53 @@ class _ApprovalPrompt extends ConsumerWidget {
         ),
       ],
     );
+  }
+
+  /// Determines whether the pending approval prompt may honestly offer
+  /// persistent "Always allow" (S22).
+  ///
+  /// Never renders an enabled "Always allow" button that would silently
+  /// downgrade into a one-time approval: checks both the preview access level
+  /// and (when available in the provider scope) the discovered MCP tool
+  /// descriptor via [McpClientManager.canAlwaysAllowToolById].
+  static bool _allowsPersistentAlwaysAllow(
+    WidgetRef ref,
+    PendingToolApproval approval,
+  ) {
+    if (approval.kind != ToolApprovalKind.mcp) return false;
+    final preview = approval.preview;
+    if (preview.accessLevel != ToolAccessLevel.readOnly) return false;
+    if (McpClientManager.hasHighRiskArgumentName(preview.parameters)) {
+      return false;
+    }
+
+    String? serverId;
+    String? toolName;
+    if (preview.target.startsWith('mcp:')) {
+      final remainder = preview.target.substring(4);
+      final slashIndex = remainder.indexOf('/');
+      if (slashIndex > 0 && slashIndex + 1 < remainder.length) {
+        serverId = remainder.substring(0, slashIndex);
+        toolName = remainder.substring(slashIndex + 1);
+      }
+    }
+    if (toolName != null && McpClientManager.isHighRiskIdentifier(toolName)) {
+      return false;
+    }
+    if (McpClientManager.isHighRiskIdentifier(preview.toolName)) {
+      return false;
+    }
+
+    if (serverId != null && toolName != null) {
+      try {
+        final manager = ref.read(mcpClientManagerProvider);
+        return manager.canAlwaysAllowToolById(serverId, toolName);
+      } catch (_) {
+        // Minimal widget-test scopes that omit dataPathProvider /
+        // mcpClientManagerProvider fall back to the preview-level checks above.
+      }
+    }
+    return true;
   }
 }
 

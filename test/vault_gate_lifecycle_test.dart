@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:native_tavern/core/security/android_security_channel.dart';
+import 'package:native_tavern/core/security/vault_metadata.dart';
 import 'package:native_tavern/core/security/vault_service.dart';
 import 'package:native_tavern/core/services/initialization_service.dart';
 import 'package:native_tavern/data/database/database.dart';
@@ -18,15 +19,32 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// In-memory key-checked SQLCipher simulator so widget/lifecycle tests can run
 /// deterministically on host platforms without native libsqlcipher binaries.
 class _SimulatedEncryptedStore {
+  static const String _filePrefix = 'sim-sqlcipher:';
   final Map<String, String> _keyByPath = <String, String>{};
   final Set<String> _verifiedKeys = <String>{};
+
+  String? _readEmbeddedKey(File file) {
+    if (!file.existsSync()) return null;
+    try {
+      final raw = file.readAsStringSync();
+      if (raw.startsWith(_filePrefix)) {
+        return raw.substring(_filePrefix.length);
+      }
+    } catch (_) {}
+    return null;
+  }
 
   AppDatabase open(File file, String rawKeyHex) {
     final path = file.path;
     if (!file.existsSync()) {
       file.parent.createSync(recursive: true);
-      file.writeAsBytesSync(const <int>[0xDE, 0xAD, 0xBE, 0xEF]);
+      file.writeAsStringSync('$_filePrefix$rawKeyHex');
       _keyByPath[path] = rawKeyHex;
+    } else if (!_keyByPath.containsKey(path)) {
+      final embeddedKey = _readEmbeddedKey(file);
+      if (embeddedKey != null) {
+        _keyByPath[path] = embeddedKey;
+      }
     }
 
     final expectedKey = _keyByPath[path];
@@ -39,7 +57,8 @@ class _SimulatedEncryptedStore {
   }
 
   Future<void> verify(File file, String rawKeyHex, AppDatabase db) async {
-    if (_keyByPath[file.path] != rawKeyHex) {
+    final expectedKey = _keyByPath[file.path] ?? _readEmbeddedKey(file);
+    if (expectedKey != rawKeyHex) {
       throw const InvalidVaultPassphraseException('Incorrect vault passphrase.');
     }
     await db.customSelect('SELECT count(*) FROM sqlite_master;').get();
@@ -47,6 +66,9 @@ class _SimulatedEncryptedStore {
 
   Future<void> rekey(File file, AppDatabase db, String newRawKeyHex) async {
     _keyByPath[file.path] = newRawKeyHex;
+    if (file.existsSync()) {
+      file.writeAsStringSync('$_filePrefix$newRawKeyHex');
+    }
   }
 }
 
@@ -81,7 +103,7 @@ void main() {
     return VaultService(
       tempDir.path,
       prefs: prefs,
-      kdfIterations: 1000,
+      kdfIterations: VaultMetadata.minIterations,
       databaseOpener: (file, rawKeyHex) {
         lastFile = file;
         lastKeyHex = rawKeyHex;
@@ -89,6 +111,13 @@ void main() {
       },
       databaseVerifier: (db) => store.verify(lastFile, lastKeyHex, db),
       databaseRekeyer: (db, newKeyHex) => store.rekey(lastFile, db, newKeyHex),
+      plaintextDatabaseMigrator: ({
+        required sourcePlaintextFile,
+        required destinationVaultFile,
+        required rawKeyHex,
+      }) async {
+        return const <String, int>{};
+      },
     );
   }
 
@@ -479,6 +508,104 @@ void main() {
       // Background and advance monotonic clock by 60s -> locks!
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       monotonicElapsed += const Duration(seconds: 60);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await waitForFinder(tester, find.text('Unlock NativeTavern Vault'));
+      await tester.pumpAndSettle();
+      expect(find.text('Unlock NativeTavern Vault'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'R19: auto-lock counts deep sleep via SystemClock.elapsedRealtime and wall-clock fallback',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1200, 1600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      const channel = MethodChannel(AndroidSecurityChannel.channelName);
+      var fakeElapsedRealtimeMs = 100000;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (MethodCall call) async {
+        if (call.method == AndroidSecurityChannel.setFlagSecureMethod) {
+          return true;
+        }
+        if (call.method == AndroidSecurityChannel.elapsedRealtimeMsMethod) {
+          return fakeElapsedRealtimeMs;
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null);
+      });
+
+      final store = _SimulatedEncryptedStore();
+      var wallClock = DateTime.utc(2026, 12, 4, 12, 0, 0);
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'builtin_worldinfos_loaded': true,
+      });
+      final prefs = await SharedPreferences.getInstance();
+      final vaultService = createTestVaultService(store, prefs);
+
+      await tester.pumpWidget(
+        VaultGateApp(
+          vaultService: vaultService,
+          prefs: prefs,
+          // Simulate Dart Stopwatch frozen during Android deep sleep (always 0).
+          monotonicElapsedProvider: () => Duration.zero,
+          wallClockProvider: () => wallClock,
+          unlockedAppBuilder: (_) => const MaterialApp(
+            home: Scaffold(body: Text('UNLOCKED_SLEEP_TEST')),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('vault-passphrase-field')),
+        'SleepLockPass!99',
+      );
+      await tester.enterText(
+        find.byKey(const Key('vault-confirm-field')),
+        'SleepLockPass!99',
+      );
+      await tester.tap(find.byKey(const Key('vault-ack-checkbox')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('vault-submit-button')));
+      await tester.pump();
+      await waitForFinder(tester, find.text('UNLOCKED_SLEEP_TEST'));
+      await tester.pumpAndSettle();
+
+      // Pause app, let channel capture start elapsedRealtimeMs, then simulate
+      // 2 minutes of Android deep sleep (elapsedRealtime advances by 120s,
+      // while Dart Stopwatch stays at 0 and wall clock rolls backward!).
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      fakeElapsedRealtimeMs += 120 * 1000;
+      wallClock = wallClock.subtract(const Duration(minutes: 5));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await waitForFinder(tester, find.text('Unlock NativeTavern Vault'));
+      await tester.pumpAndSettle();
+      expect(find.text('Unlock NativeTavern Vault'), findsOneWidget);
+
+      // Unlock again, disable elapsedRealtime channel (non-Android fallback),
+      // and verify wall-clock sleep advancement also triggers auto-lock!
+      await tester.enterText(
+        find.byKey(const Key('vault-passphrase-field')),
+        'SleepLockPass!99',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('vault-submit-button')));
+      await tester.pump();
+      await waitForFinder(tester, find.text('UNLOCKED_SLEEP_TEST'));
+      await tester.pumpAndSettle();
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      wallClock = wallClock.add(const Duration(minutes: 2));
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await waitForFinder(tester, find.text('Unlock NativeTavern Vault'));
       await tester.pumpAndSettle();

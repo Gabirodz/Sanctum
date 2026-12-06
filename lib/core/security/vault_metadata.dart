@@ -18,6 +18,16 @@ class VaultMetadata {
   /// Conventional filename for persisted vault metadata.
   static const String defaultFileName = 'vault_meta.json';
 
+  /// Minimum accepted PBKDF2 iteration count (R16: blocks downgrade tampering).
+  static const int minIterations = 100000;
+
+  /// Maximum accepted PBKDF2 iteration count (R16: blocks KDF DoS tampering).
+  static const int maxIterations = 5000000;
+
+  /// Accepted salt byte lengths.
+  static const int minSaltBytes = 16;
+  static const int maxSaltBytes = 128;
+
   final int schemaVersion;
   final String kdf;
   final int iterations;
@@ -47,20 +57,24 @@ class VaultMetadata {
     if (kdf.trim().isEmpty) {
       throw ArgumentError.value(kdf, 'kdf', 'KDF identifier must not be empty.');
     }
-    if (iterations <= 0) {
+    if (iterations < minIterations || iterations > maxIterations) {
       throw ArgumentError.value(
         iterations,
         'iterations',
-        'Iteration count must be positive.',
+        'Iteration count must be between $minIterations and $maxIterations.',
       );
     }
     if (this.saltHex.isEmpty) {
       throw ArgumentError.value(saltHex, 'saltHex', 'Salt hex must not be empty.');
     }
-    // Validate that saltHex decodes cleanly as hex bytes.
+    // Validate that saltHex decodes cleanly as hex bytes within safe bounds.
     final decoded = VaultKeyDerivation.hexToBytes(this.saltHex);
-    if (decoded.isEmpty) {
-      throw ArgumentError.value(saltHex, 'saltHex', 'Salt must not be empty.');
+    if (decoded.length < minSaltBytes || decoded.length > maxSaltBytes) {
+      throw ArgumentError.value(
+        saltHex,
+        'saltHex',
+        'Salt length must be between $minSaltBytes and $maxSaltBytes bytes.',
+      );
     }
   }
 
@@ -141,9 +155,12 @@ class VaultMetadata {
     }
 
     final rawIterations = json['iterations'];
-    if (rawIterations is! int || rawIterations <= 0) {
+    if (rawIterations is! int ||
+        rawIterations < minIterations ||
+        rawIterations > maxIterations) {
       throw FormatException(
-        'Invalid vault metadata iterations: $rawIterations',
+        'Invalid vault metadata iterations: $rawIterations '
+        '(must be between $minIterations and $maxIterations).',
       );
     }
 
@@ -152,8 +169,12 @@ class VaultMetadata {
       throw const FormatException('Missing or invalid vault metadata saltHex.');
     }
     final decodedSalt = VaultKeyDerivation.hexToBytes(rawSaltHex);
-    if (decodedSalt.isEmpty) {
-      throw const FormatException('Vault metadata saltHex must not be empty.');
+    if (decodedSalt.length < minSaltBytes ||
+        decodedSalt.length > maxSaltBytes) {
+      throw FormatException(
+        'Vault metadata salt length ${decodedSalt.length} is out of bounds '
+        '($minSaltBytes..$maxSaltBytes bytes).',
+      );
     }
 
     final rawCreatedAt = json['createdAt'];

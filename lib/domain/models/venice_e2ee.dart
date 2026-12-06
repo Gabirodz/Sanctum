@@ -3,7 +3,10 @@
 /// NVIDIA Remote Attestation Service (NRAS) GPU verification.
 library;
 
+import 'dart:convert';
 import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart' as dart_crypto;
 
 /// Model-level privacy and hardware capability flags reported by Venice
 /// `GET /api/v1/models`.
@@ -283,8 +286,12 @@ enum VeniceSignatureStatus {
   /// No response signature check has run yet for the current session.
   none,
 
+  /// Response was received, but its signature has not yet been verified (e.g.
+  /// non-strict mode with auto-verify disabled).
+  unverified,
+
   /// EIP-191 signature recovered the exact attested enclave signing address
-  /// and matched the expected response text/hash pair.
+  /// and matched the expected request+response hash pair.
   verified,
 
   /// Cryptographic mismatch, malformed signature, or signer-address mismatch.
@@ -292,6 +299,383 @@ enum VeniceSignatureStatus {
 
   /// Transient network / HTTP error while fetching `/tee/signature`.
   error,
+}
+
+/// Trust-on-first-use (TOFU) status for Venice enclave code measurements
+/// (`MRTD` + `RTMR0..RTMR3`) (S6).
+enum VeniceTofuPinStatus {
+  /// TOFU comparison has not run for the current session.
+  none,
+
+  /// First time seeing this `(apiUrl, modelId)` pair: observed measurements
+  /// were remembered locally as the TOFU baseline.
+  firstUsePinned,
+
+  /// Observed measurements match the previously remembered TOFU pin.
+  matched,
+
+  /// Observed measurements DIFFER from the remembered TOFU pin (fail closed
+  /// until the user inspects the diff and explicitly accepts the new
+  /// fingerprint).
+  changed,
+}
+
+/// Immutable Intel TDX enclave code measurement set (`MRTD` + `RTMR0..RTMR3`)
+/// used for TOFU fingerprinting and change detection (S6).
+class VeniceEnclaveMeasurements {
+  final String mrtd;
+  final String rtmr0;
+  final String rtmr1;
+  final String rtmr2;
+  final String rtmr3;
+
+  const VeniceEnclaveMeasurements({
+    required this.mrtd,
+    required this.rtmr0,
+    required this.rtmr1,
+    required this.rtmr2,
+    required this.rtmr3,
+  });
+
+  static String _normalizeHex(String hex) =>
+      hex.trim().toLowerCase().replaceFirst(RegExp(r'^0x'), '');
+
+  factory VeniceEnclaveMeasurements.fromParsedQuote(ParsedTdxQuote quote) {
+    return VeniceEnclaveMeasurements(
+      mrtd: _normalizeHex(quote.mrtd),
+      rtmr0: _normalizeHex(quote.rtmr0),
+      rtmr1: _normalizeHex(quote.rtmr1),
+      rtmr2: _normalizeHex(quote.rtmr2),
+      rtmr3: _normalizeHex(quote.rtmr3),
+    );
+  }
+
+  factory VeniceEnclaveMeasurements.fromJson(Map<String, dynamic> json) {
+    return VeniceEnclaveMeasurements(
+      mrtd: _normalizeHex(json['mrtd']?.toString() ?? ''),
+      rtmr0: _normalizeHex(json['rtmr0']?.toString() ?? ''),
+      rtmr1: _normalizeHex(json['rtmr1']?.toString() ?? ''),
+      rtmr2: _normalizeHex(json['rtmr2']?.toString() ?? ''),
+      rtmr3: _normalizeHex(json['rtmr3']?.toString() ?? ''),
+    );
+  }
+
+  String get _normMrtd => _normalizeHex(mrtd);
+  String get _normRtmr0 => _normalizeHex(rtmr0);
+  String get _normRtmr1 => _normalizeHex(rtmr1);
+  String get _normRtmr2 => _normalizeHex(rtmr2);
+  String get _normRtmr3 => _normalizeHex(rtmr3);
+
+  /// Canonical pipe-delimited lowercase hex representation over
+  /// `mrtd|rtmr0|rtmr1|rtmr2|rtmr3`.
+  String get canonicalString =>
+      '$_normMrtd|$_normRtmr0|$_normRtmr1|$_normRtmr2|$_normRtmr3';
+
+  /// SHA-256 lowercase hex digest over [canonicalString].
+  String get fingerprint =>
+      dart_crypto.sha256.convert(utf8.encode(canonicalString)).toString();
+
+  /// Abbreviated SHA-256 fingerprint suitable for UI badges and alerts.
+  String get shortFingerprint {
+    final fp = fingerprint;
+    if (fp.length <= 16) return fp;
+    return '${fp.substring(0, 8)}...${fp.substring(fp.length - 8)}';
+  }
+
+  /// Names of the measurement registers whose values differ from [other].
+  List<String> diffFields(VeniceEnclaveMeasurements other) {
+    final diffs = <String>[];
+    if (_normMrtd != other._normMrtd) diffs.add('MRTD');
+    if (_normRtmr0 != other._normRtmr0) diffs.add('RTMR0');
+    if (_normRtmr1 != other._normRtmr1) diffs.add('RTMR1');
+    if (_normRtmr2 != other._normRtmr2) diffs.add('RTMR2');
+    if (_normRtmr3 != other._normRtmr3) diffs.add('RTMR3');
+    return List<String>.unmodifiable(diffs);
+  }
+
+  Map<String, dynamic> toJson() {
+    return <String, dynamic>{
+      'mrtd': _normMrtd,
+      'rtmr0': _normRtmr0,
+      'rtmr1': _normRtmr1,
+      'rtmr2': _normRtmr2,
+      'rtmr3': _normRtmr3,
+    };
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is VeniceEnclaveMeasurements &&
+        other._normMrtd == _normMrtd &&
+        other._normRtmr0 == _normRtmr0 &&
+        other._normRtmr1 == _normRtmr1 &&
+        other._normRtmr2 == _normRtmr2 &&
+        other._normRtmr3 == _normRtmr3;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        _normMrtd,
+        _normRtmr0,
+        _normRtmr1,
+        _normRtmr2,
+        _normRtmr3,
+      );
+
+  @override
+  String toString() =>
+      'VeniceEnclaveMeasurements(fingerprint: $shortFingerprint)';
+}
+
+/// Persisted TOFU measurement pin record scoped to an `(apiUrl, modelId)` pair.
+class VeniceTofuMeasurementPin {
+  final String apiUrl;
+  final String modelId;
+  final VeniceEnclaveMeasurements measurements;
+  final DateTime firstSeenAt;
+  final DateTime lastVerifiedAt;
+
+  const VeniceTofuMeasurementPin({
+    required this.apiUrl,
+    required this.modelId,
+    required this.measurements,
+    required this.firstSeenAt,
+    required this.lastVerifiedAt,
+  });
+
+  factory VeniceTofuMeasurementPin.fromJson(Map<String, dynamic> json) {
+    final measurementsMap = _asStringMap(json['measurements']);
+    final firstSeen = DateTime.tryParse(json['firstSeenAt']?.toString() ?? '')
+            ?.toUtc() ??
+        DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    final lastVerified =
+        DateTime.tryParse(json['lastVerifiedAt']?.toString() ?? '')?.toUtc() ??
+            firstSeen;
+    return VeniceTofuMeasurementPin(
+      apiUrl: json['apiUrl']?.toString() ?? '',
+      modelId: json['modelId']?.toString() ?? '',
+      measurements: VeniceEnclaveMeasurements.fromJson(measurementsMap),
+      firstSeenAt: firstSeen,
+      lastVerifiedAt: lastVerified,
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    return <String, dynamic>{
+      'apiUrl': apiUrl,
+      'modelId': modelId,
+      'measurements': measurements.toJson(),
+      'firstSeenAt': firstSeenAt.toUtc().toIso8601String(),
+      'lastVerifiedAt': lastVerifiedAt.toUtc().toIso8601String(),
+    };
+  }
+
+  VeniceTofuMeasurementPin copyWith({
+    String? apiUrl,
+    String? modelId,
+    VeniceEnclaveMeasurements? measurements,
+    DateTime? firstSeenAt,
+    DateTime? lastVerifiedAt,
+  }) {
+    return VeniceTofuMeasurementPin(
+      apiUrl: apiUrl ?? this.apiUrl,
+      modelId: modelId ?? this.modelId,
+      measurements: measurements ?? this.measurements,
+      firstSeenAt: firstSeenAt ?? this.firstSeenAt,
+      lastVerifiedAt: lastVerifiedAt ?? this.lastVerifiedAt,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is VeniceTofuMeasurementPin &&
+        other.apiUrl == apiUrl &&
+        other.modelId == modelId &&
+        other.measurements == measurements &&
+        other.firstSeenAt.toUtc() == firstSeenAt.toUtc() &&
+        other.lastVerifiedAt.toUtc() == lastVerifiedAt.toUtc();
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        apiUrl,
+        modelId,
+        measurements,
+        firstSeenAt.toUtc(),
+        lastVerifiedAt.toUtc(),
+      );
+}
+
+/// Result of verifying an observed enclave measurement set against the local
+/// TOFU pin store.
+class VeniceTofuCheckResult {
+  final VeniceTofuPinStatus status;
+  final VeniceTofuMeasurementPin? pinned;
+  final VeniceEnclaveMeasurements observed;
+  final String? message;
+
+  const VeniceTofuCheckResult({
+    required this.status,
+    required this.pinned,
+    required this.observed,
+    this.message,
+  });
+}
+
+/// Optional measurement allowlist entry pinning expected Intel TDX enclave
+/// measurements for a model (R2).
+///
+/// Any non-empty set requires the quote's corresponding measurement (normalized
+/// lowercase hex) to be present in that set. Empty sets act as wildcards.
+class VeniceEnclaveMeasurementPin {
+  /// Optional model ID this pin applies to (`null` applies to any model).
+  final String? modelId;
+  final Set<String> allowedMrtd;
+  final Set<String> allowedRtmr0;
+  final Set<String> allowedRtmr1;
+  final Set<String> allowedRtmr2;
+  final Set<String> allowedRtmr3;
+  final Set<String> allowedMrSeam;
+  final Set<String> allowedMrSignerSeam;
+
+  const VeniceEnclaveMeasurementPin({
+    this.modelId,
+    this.allowedMrtd = const <String>{},
+    this.allowedRtmr0 = const <String>{},
+    this.allowedRtmr1 = const <String>{},
+    this.allowedRtmr2 = const <String>{},
+    this.allowedRtmr3 = const <String>{},
+    this.allowedMrSeam = const <String>{},
+    this.allowedMrSignerSeam = const <String>{},
+  });
+
+  bool get hasAnyMeasurement =>
+      allowedMrtd.isNotEmpty ||
+      allowedRtmr0.isNotEmpty ||
+      allowedRtmr1.isNotEmpty ||
+      allowedRtmr2.isNotEmpty ||
+      allowedRtmr3.isNotEmpty ||
+      allowedMrSeam.isNotEmpty ||
+      allowedMrSignerSeam.isNotEmpty;
+
+  bool appliesToModel(String targetModelId) =>
+      modelId == null || modelId!.isEmpty || modelId == targetModelId;
+
+  bool matchesQuote(ParsedTdxQuote quote) {
+    if (!hasAnyMeasurement) return false;
+    bool check(Set<String> allowed, String actual) {
+      if (allowed.isEmpty) return true;
+      final normActual = actual.trim().toLowerCase().replaceFirst(RegExp(r'^0x'), '');
+      return allowed.any(
+        (v) => v.trim().toLowerCase().replaceFirst(RegExp(r'^0x'), '') == normActual,
+      );
+    }
+
+    return check(allowedMrtd, quote.mrtd) &&
+        check(allowedRtmr0, quote.rtmr0) &&
+        check(allowedRtmr1, quote.rtmr1) &&
+        check(allowedRtmr2, quote.rtmr2) &&
+        check(allowedRtmr3, quote.rtmr3) &&
+        check(allowedMrSeam, quote.mrSeam) &&
+        check(allowedMrSignerSeam, quote.mrSignerSeam);
+  }
+}
+
+/// Optional measurement, QE-identity, and TCB-status pinning policy for local
+/// Intel TDX attestation verification (R2).
+///
+/// By default, no measurement pins are shipped until real Venice enclave
+/// MRTD/RTMR measurements are configured; in that state, verification proves
+/// genuine Intel TDX hardware only and the UI explicitly discloses that
+/// Venice's code identity is not pinned.
+class VeniceAttestationPinPolicy {
+  final List<VeniceEnclaveMeasurementPin> measurementPins;
+
+  /// When true, attestation fails closed if no [measurementPins] entry matches
+  /// the requested model and quote measurements (even if [measurementPins] is
+  /// empty).
+  final bool requireMeasurementPin;
+
+  /// Optional allowlist of expected Intel Quoting Enclave `MRSIGNER` hex values
+  /// (64 lowercase hex chars / 32 bytes from QE Report bytes 128..160).
+  final Set<String> allowedQeMrSigners;
+
+  /// Optional expected Quoting Enclave `ISVPRODID` (QE Report bytes 256..258).
+  final int? expectedQeIsvProdId;
+
+  /// Optional minimum Quoting Enclave `ISVSVN` (QE Report bytes 258..260).
+  final int? minQeIsvSvn;
+
+  /// Optional 16-byte component-wise minimum TDX `teeTcbSvn`.
+  final Uint8List? minTeeTcbSvn;
+
+  /// Optional set of revoked certificate SHA-256 DER fingerprints (local CRL).
+  final Set<String> revokedCertFingerprints;
+
+  const VeniceAttestationPinPolicy({
+    this.measurementPins = const <VeniceEnclaveMeasurementPin>[],
+    this.requireMeasurementPin = false,
+    this.allowedQeMrSigners = const <String>{},
+    this.expectedQeIsvProdId,
+    this.minQeIsvSvn,
+    this.minTeeTcbSvn,
+    this.revokedCertFingerprints = const <String>{},
+  });
+
+  /// Official Intel PCS TDX Quoting Enclave (`TD_QE`) `MRSIGNER`
+  /// fetched from `https://api.trustedservices.intel.com/tdx/certification/v4/qe/identity`.
+  static const String intelTdxQeMrSigner =
+      'dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c5';
+
+  /// Official Intel PCS TDX Quoting Enclave (`TD_QE`) `ISVPRODID`.
+  static const int intelTdxQeIsvProdId = 2;
+
+  /// Minimum accepted Intel `TD_QE` `ISVSVN` (rejects uninitialized 0 while
+  /// remaining compatible with older production TDX hosts).
+  static const int intelTdxQeMinIsvSvn = 1;
+
+  /// Latest UpToDate Intel PCS `TD_QE` `ISVSVN` as of 2026-12-06.
+  static const int intelTdxQeLatestIsvSvn = 4;
+
+  static const VeniceAttestationPinPolicy unpinned = VeniceAttestationPinPolicy();
+
+  /// Production Intel TDX Quoting Enclave (`TD_QE`) identity enforcement policy
+  /// (S6).
+  static const VeniceAttestationPinPolicy defaultIntelQe =
+      VeniceAttestationPinPolicy(
+    allowedQeMrSigners: <String>{intelTdxQeMrSigner},
+    expectedQeIsvProdId: intelTdxQeIsvProdId,
+    minQeIsvSvn: intelTdxQeMinIsvSvn,
+  );
+
+  bool get hasMeasurementPins =>
+      measurementPins.any((p) => p.hasAnyMeasurement);
+
+  bool get hasQeIdentityPolicy =>
+      allowedQeMrSigners.isNotEmpty ||
+      expectedQeIsvProdId != null ||
+      minQeIsvSvn != null;
+
+  bool get hasTcbPolicy =>
+      minTeeTcbSvn != null || revokedCertFingerprints.isNotEmpty;
+
+  /// Returns a policy that preserves all existing pins while enforcing
+  /// [defaultIntelQe] when this policy does not already specify a custom QE
+  /// identity policy.
+  VeniceAttestationPinPolicy withDefaultIntelQe() {
+    if (hasQeIdentityPolicy) return this;
+    return VeniceAttestationPinPolicy(
+      measurementPins: measurementPins,
+      requireMeasurementPin: requireMeasurementPin,
+      allowedQeMrSigners: defaultIntelQe.allowedQeMrSigners,
+      expectedQeIsvProdId: defaultIntelQe.expectedQeIsvProdId,
+      minQeIsvSvn: defaultIntelQe.minQeIsvSvn,
+      minTeeTcbSvn: minTeeTcbSvn,
+      revokedCertFingerprints: revokedCertFingerprints,
+    );
+  }
 }
 
 /// Client-side parsed Intel TDX Quote (v4, or v5 with TDX 1.0 / 1.5 TD report)
@@ -360,6 +744,26 @@ class ParsedTdxQuote {
   /// if a PEM chain was parsed.
   final String? rootCaFingerprint;
 
+  /// Lowercase SHA-256 DER fingerprints of every certificate in the PCK chain
+  /// (leaf first), used for local revocation / CRL pin checks.
+  final List<String> certChainFingerprints;
+
+  /// Quoting Enclave `MRSIGNER` (32 bytes hex) from the embedded 384-byte SGX
+  /// QE Report, when `certDataType == 6`.
+  final String? qeMrSigner;
+
+  /// Quoting Enclave `MRENCLAVE` (32 bytes hex) from the embedded QE Report.
+  final String? qeMrEnclave;
+
+  /// Quoting Enclave `ISVPRODID` (u16 LE) from the embedded QE Report.
+  final int? qeIsvProdId;
+
+  /// Quoting Enclave `ISVSVN` (u16 LE) from the embedded QE Report.
+  final int? qeIsvSvn;
+
+  /// Whether the embedded Quoting Enclave report has SGX DEBUG attribute set.
+  final bool? qeDebugMode;
+
   /// Human-readable error from local quote cryptographic verification, if any.
   final String? cryptoVerificationError;
 
@@ -394,6 +798,12 @@ class ParsedTdxQuote {
     this.pckCertChainVerified,
     this.certChainSignatureInvalid = false,
     this.rootCaFingerprint,
+    this.certChainFingerprints = const <String>[],
+    this.qeMrSigner,
+    this.qeMrEnclave,
+    this.qeIsvProdId,
+    this.qeIsvSvn,
+    this.qeDebugMode,
     this.cryptoVerificationError,
   });
 
@@ -418,6 +828,9 @@ class VeniceAttestationPolicyEvaluation {
   final bool tdxQuoteSignatureVerified;
   final bool qeReportBindingVerified;
   final bool pckCertChainVerified;
+  final bool measurementsPinnedAndVerified;
+  final bool qeIdentityVerified;
+  final bool tcbPolicyVerified;
 
   const VeniceAttestationPolicyEvaluation({
     required this.passed,
@@ -429,6 +842,9 @@ class VeniceAttestationPolicyEvaluation {
     this.tdxQuoteSignatureVerified = false,
     this.qeReportBindingVerified = false,
     this.pckCertChainVerified = false,
+    this.measurementsPinnedAndVerified = false,
+    this.qeIdentityVerified = false,
+    this.tcbPolicyVerified = false,
   });
 }
 
@@ -458,7 +874,13 @@ class VeniceAttestationResult {
   final bool tdxQuoteSignatureVerified;
   final bool qeReportBindingVerified;
   final bool pckCertChainVerified;
+  final bool measurementsPinnedAndVerified;
+  final bool qeIdentityVerified;
+  final bool tcbPolicyVerified;
   final VeniceAttestationTrustLevel trustLevel;
+  final VeniceTofuPinStatus tofuStatus;
+  final VeniceEnclaveMeasurements? tofuPinnedMeasurements;
+  final VeniceEnclaveMeasurements? tofuObservedMeasurements;
 
   final bool policyPassed;
   final List<String> policyFailures;
@@ -483,7 +905,13 @@ class VeniceAttestationResult {
     this.tdxQuoteSignatureVerified = false,
     this.qeReportBindingVerified = false,
     this.pckCertChainVerified = false,
+    this.measurementsPinnedAndVerified = false,
+    this.qeIdentityVerified = false,
+    this.tcbPolicyVerified = false,
     this.trustLevel = VeniceAttestationTrustLevel.unverified,
+    this.tofuStatus = VeniceTofuPinStatus.none,
+    this.tofuPinnedMeasurements,
+    this.tofuObservedMeasurements,
     this.policyPassed = false,
     this.policyFailures = const <String>[],
     required this.fetchedAt,
@@ -513,7 +941,14 @@ class VeniceAttestationResult {
     bool? tdxQuoteSignatureVerified,
     bool? qeReportBindingVerified,
     bool? pckCertChainVerified,
+    bool? measurementsPinnedAndVerified,
+    bool? qeIdentityVerified,
+    bool? tcbPolicyVerified,
     VeniceAttestationTrustLevel? trustLevel,
+    VeniceTofuPinStatus? tofuStatus,
+    VeniceEnclaveMeasurements? tofuPinnedMeasurements,
+    VeniceEnclaveMeasurements? tofuObservedMeasurements,
+    bool clearTofuMeasurements = false,
     bool? policyPassed,
     List<String>? policyFailures,
     DateTime? fetchedAt,
@@ -539,7 +974,18 @@ class VeniceAttestationResult {
       qeReportBindingVerified:
           qeReportBindingVerified ?? this.qeReportBindingVerified,
       pckCertChainVerified: pckCertChainVerified ?? this.pckCertChainVerified,
+      measurementsPinnedAndVerified:
+          measurementsPinnedAndVerified ?? this.measurementsPinnedAndVerified,
+      qeIdentityVerified: qeIdentityVerified ?? this.qeIdentityVerified,
+      tcbPolicyVerified: tcbPolicyVerified ?? this.tcbPolicyVerified,
       trustLevel: trustLevel ?? this.trustLevel,
+      tofuStatus: tofuStatus ?? this.tofuStatus,
+      tofuPinnedMeasurements: clearTofuMeasurements
+          ? null
+          : (tofuPinnedMeasurements ?? this.tofuPinnedMeasurements),
+      tofuObservedMeasurements: clearTofuMeasurements
+          ? null
+          : (tofuObservedMeasurements ?? this.tofuObservedMeasurements),
       policyPassed: policyPassed ?? this.policyPassed,
       policyFailures: policyFailures ?? this.policyFailures,
       fetchedAt: fetchedAt ?? this.fetchedAt,
@@ -556,6 +1002,16 @@ class VeniceSignatureVerificationResult {
   final String? expectedAddress;
   final String? signedText;
   final String? error;
+
+  /// Whether model `reasoning_content` tokens were cryptographically covered
+  /// by `/tee/signature` (S16):
+  /// - `true`: reasoning tokens were present and covered by the verified hash
+  /// - `false`: reasoning tokens were present, but only answer content was
+  ///   covered by the verified signature
+  /// - `null`: not applicable (no reasoning tokens present or verification
+  ///   did not succeed)
+  final bool? reasoningCoveredBySignature;
+
   final DateTime verifiedAt;
 
   const VeniceSignatureVerificationResult({
@@ -566,11 +1022,37 @@ class VeniceSignatureVerificationResult {
     this.expectedAddress,
     this.signedText,
     this.error,
+    this.reasoningCoveredBySignature,
     required this.verifiedAt,
   }) : status = status ??
             (verified
                 ? VeniceSignatureStatus.verified
                 : VeniceSignatureStatus.failed);
+
+  VeniceSignatureVerificationResult copyWith({
+    String? requestId,
+    bool? verified,
+    VeniceSignatureStatus? status,
+    String? recoveredAddress,
+    String? expectedAddress,
+    String? signedText,
+    String? error,
+    bool? reasoningCoveredBySignature,
+    DateTime? verifiedAt,
+  }) {
+    return VeniceSignatureVerificationResult(
+      requestId: requestId ?? this.requestId,
+      verified: verified ?? this.verified,
+      status: status ?? this.status,
+      recoveredAddress: recoveredAddress ?? this.recoveredAddress,
+      expectedAddress: expectedAddress ?? this.expectedAddress,
+      signedText: signedText ?? this.signedText,
+      error: error ?? this.error,
+      reasoningCoveredBySignature:
+          reasoningCoveredBySignature ?? this.reasoningCoveredBySignature,
+      verifiedAt: verifiedAt ?? this.verifiedAt,
+    );
+  }
 }
 
 /// Independent verification verdict returned by NVIDIA NRAS v3.
@@ -603,11 +1085,18 @@ enum VeniceSecurityStatus {
 
   /// Full local cryptographic chain verified (TDX ECDSA + QE report binding +
   /// pinned Intel PCK cert chain + local key & nonce REPORTDATA bindings).
+  /// Note: UI differentiates between hardware-attested (code unpinned) and
+  /// measurement-pinned verification via [VeniceAttestationResult.measurementsPinnedAndVerified].
   e2eeVerified,
 
   /// Local key & nonce REPORTDATA bindings and quote structure/ECDSA passed,
-  /// but full Intel PCK chain / enclave measurements were not verified locally.
+  /// but full Intel PCK chain / enclave measurements were not verified locally
+  /// (only permitted when strict mode is explicitly disabled).
   e2eeActive,
+
+  /// E2EE response was received, but its response signature has not been
+  /// verified (non-strict mode only; never shown as green/verified).
+  e2eeUnverifiedResponse,
 
   teeOnlyPlaintext,
   standardTls,
@@ -626,6 +1115,10 @@ class VeniceConnectionSecurityState {
   final NvidiaNrasVerificationResult? nrasResult;
   final int encryptedChunksDecrypted;
   final bool hasPlaintextAssistantHistory;
+  final VeniceTofuPinStatus tofuStatus;
+  final VeniceEnclaveMeasurements? tofuPinnedMeasurements;
+  final VeniceEnclaveMeasurements? tofuObservedMeasurements;
+  final bool hasUnverifiedReasoning;
   final String? errorMessage;
   final DateTime updatedAt;
 
@@ -640,6 +1133,10 @@ class VeniceConnectionSecurityState {
     this.nrasResult,
     this.encryptedChunksDecrypted = 0,
     this.hasPlaintextAssistantHistory = false,
+    this.tofuStatus = VeniceTofuPinStatus.none,
+    this.tofuPinnedMeasurements,
+    this.tofuObservedMeasurements,
+    this.hasUnverifiedReasoning = false,
     this.errorMessage,
     required this.updatedAt,
   });
@@ -683,6 +1180,11 @@ class VeniceConnectionSecurityState {
     bool clearNrasResult = false,
     int? encryptedChunksDecrypted,
     bool? hasPlaintextAssistantHistory,
+    VeniceTofuPinStatus? tofuStatus,
+    VeniceEnclaveMeasurements? tofuPinnedMeasurements,
+    VeniceEnclaveMeasurements? tofuObservedMeasurements,
+    bool clearTofuMeasurements = false,
+    bool? hasUnverifiedReasoning,
     String? errorMessage,
     bool clearErrorMessage = false,
     DateTime? updatedAt,
@@ -705,6 +1207,15 @@ class VeniceConnectionSecurityState {
           encryptedChunksDecrypted ?? this.encryptedChunksDecrypted,
       hasPlaintextAssistantHistory:
           hasPlaintextAssistantHistory ?? this.hasPlaintextAssistantHistory,
+      tofuStatus: tofuStatus ?? this.tofuStatus,
+      tofuPinnedMeasurements: clearTofuMeasurements
+          ? null
+          : (tofuPinnedMeasurements ?? this.tofuPinnedMeasurements),
+      tofuObservedMeasurements: clearTofuMeasurements
+          ? null
+          : (tofuObservedMeasurements ?? this.tofuObservedMeasurements),
+      hasUnverifiedReasoning:
+          hasUnverifiedReasoning ?? this.hasUnverifiedReasoning,
       errorMessage:
           clearErrorMessage ? null : (errorMessage ?? this.errorMessage),
       updatedAt: updatedAt ?? this.updatedAt,

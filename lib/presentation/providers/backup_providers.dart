@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:native_tavern/domain/services/backup_service.dart';
@@ -94,7 +95,9 @@ class BackupSettingsNotifier extends StateNotifier<BackupSettings> {
         }
       }
     } catch (e) {
-      print('Error loading backup settings: $e');
+      if (kDebugMode) {
+        debugPrint('Error loading backup settings: $e');
+      }
     }
   }
 
@@ -103,7 +106,9 @@ class BackupSettingsNotifier extends StateNotifier<BackupSettings> {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_storageKey, jsonEncode(state.toJson()));
     } catch (e) {
-      print('Error saving backup settings: $e');
+      if (kDebugMode) {
+        debugPrint('Error saving backup settings: $e');
+      }
     }
   }
 
@@ -207,48 +212,6 @@ class BackupOperationNotifier extends StateNotifier<BackupOperationState> {
 
   BackupService get _service => _ref.read(backupServiceProvider);
 
-  /// Create a chat backup
-  Future<BackupInfo?> backupChat({
-    required String chatId,
-    required String characterName,
-    required List<Map<String, dynamic>> messages,
-    Map<String, dynamic>? metadata,
-  }) async {
-    state = state.copyWith(
-      isLoading: true,
-      currentOperation: 'Creating chat backup...',
-      error: null,
-    );
-
-    try {
-      final backup = await _service.backupChat(
-        chatId: chatId,
-        characterName: characterName,
-        messages: messages,
-        metadata: metadata,
-      );
-
-      state = state.copyWith(
-        isLoading: false,
-        currentOperation: null,
-        lastBackup: backup,
-      );
-
-      // Refresh the backups list
-      _ref.invalidate(chatBackupsProvider);
-      _ref.invalidate(totalBackupSizeProvider);
-
-      return backup;
-    } catch (e) {
-      state = state.copyWith(
-        isLoading: false,
-        currentOperation: null,
-        error: e.toString(),
-      );
-      return null;
-    }
-  }
-
   /// Delete a chat backup
   Future<bool> deleteChatBackup(String filePath) async {
     state = state.copyWith(
@@ -277,51 +240,6 @@ class BackupOperationNotifier extends StateNotifier<BackupOperationState> {
         error: e.toString(),
       );
       return false;
-    }
-  }
-
-  /// Create a full backup
-  Future<BackupInfo?> createFullBackup({
-    required Map<String, dynamic> characters,
-    required Map<String, dynamic> chats,
-    required Map<String, dynamic> settings,
-    required Map<String, dynamic> worldInfo,
-  }) async {
-    state = state.copyWith(
-      isLoading: true,
-      currentOperation: 'Creating full backup...',
-      error: null,
-    );
-
-    try {
-      final backup = await _service.createFullBackup(
-        characters: characters,
-        chats: chats,
-        settings: settings,
-        worldInfo: worldInfo,
-      );
-
-      state = state.copyWith(
-        isLoading: false,
-        currentOperation: null,
-        lastBackup: backup,
-      );
-
-      // Refresh the backups list
-      _ref.invalidate(fullBackupsProvider);
-      _ref.invalidate(totalBackupSizeProvider);
-
-      // Update last backup time
-      _ref.read(backupSettingsProvider.notifier).updateLastAutoBackup();
-
-      return backup;
-    } catch (e) {
-      state = state.copyWith(
-        isLoading: false,
-        currentOperation: null,
-        error: e.toString(),
-      );
-      return null;
     }
   }
 

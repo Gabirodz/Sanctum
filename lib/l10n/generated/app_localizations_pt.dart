@@ -2529,7 +2529,7 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get systemSttDescription =>
-      'Using your device\'s built-in speech recognition. Accuracy depends on your system settings.';
+      'Uses your device\'s built-in speech recognition in on-device mode only. Audio never leaves the device.';
 
   @override
   String get whisper => 'Whisper';
@@ -2555,7 +2555,7 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get systemSttOfflineNote =>
-      'Offline recognition depends on your operating system and installed language packs.';
+      'Requires Android 12 or later with an offline speech model for the selected language. If only cloud recognition is available, system STT is refused; install an offline language pack or use a self-hosted provider.';
 
   @override
   String get sttConfigurationRequired =>
@@ -6563,4 +6563,46 @@ class AppLocalizationsPt extends AppLocalizations {
   @override
   String get aiDataSharingLocalOnlyDescription =>
       'Bloqueado; a IA local continua disponível';
+
+  @override
+  String get plaintextChatExportWarning =>
+      'JSON and JSONL exports are not encrypted. Anyone who gets the file, or any app or cloud folder it is shared to, can read the whole conversation. Use Encrypted to protect it with a passphrase.';
+
+  @override
+  String get encryptedExport => 'Encrypted';
+
+  @override
+  String get encryptChatExportTitle => 'Encrypt chat export';
+
+  @override
+  String get encryptChatExportDescription =>
+      'The chat is encrypted with AES-256-GCM. You need this passphrase to import the file again. It cannot be recovered.';
+
+  @override
+  String get exportPassphraseLabel => 'Passphrase';
+
+  @override
+  String get exportPassphraseConfirmLabel => 'Confirm passphrase';
+
+  @override
+  String exportPassphraseHint(int count) {
+    return 'At least $count characters';
+  }
+
+  @override
+  String get exportPassphraseMismatch => 'Passphrases do not match.';
+
+  @override
+  String get exportPassphraseTooWeak =>
+      'Choose a stronger passphrase with mixed character types.';
+
+  @override
+  String get decryptChatImportTitle => 'Encrypted chat file';
+
+  @override
+  String get encryptedChatImportFailed =>
+      'Could not decrypt the chat. The passphrase may be wrong or the file may be damaged.';
+
+  @override
+  String get encryptedChatFormat => 'Encrypted NativeTavern chat (.ntc.enc)';
 }

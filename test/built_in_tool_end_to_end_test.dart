@@ -78,6 +78,11 @@ void main() {
         },
       )),
       permissions: permissions,
+      invocationContext: ToolInvocationContext(
+        maxDepth: 1,
+        cancellationToken: ToolCancellationController().token,
+        currentChatId: chatId,
+      ),
     ));
     results.add(await service.execute(
       service.prepare(_call(
@@ -85,6 +90,7 @@ void main() {
         const {'query': 'obsidian gate'},
       )),
       permissions: permissions,
+      requestApproval: (_) async => ToolApprovalDecision.approveOnce,
     ));
     results.add(await service.execute(
       service.prepare(_call(

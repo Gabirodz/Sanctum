@@ -704,14 +704,16 @@ class VeniceE2eeCrypto {
 
   /// Verifies a TEE completion response signature against
   /// [expectedSigningAddress] and either direct [expectedContent] or
-  /// `sha256(expectedRequest):sha256(expectedContent)` when [expectedRequest]
-  /// is supplied.
+  /// `sha256(expectedRequest):sha256(expectedContent)` (or
+  /// `sha256(expectedRequest):sha256(expectedRawResponse)`) when
+  /// [expectedRequest] is supplied.
   static VeniceSignatureVerificationResult verifyResponseSignature({
     required String signedText,
     required String signatureHex,
     required String expectedSigningAddress,
     required String expectedContent,
     String? expectedRequest,
+    String? expectedRawResponse,
     required String requestId,
   }) {
     final now = DateTime.now().toUtc();
@@ -746,9 +748,13 @@ class VeniceE2eeCrypto {
     }
 
     if (expectedRequest != null) {
-      final expectedHashPair =
-          '${_sha256Hex(expectedRequest)}:${_sha256Hex(expectedContent)}';
-      if (signedText != expectedHashPair) {
+      final requestHash = _sha256Hex(expectedRequest);
+      final expectedContentPair = '$requestHash:${_sha256Hex(expectedContent)}';
+      final expectedRawPair = expectedRawResponse != null
+          ? '$requestHash:${_sha256Hex(expectedRawResponse)}'
+          : null;
+      if (signedText != expectedContentPair &&
+          (expectedRawPair == null || signedText != expectedRawPair)) {
         return VeniceSignatureVerificationResult(
           requestId: requestId,
           verified: false,

@@ -1,8 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:archive/archive.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/bounded_zip.dart';
 import 'package:native_tavern/core/services/initialization_service.dart';
 import 'package:native_tavern/data/models/live2d.dart';
 import 'package:native_tavern/domain/services/live2d_service.dart';
@@ -70,10 +70,18 @@ class Live2DImportService {
 
   final String dataPath;
   final Live2DService modelService;
+  final int archiveByteLimit;
+  final int extractedByteLimit;
+  final int singleFileByteLimit;
+  final int entryLimit;
 
   const Live2DImportService({
     required this.dataPath,
     required this.modelService,
+    this.archiveByteLimit = maxArchiveBytes,
+    this.extractedByteLimit = maxExtractedBytes,
+    this.singleFileByteLimit = maxSingleFileBytes,
+    this.entryLimit = maxEntries,
   });
 
   Directory get _modelsRoot => Directory(p.join(dataPath, 'live2d_models'));
@@ -264,8 +272,13 @@ class Live2DImportService {
         );
       },
     );
+    final atlasBytes = await BoundedZipReader.readFileWithCap(
+      atlas,
+      maxBytes: singleFileByteLimit,
+      label: 'Spine atlas file',
+    );
     final textureReferences = Live2DService.parseSpineAtlasTexturePaths(
-      await atlas.readAsString(),
+      utf8.decode(atlasBytes),
     );
     if (textureReferences.isEmpty) {
       throw const Live2DImportException(
@@ -370,48 +383,49 @@ class Live2DImportService {
       throw const Live2DImportException('Select a Live2D ZIP archive.');
     }
     final archiveSize = zipFile.lengthSync();
-    if (archiveSize <= 0 || archiveSize > maxArchiveBytes) {
+    if (archiveSize <= 0 || archiveSize > archiveByteLimit) {
       throw const Live2DImportException(
-        'The ZIP archive is empty or exceeds the 128 MB limit.',
+        'The ZIP archive is empty or exceeds the size limit.',
       );
     }
 
-    final archive = ZipDecoder().decodeBytes(await zipFile.readAsBytes());
-    if (archive.isEmpty || archive.length > maxEntries) {
-      throw const Live2DImportException(
-        'The ZIP archive is empty or contains too many entries.',
-      );
-    }
-
-    final validatedEntries = <(ArchiveFile, String)>[];
     final outputNames = <String>{};
-    var extractedBytes = 0;
-    for (final entry in archive) {
-      final relativePath = _validateArchivePath(entry.name);
-      if (relativePath == null || !entry.isFile) continue;
-      if (entry.isSymbolicLink) {
-        throw const Live2DImportException(
-          'Symbolic links are not allowed in Live2D archives.',
-        );
-      }
-      if (!_shouldExtract(relativePath)) continue;
-      if (entry.size < 0 || entry.size > maxSingleFileBytes) {
-        throw Live2DImportException(
-          'Archive entry is too large: ${entry.name}',
-        );
-      }
-      extractedBytes += entry.size;
-      if (extractedBytes > maxExtractedBytes) {
-        throw const Live2DImportException(
-          'The extracted Live2D package exceeds the 512 MB limit.',
-        );
-      }
-      if (!outputNames.add(relativePath.toLowerCase())) {
-        throw Live2DImportException(
-          'The archive contains duplicate paths: $relativePath',
-        );
-      }
-      validatedEntries.add((entry, relativePath));
+    final validatedRelativePaths = <String, String>{};
+    final List<BoundedZipEntry> decodedEntries;
+    try {
+      decodedEntries = await BoundedZipReader.decodeZipFileBounded(
+        zipFile,
+        limits: BoundedZipLimits(
+          maxCompressedBytes: archiveByteLimit,
+          maxEntries: entryLimit,
+          maxEntryUncompressedBytes: singleFileByteLimit,
+          maxTotalUncompressedBytes: extractedByteLimit,
+        ),
+        verifyCrc: true,
+        rejectSymlinks: true,
+        entryFilter: (rawName) {
+          final relativePath = _validateArchivePath(rawName);
+          if (relativePath == null) return false;
+          if (!_shouldExtract(relativePath)) return false;
+          if (!outputNames.add(relativePath.toLowerCase())) {
+            throw Live2DImportException(
+              'The archive contains duplicate paths: $relativePath',
+            );
+          }
+          validatedRelativePaths[rawName] = relativePath;
+          return true;
+        },
+      );
+    } on Live2DImportException {
+      rethrow;
+    } on BoundedZipException catch (error) {
+      throw Live2DImportException(error.message);
+    }
+
+    if (decodedEntries.isEmpty) {
+      throw const Live2DImportException(
+        'The ZIP archive is empty or contains no supported Live2D files.',
+      );
     }
 
     final importId = _uuid.v4();
@@ -429,16 +443,12 @@ class Live2DImportService {
         DateTime.now().toUtc().toIso8601String(),
         flush: true,
       );
-      for (final (entry, relativePath) in validatedEntries) {
-        final content = entry.content;
-        if (content is! List<int> || content.length > maxSingleFileBytes) {
-          throw Live2DImportException(
-            'Invalid or oversized archive entry: ${entry.name}',
-          );
-        }
+      for (final entry in decodedEntries) {
+        final relativePath = validatedRelativePaths[entry.name];
+        if (relativePath == null) continue;
         final output = File(p.join(staging.path, relativePath));
         await output.parent.create(recursive: true);
-        await output.writeAsBytes(content, flush: true);
+        await output.writeAsBytes(entry.bytes, flush: true);
       }
 
       final modelFiles = <File>[];

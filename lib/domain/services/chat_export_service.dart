@@ -1,6 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui';
+import 'package:flutter/foundation.dart';
+import 'package:native_tavern/core/security/bounded_zip.dart';
+import 'package:native_tavern/core/security/vault_key_derivation.dart';
+import 'package:native_tavern/domain/services/encrypted_backup_crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:native_tavern/data/models/chat.dart';
@@ -13,15 +17,59 @@ import 'package:file_picker/file_picker.dart';
 class ChatExportService {
   static const List<String> _supportedImportExtensions = ['jsonl', 'json'];
   static const String _tempExportSubdir = 'chat_exports';
+  static const String encryptedExportExtension = 'ntc.enc';
+  static const int maxImportFileBytes = 50 * 1024 * 1024;
+
+  /// Warning text for UI dialogs before exporting plaintext chat history (S29).
+  static const String plaintextExportWarning =
+      'Plaintext chat exports (.jsonl / .json) are NOT encrypted. Anyone with '
+      'access to the exported file, cloud sync folder, or receiving app can '
+      'read the entire conversation. Use an encrypted export (.ntc.enc) with a '
+      'passphrase to protect chat history.';
+
+  /// Returns a format-specific plaintext export warning message (S29).
+  static String plaintextExportWarningFor({required bool useJsonl}) {
+    final ext = useJsonl ? '.jsonl' : '.json';
+    return 'Exporting as $ext writes unencrypted plaintext chat history. '
+        'Anyone with access to this file or destination app can read your '
+        'messages. Consider using an encrypted export (.$encryptedExportExtension) instead.';
+  }
 
   final Future<Directory> Function() _tempDirectoryProvider;
   final Future<ShareResult> Function(ShareParams params) _shareHandler;
+  final Future<String?> Function({
+    required String dialogTitle,
+    required String fileName,
+    required FileType type,
+    List<String>? allowedExtensions,
+  }) _saveFileHandler;
 
   ChatExportService({
     Future<Directory> Function()? tempDirectoryProvider,
     Future<ShareResult> Function(ShareParams params)? shareHandler,
+    Future<String?> Function({
+      required String dialogTitle,
+      required String fileName,
+      required FileType type,
+      List<String>? allowedExtensions,
+    })? saveFileHandler,
   })  : _tempDirectoryProvider = tempDirectoryProvider ?? getTemporaryDirectory,
-        _shareHandler = shareHandler ?? SharePlus.instance.share;
+        _shareHandler = shareHandler ?? SharePlus.instance.share,
+        _saveFileHandler = saveFileHandler ?? _defaultSaveFile;
+
+  static Future<String?> _defaultSaveFile({
+    required String dialogTitle,
+    required String fileName,
+    required FileType type,
+    List<String>? allowedExtensions,
+  }) {
+    return FilePicker.platform.saveFile(
+      dialogTitle: dialogTitle,
+      fileName: fileName,
+      type: type,
+      allowedExtensions: allowedExtensions,
+    );
+  }
 
   /// Export chat to SillyTavern-compatible JSONL format
   ///
@@ -114,11 +162,12 @@ class ChatExportService {
     return const JsonEncoder.withIndent('  ').convert(data);
   }
 
-  String _safeFileNameSegment(String value, {String fallback = 'chat'}) {
+  static String _safeFileNameSegment(String value, {String fallback = 'chat'}) {
     final sanitized = value
         .replaceAll(RegExp(r'[^A-Za-z0-9._-]+'), '_')
+        .replaceAll(RegExp(r'\.{2,}'), '_')
         .replaceAll(RegExp(r'_+'), '_')
-        .replaceAll(RegExp(r'^\.+|\.+$'), '');
+        .replaceAll(RegExp(r'^[._]+|[._]+$'), '');
     if (sanitized.isEmpty) return fallback;
     return sanitized.length > 64 ? sanitized.substring(0, 64) : sanitized;
   }
@@ -161,10 +210,11 @@ class ChatExportService {
         ? await exportToJsonl(chat, messages, character, userName: userName)
         : await exportToJson(chat, messages, character, userName: userName);
 
-    final extension = useJsonl ? 'jsonl' : 'json';
-    final safeName = _safeFileNameSegment(character.name, fallback: 'character');
-    final safeChatId = _safeFileNameSegment(chat.id, fallback: 'chat');
-    final fileName = '${safeName}_$safeChatId.$extension';
+    final fileName = buildSafeExportFileName(
+      character.name,
+      chat.id,
+      useJsonl: useJsonl,
+    );
 
     // Prune any stale temp exports from interrupted prior shares first.
     await cleanupTemporaryExports();
@@ -192,7 +242,169 @@ class ChatExportService {
     }
   }
 
-  /// Save exported chat to downloads folder
+  /// Encrypts the exported chat inside an authenticated AES-256-GCM envelope
+  /// using [EncryptedBackupCrypto.encryptJsonPayload] and [passphrase] (S29).
+  Future<String> exportToEncryptedJson(
+    Chat chat,
+    List<ChatMessage> messages,
+    Character character, {
+    required String passphrase,
+    String? userName,
+    bool useJsonl = false,
+    int iterations = VaultKeyDerivation.defaultIterations,
+  }) async {
+    final Map<String, dynamic> payload;
+    if (useJsonl) {
+      final jsonl = await exportToJsonl(
+        chat,
+        messages,
+        character,
+        userName: userName,
+      );
+      payload = <String, dynamic>{
+        'format': 'nativetavern-chat-export',
+        'version': 1,
+        'encoding': 'jsonl',
+        'chat_id': chat.id,
+        'character_name': character.name,
+        'exported_at': DateTime.now().toUtc().toIso8601String(),
+        'content': jsonl,
+      };
+    } else {
+      final jsonText = await exportToJson(
+        chat,
+        messages,
+        character,
+        userName: userName,
+      );
+      payload = <String, dynamic>{
+        'format': 'nativetavern-chat-export',
+        'version': 1,
+        'encoding': 'json',
+        'chat_id': chat.id,
+        'character_name': character.name,
+        'exported_at': DateTime.now().toUtc().toIso8601String(),
+        'chat': jsonDecode(jsonText) as Map<String, dynamic>,
+      };
+    }
+
+    return EncryptedBackupCrypto.encryptJsonPayload(
+      payload,
+      passphrase,
+      iterations: iterations,
+    );
+  }
+
+  /// Encrypts the chat with [passphrase], writes it to a transient temp file,
+  /// invokes the share sheet, and deletes the temp file in `finally` (S29).
+  Future<void> exportAndShareEncrypted(
+    Chat chat,
+    List<ChatMessage> messages,
+    Character character, {
+    required String passphrase,
+    String? userName,
+    bool useJsonl = false,
+    Rect? sharePositionOrigin,
+    int iterations = VaultKeyDerivation.defaultIterations,
+  }) async {
+    final encryptedEnvelope = await exportToEncryptedJson(
+      chat,
+      messages,
+      character,
+      passphrase: passphrase,
+      userName: userName,
+      useJsonl: useJsonl,
+      iterations: iterations,
+    );
+
+    final fileName = buildSafeEncryptedExportFileName(character.name, chat.id);
+    await cleanupTemporaryExports();
+
+    final tempDir = await _tempDirectoryProvider();
+    final exportDir = Directory(p.join(tempDir.path, _tempExportSubdir));
+    await exportDir.create(recursive: true);
+    final file = File(p.join(exportDir.path, fileName));
+    await file.writeAsString(encryptedEnvelope, flush: true);
+
+    try {
+      await _shareHandler(ShareParams(
+        files: [XFile(file.path)],
+        subject: 'Encrypted Chat with ${character.name}',
+        sharePositionOrigin: sharePositionOrigin,
+      ));
+    } finally {
+      try {
+        if (await file.exists()) {
+          await file.delete();
+        }
+      } catch (_) {
+        // Best-effort cleanup.
+      }
+    }
+  }
+
+  /// Encrypts the chat with [passphrase] and saves the AES-256-GCM envelope to
+  /// a user-selected file path (`.ntc.enc`) (S29).
+  Future<String?> exportEncryptedToFile(
+    Chat chat,
+    List<ChatMessage> messages,
+    Character character, {
+    required String passphrase,
+    String? userName,
+    bool useJsonl = false,
+    int iterations = VaultKeyDerivation.defaultIterations,
+  }) async {
+    final encryptedEnvelope = await exportToEncryptedJson(
+      chat,
+      messages,
+      character,
+      passphrase: passphrase,
+      userName: userName,
+      useJsonl: useJsonl,
+      iterations: iterations,
+    );
+
+    final fileName = buildSafeEncryptedExportFileName(character.name, chat.id);
+    final result = await _saveFileHandler(
+      dialogTitle: 'Save Encrypted Chat Export (.$encryptedExportExtension)',
+      fileName: fileName,
+      type: FileType.any,
+    );
+
+    if (result != null) {
+      final file = File(result);
+      await file.writeAsString(encryptedEnvelope, flush: true);
+      return result;
+    }
+
+    return null;
+  }
+
+  /// Decrypts an encrypted chat export envelope produced by
+  /// [exportToEncryptedJson] / [exportEncryptedToFile] and imports it (S29).
+  Future<ChatImportResult?> importFromEncryptedString(
+    String encryptedEnvelope,
+    String passphrase,
+  ) async {
+    final payload = await EncryptedBackupCrypto.decryptJsonPayload(
+      encryptedEnvelope,
+      passphrase,
+    );
+    final encoding = payload['encoding']?.toString();
+    if (encoding == 'jsonl' && payload['content'] is String) {
+      return importFromJsonl(payload['content'] as String);
+    }
+    if (payload['chat'] is Map<String, dynamic>) {
+      return importFromJson(jsonEncode(payload['chat']));
+    }
+    return importFromJson(jsonEncode(payload));
+  }
+
+  /// Save exported chat to downloads folder (unencrypted plaintext).
+  ///
+  /// Callers should present [plaintextExportWarning] or
+  /// [plaintextExportWarningFor] before invoking plaintext export, and offer
+  /// [exportEncryptedToFile] as an encrypted alternative (S29).
   Future<String?> exportToFile(
     Chat chat,
     List<ChatMessage> messages,
@@ -205,10 +417,14 @@ class ChatExportService {
         : await exportToJson(chat, messages, character, userName: userName);
 
     final extension = useJsonl ? 'jsonl' : 'json';
-    final fileName = '${character.name}_${chat.id}.$extension';
+    final fileName = buildSafeExportFileName(
+      character.name,
+      chat.id,
+      useJsonl: useJsonl,
+    );
 
     // Let user choose save location
-    final result = await FilePicker.platform.saveFile(
+    final result = await _saveFileHandler(
       dialogTitle: 'Save Chat Export',
       fileName: fileName,
       type: FileType.custom,
@@ -342,7 +558,12 @@ class ChatExportService {
   }
 
   /// Import chat from file
-  Future<ChatImportResult?> importFromFile() async {
+  /// Picks a chat file and imports it. Encrypted exports (`.ntc.enc`) are
+  /// decrypted with the passphrase returned by [requestPassphrase]; when the
+  /// callback is missing or returns null the import is cancelled (S29).
+  Future<ChatImportResult?> importFromFile({
+    Future<String?> Function()? requestPassphrase,
+  }) async {
     final result = await FilePicker.platform.pickFiles(
       type: FileType.any,
       allowMultiple: false,
@@ -351,20 +572,75 @@ class ChatExportService {
     if (result == null || result.files.isEmpty) return null;
 
     final file = File(result.files.first.path!);
-    final content = await file.readAsString();
-    final fileName = result.files.first.name.toLowerCase();
-    final fileExtension =
-        fileName.contains('.') ? fileName.split('.').last : '';
+    final bytes = await BoundedZipReader.readFileWithCap(
+      file,
+      maxBytes: maxImportFileBytes,
+      label: 'chat import',
+    );
+    return importPickedContent(
+      fileName: result.files.first.name,
+      content: utf8.decode(bytes),
+      requestPassphrase: requestPassphrase,
+    );
+  }
 
+  /// Returns true when [fileName] names an encrypted chat export (`.ntc.enc`).
+  static bool isEncryptedExportFileName(String fileName) =>
+      fileName.toLowerCase().endsWith('.$encryptedExportExtension');
+
+  /// Imports already-read file [content] according to [fileName]'s extension.
+  /// Separated from [importFromFile] so the routing is testable without a
+  /// platform file picker.
+  @visibleForTesting
+  Future<ChatImportResult?> importPickedContent({
+    required String fileName,
+    required String content,
+    Future<String?> Function()? requestPassphrase,
+  }) async {
+    final lowerName = fileName.toLowerCase();
+    if (isEncryptedExportFileName(lowerName)) {
+      if (requestPassphrase == null) return null;
+      final passphrase = await requestPassphrase();
+      if (passphrase == null || passphrase.isEmpty) return null;
+      return importFromEncryptedString(content, passphrase);
+    }
+
+    final fileExtension =
+        lowerName.contains('.') ? lowerName.split('.').last : '';
     if (!_supportedImportExtensions.contains(fileExtension)) {
       return null;
     }
 
-    if (fileName.endsWith('.jsonl')) {
+    if (lowerName.endsWith('.jsonl')) {
       return importFromJsonl(content);
     } else {
       return importFromJson(content);
     }
+  }
+
+  /// Builds a sanitized export filename free of path separators, traversal
+  /// sequences, or control characters (R23).
+  @visibleForTesting
+  static String buildSafeExportFileName(
+    String characterName,
+    String chatId, {
+    bool useJsonl = true,
+  }) {
+    final extension = useJsonl ? 'jsonl' : 'json';
+    final safeName = _safeFileNameSegment(characterName, fallback: 'character');
+    final safeChatId = _safeFileNameSegment(chatId, fallback: 'chat');
+    return '${safeName}_$safeChatId.$extension';
+  }
+
+  /// Builds a sanitized encrypted chat export filename (`.ntc.enc`) (S29).
+  @visibleForTesting
+  static String buildSafeEncryptedExportFileName(
+    String characterName,
+    String chatId,
+  ) {
+    final safeName = _safeFileNameSegment(characterName, fallback: 'character');
+    final safeChatId = _safeFileNameSegment(chatId, fallback: 'chat');
+    return '${safeName}_$safeChatId.$encryptedExportExtension';
   }
 
   /// Auto-detect format and import

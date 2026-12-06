@@ -67,16 +67,37 @@ echo "Environment configured:"
 echo "JAVA_HOME: ${JAVA_HOME:-<unset; resolved by Flutter>}"
 echo "ANDROID_HOME: ${ANDROID_HOME:-<unset; resolved by Flutter>}"
 
-# ANDROID_DEBUG_SIGNING=true builds a release-mode APK signed with the local
-# debug key, for device testing on machines without the release keystore.
-# Such artifacts get a distinct filename and must never be distributed.
+# ANDROID_DEBUG_SIGNING=true builds an isolated local-dev release-mode APK
+# signed with a dedicated local keystore (config/local-dev-keystore.jks +
+# config/local-dev-key.properties) AND an isolated applicationIdSuffix ".dev".
+# It NEVER falls back to ~/.android/debug.keystore under the production
+# applicationId (S30). Such artifacts must never be distributed.
 ANDROID_DEBUG_SIGNING="${ANDROID_DEBUG_SIGNING:-false}"
 
 require_file "pubspec.yaml"
 require_file "tool/build_android_release.dart"
 if [ "$ANDROID_DEBUG_SIGNING" = true ]; then
-    echo "WARNING: ANDROID_DEBUG_SIGNING=true: signing with the local debug key."
-    echo "WARNING: The APK is for local device testing only. Do not upload or distribute it."
+    LOCAL_DEV_KEYSTORE="config/local-dev-keystore.jks"
+    LOCAL_DEV_KEY_PROPERTIES="config/local-dev-key.properties"
+    if [ ! -f "$LOCAL_DEV_KEYSTORE" ] || [ ! -f "$LOCAL_DEV_KEY_PROPERTIES" ]; then
+        cat >&2 << 'EOF'
+ERROR: ANDROID_DEBUG_SIGNING=true requires a dedicated local dev keystore instead of ~/.android/debug.keystore (S30).
+Signing a release APK with the machine's shared ~/.android/debug.keystore under the production applicationId would allow anyone holding that debug keystore to sign an update that installs over the app and inherits its private data directory.
+
+To build an isolated local dev APK (signed with your own dev key and installed under applicationIdSuffix ".dev"):
+  1. Generate a dedicated local dev keystore:
+     keytool -genkeypair -v -keystore config/local-dev-keystore.jks \
+       -storetype PKCS12 -keyalg RSA -keysize 2048 -validity 3650 -alias localdev
+  2. Create config/local-dev-key.properties with:
+     storePassword=<your-store-password>
+     keyPassword=<your-key-password>
+     keyAlias=localdev
+     storeFile=local-dev-keystore.jks
+EOF
+        exit 1
+    fi
+    echo "WARNING: ANDROID_DEBUG_SIGNING=true: signing isolated .dev APK with $LOCAL_DEV_KEYSTORE."
+    echo "WARNING: The APK uses applicationIdSuffix=.dev and is for local device testing only. Do not upload or distribute it."
 else
     require_file "config/upload-keystore.jks"
     require_file "config/key.properties"
@@ -86,7 +107,7 @@ fi
 VERSION=$(awk '/^version:/ {print $2; exit}' pubspec.yaml | tr -d '\r')
 [[ "$VERSION" == *+* ]] || fail "pubspec version must include a build number"
 if [ "$ANDROID_DEBUG_SIGNING" = true ]; then
-    FINAL_APK="release/NativeTavern_v${VERSION}_Android_debugsigned.apk"
+    FINAL_APK="release/NativeTavern_v${VERSION}_Android_localdev.apk"
     FINAL_AAB=""
 else
     FINAL_APK="release/NativeTavern_v${VERSION}_Android.apk"
@@ -124,16 +145,23 @@ fi
 echo "=== Configuring Release Signing ==="
 CONFIG_KEYSTORE="config/upload-keystore.jks"
 CONFIG_KEY_PROPERTIES="config/key.properties"
+LOCAL_DEV_KEYSTORE="config/local-dev-keystore.jks"
+LOCAL_DEV_KEY_PROPERTIES="config/local-dev-key.properties"
 KEYSTORE_PATH="android/app/upload-keystore.jks"
+LOCAL_DEV_KEYSTORE_PATH="android/app/local-dev-keystore.jks"
 KEY_PROPERTIES="android/key.properties"
 
 mkdir -p android/app
 if [ "$ANDROID_DEBUG_SIGNING" = true ]; then
-    # Without android/key.properties the Gradle template falls back to the debug key.
+    # S30: Use dedicated local dev keystore + isolated applicationIdSuffix ".dev".
+    # Never fall back to ~/.android/debug.keystore.
     rm -f "$KEYSTORE_PATH" "$KEY_PROPERTIES"
-    echo "Debug signing: removed any copied release signing files from android/"
+    cp "$LOCAL_DEV_KEYSTORE" "$LOCAL_DEV_KEYSTORE_PATH"
+    cp "$LOCAL_DEV_KEY_PROPERTIES" "$KEY_PROPERTIES"
+    echo "Local dev signing: copied dedicated local dev keystore and key.properties to android/"
 else
-    # Copy keystore and key.properties to android directory
+    # Copy production release keystore and key.properties to android directory
+    rm -f "$LOCAL_DEV_KEYSTORE_PATH"
     echo "Copying signing files to android directory..."
     cp "$CONFIG_KEYSTORE" "$KEYSTORE_PATH"
     cp "$CONFIG_KEY_PROPERTIES" "$KEY_PROPERTIES"
@@ -148,7 +176,7 @@ if [ -f "$BUILD_GRADLE_KTS" ]; then
     echo "Configuring signing for build.gradle.kts (Kotlin DSL)..."
 
     # Check if the current signing template already exists
-    if ! grep -q "build_android.sh signing template v2" "$BUILD_GRADLE_KTS"; then
+    if ! grep -q "build_android.sh signing template v3" "$BUILD_GRADLE_KTS"; then
         echo "Adding signing configuration to build.gradle.kts..."
 
         # Newer Flutter templates (Kotlin 2.2+) set the JVM target with
@@ -163,6 +191,7 @@ if [ -f "$BUILD_GRADLE_KTS" ]; then
         cat > "$BUILD_GRADLE_KTS" << 'GRADLE_KTS_CONTENT'
 import java.util.Properties
 import java.io.FileInputStream
+import org.gradle.api.GradleException
 
 plugins {
     id("com.android.application")
@@ -176,6 +205,8 @@ val keystorePropertiesFile = rootProject.file("key.properties")
 if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(FileInputStream(keystorePropertiesFile))
 }
+val isLocalDevBuild =
+    (project.findProperty("nativeTavernLocalDevBuild") as String?) == "true"
 
 android {
     namespace = "com.miaomiaoxworld.nativetavern"
@@ -210,14 +241,19 @@ android {
 
     buildTypes {
         release {
-            // build_android.sh signing template v2: android/key.properties is
-            // absent only when ANDROID_DEBUG_SIGNING=true; the script otherwise
-            // requires config/key.properties and copies it here.
-            signingConfig = if (keystorePropertiesFile.exists()) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            // build_android.sh signing template v3 (S30):
+            // Never fall back to ~/.android/debug.keystore for release builds.
+            // Local dev builds use a dedicated local keystore AND ".dev"
+            // applicationIdSuffix so they cannot install over production.
+            if (isLocalDevBuild) {
+                applicationIdSuffix = ".dev"
             }
+            if (!keystorePropertiesFile.exists()) {
+                throw GradleException(
+                    "Missing android/key.properties. Release builds must never fall back to ~/.android/debug.keystore (S30)."
+                )
+            }
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 }
@@ -238,17 +274,21 @@ GRADLE_KTS_CONTENT
 elif [ -f "$BUILD_GRADLE" ]; then
     echo "Configuring signing for build.gradle (Groovy DSL)..."
     # Legacy Groovy DSL support
-    if ! grep -q "def keystoreProperties" "$BUILD_GRADLE"; then
+    if ! grep -q "build_android.sh signing template v3" "$BUILD_GRADLE"; then
         echo "Adding signing configuration to build.gradle..."
 
-        # Add keystore properties loading at the top (after plugins block)
-        perl -i -pe 's|(plugins \{[^}]*\})|$1\n\ndef keystoreProperties = new Properties()\ndef keystorePropertiesFile = rootProject.file('\''key.properties'\'')\nif (keystorePropertiesFile.exists()) {\n    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))\n}|' "$BUILD_GRADLE"
+        # Add keystore properties loading and local-dev flag at the top (after plugins block)
+        if ! grep -q "def keystoreProperties" "$BUILD_GRADLE"; then
+            perl -i -pe 's|(plugins \{[^}]*\})|$1\n\ndef keystoreProperties = new Properties()\ndef keystorePropertiesFile = rootProject.file('\''key.properties'\'')\nif (keystorePropertiesFile.exists()) {\n    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))\n}\ndef isLocalDevBuild = project.findProperty('\''nativeTavernLocalDevBuild'\'')?.toString() == '\''true'\''|' "$BUILD_GRADLE"
+        fi
 
         # Add signingConfigs block before buildTypes
-        perl -i -pe 's|(buildTypes \{)|signingConfigs {\n        release {\n            keyAlias keystoreProperties['\''keyAlias'\'']\n            keyPassword keystoreProperties['\''keyPassword'\'']\n            storeFile keystoreProperties['\''storeFile'\''] ? file(keystoreProperties['\''storeFile'\'']) : null\n            storePassword keystoreProperties['\''storePassword'\'']\n        }\n    }\n\n    $1|' "$BUILD_GRADLE"
+        if ! grep -q "signingConfigs \{" "$BUILD_GRADLE"; then
+            perl -i -pe 's|(buildTypes \{)|signingConfigs {\n        release {\n            keyAlias keystoreProperties['\''keyAlias'\'']\n            keyPassword keystoreProperties['\''keyPassword'\'']\n            storeFile keystoreProperties['\''storeFile'\''] ? file(keystoreProperties['\''storeFile'\'']) : null\n            storePassword keystoreProperties['\''storePassword'\'']\n        }\n    }\n\n    $1|' "$BUILD_GRADLE"
+        fi
 
-        # Update release buildType to use signingConfig
-        perl -i -pe 's|(release \{[^}]*signingConfig) signingConfigs\.debug|$1 signingConfigs.release|' "$BUILD_GRADLE"
+        # Update release buildType to isolate local dev builds and never fall back to debug keystore (S30)
+        perl -0777 -i -pe 's|release\s*\{[^}]*\}|release {\n            // build_android.sh signing template v3 (S30)\n            if (isLocalDevBuild) {\n                applicationIdSuffix ".dev"\n            }\n            if (!keystorePropertiesFile.exists()) {\n                throw new GradleException("Missing android/key.properties. Release builds must never fall back to ~/.android/debug.keystore (S30).")\n            }\n            signingConfig signingConfigs.release\n        }|s' "$BUILD_GRADLE"
 
         echo "Signing configuration added to build.gradle"
     else
@@ -260,6 +300,16 @@ fi
 
 echo "=== Configuring Gradle properties ==="
 GRADLE_PROPERTIES="android/gradle.properties"
+touch "$GRADLE_PROPERTIES"
+LOCAL_DEV_PROP_VALUE="false"
+if [ "$ANDROID_DEBUG_SIGNING" = true ]; then
+    LOCAL_DEV_PROP_VALUE="true"
+fi
+if grep -q '^nativeTavernLocalDevBuild=' "$GRADLE_PROPERTIES"; then
+    perl -i -pe "s|^nativeTavernLocalDevBuild=.*|nativeTavernLocalDevBuild=$LOCAL_DEV_PROP_VALUE|" "$GRADLE_PROPERTIES"
+else
+    printf '\n# Managed by build_android.sh (S30): isolates local dev builds under applicationIdSuffix ".dev"\nnativeTavernLocalDevBuild=%s\n' "$LOCAL_DEV_PROP_VALUE" >> "$GRADLE_PROPERTIES"
+fi
 AGP_MAJOR=$(grep -hoE 'com\.android\.application"?\)?[[:space:]]+version[[:space:]]+"[0-9]+' \
     android/settings.gradle.kts android/settings.gradle 2>/dev/null | grep -oE '[0-9]+$' | head -1 || true)
 if [ -n "$AGP_MAJOR" ] && [ "$AGP_MAJOR" -ge 9 ]; then
@@ -457,7 +507,10 @@ if true; then
 package com.miaomiaoxworld.nativetavern
 
 import android.content.Context
+import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.speech.SpeechRecognizer
 import android.telephony.TelephonyManager
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
@@ -500,6 +553,17 @@ class MainActivity : FlutterActivity() {
                         }
                         result.success(true)
                     }
+                }
+                "elapsedRealtimeMs" -> {
+                    result.success(SystemClock.elapsedRealtime())
+                }
+                "isOnDeviceSpeechRecognitionAvailable" -> {
+                    // On-device-only STT: the speech_to_text plugin silently falls
+                    // back to the default (possibly cloud) recognizer when this is
+                    // false, so Dart refuses system STT unless it is true.
+                    val available = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        SpeechRecognizer.isOnDeviceRecognitionAvailable(applicationContext)
+                    result.success(available)
                 }
                 else -> {
                     result.notImplemented()
@@ -558,11 +622,11 @@ echo "APK saved to $FINAL_APK"
 if [ "$ANDROID_DEBUG_SIGNING" = true ]; then
     echo ""
     echo "=============================================="
-    echo "Debug-signed Build Complete! (local testing only)"
+    echo "Isolated Local-Dev Build Complete! (.dev suffix, local testing only)"
     echo "=============================================="
-    echo "APK (debug-signed, do not distribute): $FINAL_APK"
+    echo "APK (local-dev signed, applicationIdSuffix=.dev, do not distribute): $FINAL_APK"
     echo "APK SHA-256: $(sha256_file "$FINAL_APK")"
-    echo "AAB skipped: Google Play rejects debug-signed bundles"
+    echo "AAB skipped: local-dev builds are not for Google Play"
     echo "=============================================="
     exit 0
 fi

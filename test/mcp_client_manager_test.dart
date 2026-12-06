@@ -321,6 +321,58 @@ void main() {
       );
     });
 
+    test('refuses persistent always-allow for a high-risk tool', () async {
+      final session =
+          _FakeProtocolSession(tools: [_unsafeTool('one', 'publish')]);
+      factory.sessions.add(session);
+      await manager.upsertServer(_config('one'));
+      await manager.setEnabled(true);
+      await manager.connect('one');
+      final call = ToolCall.ready(
+        id: 'call-unsafe',
+        name: session.tools.single.qualifiedName,
+        arguments: const {},
+        rawArguments: '{}',
+      );
+
+      expect(manager.canAlwaysAllowTool(session.tools.single), isFalse);
+      await expectLater(
+        manager.setToolPermission(
+          'one',
+          'publish',
+          McpToolPermission.alwaysAllow,
+        ),
+        throwsA(isA<McpException>()),
+      );
+      expect(
+        manager.permissionFor('one', 'publish'),
+        McpToolPermission.askEveryTime,
+      );
+
+      // An "Always allow" answer only grants this one call.
+      var result = await manager.executeTool(
+        serverId: 'one',
+        call: call,
+        invocationContext: _context(),
+        requestApproval: (_) async => McpApprovalDecision.alwaysAllow,
+      );
+      expect(result.status, ToolResultStatus.succeeded);
+      expect(session.callCount, 1);
+      expect(
+        manager.permissionFor('one', 'publish'),
+        McpToolPermission.askEveryTime,
+      );
+
+      // The next call without an approver is denied again.
+      result = await manager.executeTool(
+        serverId: 'one',
+        call: call,
+        invocationContext: _context(),
+      );
+      expect(result.status, ToolResultStatus.failed);
+      expect(session.callCount, 1);
+    });
+
     test('propagates cancellation into an in-flight remote tool call',
         () async {
       final session = _FakeProtocolSession(
@@ -389,11 +441,27 @@ McpServerConfig _config(String id) => McpServerConfig(
       enabled: true,
     );
 
+/// Safe tool: read-only, non-destructive, closed-world. Eligible for
+/// persistent always-allow.
 McpToolDescriptor _tool(String serverId, String name) => McpToolDescriptor(
       serverId: serverId,
       name: name,
       title: name,
       description: 'Test tool',
+      inputSchema: const {'type': 'object'},
+      accessLevel: ToolAccessLevel.readOnly,
+      destructiveHint: false,
+      openWorldHint: false,
+    );
+
+/// High-risk tool: side effects, destructive, open-world. Persistent
+/// always-allow must be refused (S22).
+McpToolDescriptor _unsafeTool(String serverId, String name) =>
+    McpToolDescriptor(
+      serverId: serverId,
+      name: name,
+      title: name,
+      description: 'Unsafe test tool',
       inputSchema: const {'type': 'object'},
       accessLevel: ToolAccessLevel.externalSideEffect,
       destructiveHint: true,

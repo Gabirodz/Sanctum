@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -16,6 +17,8 @@ import 'package:native_tavern/data/models/live2d.dart';
 import 'package:native_tavern/data/models/rpg/rpg.dart';
 import 'package:native_tavern/core/flags/rpg_product_ui.dart';
 import 'package:native_tavern/core/utils/share_utils.dart';
+import 'package:native_tavern/core/security/vault_service.dart'
+    show InvalidVaultPassphraseException;
 import 'package:native_tavern/domain/services/chat_export_service.dart';
 import 'package:native_tavern/domain/services/llm_service.dart';
 import 'package:native_tavern/domain/services/markdown_hotkey_service.dart';
@@ -63,6 +66,7 @@ import 'package:native_tavern/presentation/widgets/chat/tts_playback_controls.da
 import 'package:native_tavern/presentation/widgets/chat/tool_activity_panel.dart';
 import 'package:native_tavern/presentation/widgets/chat/sprite_display.dart';
 import 'package:native_tavern/presentation/widgets/chat/venice_security_inspector_sheet.dart';
+import 'package:native_tavern/presentation/widgets/common/export_passphrase_dialogs.dart';
 import 'package:native_tavern/presentation/widgets/live2d/live2d_character_view.dart';
 import 'package:native_tavern/presentation/widgets/live2d/live2d_stage_gestures.dart';
 import 'package:native_tavern/presentation/widgets/rpg/rpg_game_panel.dart';
@@ -1313,8 +1317,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 4),
             child: Center(
               child: VeniceSecurityBadge(
-                isE2eeModelHint: llmConfig.veniceE2eeEnabled &&
-                    llmConfig.model.toLowerCase().contains('e2ee'),
+                // The Venice provider is E2EE-only.
+                isE2eeModelHint: true,
                 onTap: () => VeniceSecurityInspectorSheet.show(context),
               ),
             ),
@@ -1783,11 +1787,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   void _handleLive2DBackgroundTap(Offset position) {
     unawaited(
       _live2DController.handleTapAt(position).then((played) {
-        debugPrint(
-          '[Live2D] Chat tap at $position: '
-          'attached=${_live2DController.isAttached}, '
-          'ready=${_live2DController.isReady}, played=$played',
-        );
+        if (kDebugMode) {
+          debugPrint(
+            '[Live2D] Chat tap at $position: '
+            'attached=${_live2DController.isAttached}, '
+            'ready=${_live2DController.isReady}, played=$played',
+          );
+        }
       }),
     );
   }
@@ -2218,7 +2224,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           ),
         );
       } catch (e) {
-        debugPrint('Failed to save generated image: $e');
+        if (kDebugMode) {
+          debugPrint('Failed to save generated image: $e');
+        }
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(
@@ -2760,11 +2768,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
 
   /// Show attachment options (camera or gallery/files)
   void _showAttachmentOptions() {
-    debugPrint('📎 _showAttachmentOptions called, isDesktop: $_isDesktop');
+    if (kDebugMode) {
+      debugPrint('📎 _showAttachmentOptions called, isDesktop: $_isDesktop');
+    }
 
     // On desktop, directly open file picker
     if (_isDesktop) {
-      debugPrint('📎 Opening file picker for desktop...');
+      if (kDebugMode) {
+        debugPrint('📎 Opening file picker for desktop...');
+      }
       _pickImageFromFiles();
       return;
     }
@@ -2823,32 +2835,37 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   /// Pick image from files using FilePicker (for desktop)
   Future<void> _pickImageFromFiles() async {
     final l10n = AppLocalizations.of(context);
-    debugPrint('📎 _pickImageFromFiles called');
+    if (kDebugMode) {
+      debugPrint('📎 _pickImageFromFiles called');
+    }
     try {
-      debugPrint('📎 Calling FilePicker.platform.pickFiles...');
+      if (kDebugMode) {
+        debugPrint('📎 Calling FilePicker.platform.pickFiles...');
+      }
       final result = await FilePicker.platform.pickFiles(
         type: FileType.image,
         allowMultiple: true,
         dialogTitle: l10n.selectImages,
       );
 
-      debugPrint('📎 FilePicker result: $result');
-
       if (result != null && result.files.isNotEmpty) {
-        debugPrint('📎 Got ${result.files.length} files');
+        if (kDebugMode) {
+          debugPrint('📎 Selected ${result.files.length} image file(s)');
+        }
         for (final file in result.files) {
-          debugPrint('📎 File: ${file.name}, path: ${file.path}');
           if (file.path != null) {
             await _addAttachmentFromPath(file.path!);
           }
         }
-      } else {
-        debugPrint('📎 No files selected or result is null');
+      } else if (kDebugMode) {
+        debugPrint('📎 No files selected');
       }
     } catch (e, stackTrace) {
       final l10n = AppLocalizations.of(context);
-      debugPrint('📎 FilePicker error: $e');
-      debugPrint('📎 Stack trace: $stackTrace');
+      if (kDebugMode) {
+        debugPrint('📎 FilePicker error: $e');
+        debugPrint('📎 Stack trace: $stackTrace');
+      }
       _showSnackBar(l10n.failedToPickImage(e.toString()));
     }
   }
@@ -3024,6 +3041,25 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
               style: TextStyle(color: AppTheme.textSecondary),
             ),
             const SizedBox(height: 16),
+            Row(
+              key: const Key('plaintext-chat-export-warning'),
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Icon(
+                  Icons.warning_amber_rounded,
+                  size: 18,
+                  color: Colors.orange,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    l10n.plaintextChatExportWarning,
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
             Text(l10n.chooseExportFormat),
           ],
         ),
@@ -3039,12 +3075,21 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             },
             child: Text(l10n.json),
           ),
-          ElevatedButton(
+          TextButton(
             onPressed: () async {
               Navigator.pop(dialogContext);
               await _exportChat(useJsonl: true);
             },
             child: Text(l10n.jsonlStFormat),
+          ),
+          ElevatedButton.icon(
+            key: const Key('encrypted-chat-export-button'),
+            onPressed: () async {
+              Navigator.pop(dialogContext);
+              await _exportChatEncrypted();
+            },
+            icon: const Icon(Icons.lock_outline),
+            label: Text(l10n.encryptedExport),
           ),
         ],
       ),
@@ -3075,6 +3120,52 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     }
   }
 
+  Future<void> _exportChatEncrypted() async {
+    final l10n = AppLocalizations.of(context);
+    final chatState = ref.read(activeChatProvider);
+    if (chatState.chat == null || chatState.character == null) return;
+
+    final passphrase = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => ExportPassphraseCreateDialog(
+        title: l10n.encryptChatExportTitle,
+        description: l10n.encryptChatExportDescription,
+        confirmLabel: l10n.exportChat,
+      ),
+    );
+    if (passphrase == null || passphrase.isEmpty || !mounted) return;
+
+    final exportService = ref.read(chatExportServiceProvider);
+    final userName =
+        ref.read(activePersonaProvider).valueOrNull?.name ?? l10n.user;
+
+    try {
+      await exportService.exportAndShareEncrypted(
+        chatState.chat!,
+        chatState.messages,
+        chatState.character!,
+        passphrase: passphrase,
+        userName: userName,
+        sharePositionOrigin: sharePositionOrigin(context),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      _showSnackBar(AppLocalizations.of(context).exportFailed(e.toString()));
+    }
+  }
+
+  Future<String?> _requestImportPassphrase() {
+    final l10n = AppLocalizations.of(context);
+    return showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => ImportPassphraseDialog(
+        title: l10n.decryptChatImportTitle,
+      ),
+    );
+  }
+
   void _showImportDialog() {
     final l10n = AppLocalizations.of(context);
     showDialog(
@@ -3100,6 +3191,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             const SizedBox(height: 8),
             Text('• ${l10n.jsonlSillyTavernFormat}'),
             Text('• ${l10n.jsonNativeTavernFormat}'),
+            Text('• ${l10n.encryptedChatFormat}'),
             const SizedBox(height: 16),
             Text(
               l10n.importNote,
@@ -3130,7 +3222,20 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final exportService = ref.read(chatExportServiceProvider);
 
     try {
-      final result = await exportService.importFromFile();
+      ChatImportResult? picked;
+      try {
+        picked = await exportService.importFromFile(
+          requestPassphrase: _requestImportPassphrase,
+        );
+      } on InvalidVaultPassphraseException {
+        _showSnackBar(l10n.encryptedChatImportFailed);
+        return;
+      } on FormatException {
+        // Damaged or unsupported envelope: never echo decrypt details.
+        _showSnackBar(l10n.encryptedChatImportFailed);
+        return;
+      }
+      final result = picked;
       if (result == null) {
         _showSnackBar(l10n.noFileSelected);
         return;

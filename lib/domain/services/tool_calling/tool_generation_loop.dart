@@ -39,6 +39,8 @@ final class ToolGenerationLoop {
 
   Future<ToolGenerationResult?> run({
     required String chatId,
+    String? characterId,
+    Set<String>? allowedWorldInfoIds,
     required List<Map<String, dynamic>> messages,
     required LLMConfig config,
     required ToolCallingSettings settings,
@@ -156,6 +158,8 @@ final class ToolGenerationLoop {
             final result = await _withinDeadline(
               _execute(
                 chatId: chatId,
+                characterId: characterId,
+                allowedWorldInfoIds: allowedWorldInfoIds,
                 call: call,
                 catalog: catalog,
                 capabilities: capabilities,
@@ -305,6 +309,8 @@ final class ToolGenerationLoop {
 
   Future<ToolResultMessage> _execute({
     required String chatId,
+    String? characterId,
+    Set<String>? allowedWorldInfoIds,
     required ToolCall call,
     required _ToolCatalog catalog,
     required ToolCapabilitySnapshot capabilities,
@@ -352,6 +358,9 @@ final class ToolGenerationLoop {
         invocationContext: ToolInvocationContext(
           maxDepth: maxDepth,
           cancellationToken: cancellationToken,
+          currentChatId: chatId,
+          currentCharacterId: characterId,
+          allowedWorldInfoIds: allowedWorldInfoIds,
         ),
         requestApproval: requestBuiltInApproval == null
             ? null
@@ -419,6 +428,9 @@ final class ToolGenerationLoop {
         invocationContext: ToolInvocationContext(
           maxDepth: maxDepth,
           cancellationToken: cancellationToken,
+          currentChatId: chatId,
+          currentCharacterId: characterId,
+          allowedWorldInfoIds: allowedWorldInfoIds,
         ),
         requestApproval: requestMcpApproval == null
             ? null

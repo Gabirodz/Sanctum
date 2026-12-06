@@ -445,7 +445,7 @@ class TTSService with WidgetsBindingObserver {
         const NoopExternalCallAuditRepository(),
     AiDataSharingConsentRepository consentRepository =
         const AllowAllAiDataSharingConsentRepository(),
-  })  : _dio = dio ?? Dio(),
+  })  : _dio = dio ?? Dio(BaseOptions(followRedirects: false)),
         _systemTts = systemTts ?? FlutterSystemTTSBackend(),
         _audioPlayer = audioPlayer ?? AudioPlayer() {
     _dio.interceptors.add(
@@ -1254,15 +1254,37 @@ class TTSService with WidgetsBindingObserver {
     return response.data != null ? Uint8List.fromList(response.data!) : null;
   }
 
+  static final RegExp _azureRegionPattern = RegExp(r'^[a-z0-9-]+$');
+
+  /// Validates and normalizes an Azure Speech [rawRegion] identifier against
+  /// `^[a-z0-9-]+$` before interpolating it into the Azure TTS host (S3).
+  ///
+  /// Defaults to `'eastus'` only when [rawRegion] is `null`. Throws
+  /// [FormatException] for empty or malformed values.
+  static String validateAzureRegion(String? rawRegion) {
+    if (rawRegion == null) return 'eastus';
+    final normalized = rawRegion.trim().toLowerCase();
+    if (normalized.isEmpty ||
+        normalized.length > 63 ||
+        normalized.startsWith('-') ||
+        normalized.endsWith('-') ||
+        !_azureRegionPattern.hasMatch(normalized)) {
+      throw const FormatException(
+        r'Invalid Azure Speech region: must match ^[a-z0-9-]+$',
+      );
+    }
+    return normalized;
+  }
+
   Future<Uint8List?> _synthesizeAzure(
     String text,
     String? voiceId,
     CancelToken cancelToken,
   ) async {
-    final region = _settings.providerOptions['region'] ?? 'eastus';
+    final region = validateAzureRegion(_settings.providerOptions['region']);
     final endpoint =
         _remoteEndpoint('https://$region.tts.speech.microsoft.com');
-    final voice = voiceId ?? 'en-US-JennyNeural';
+    final voice = _escapeXml(voiceId ?? 'en-US-JennyNeural');
     final ssml = '<speak version="1.0" xml:lang="en-US"><voice name="$voice">'
         '${_escapeXml(text)}</voice></speak>';
     final response = await _dio.post<List<int>>(
@@ -1383,12 +1405,14 @@ class TTSService with WidgetsBindingObserver {
       TTSProvider.system => true,
       TTSProvider.elevenlabs => apiKeyConfigured &&
           _validHttpEndpoint(_remoteEndpoint('https://api.elevenlabs.io')),
-      TTSProvider.azure => apiKeyConfigured &&
-          _validHttpEndpoint(
-            _remoteEndpoint(
-              'https://${_settings.providerOptions['region'] ?? 'eastus'}.tts.speech.microsoft.com',
-            ),
-          ),
+      TTSProvider.azure => () {
+            final region =
+                validateAzureRegion(_settings.providerOptions['region']);
+            return apiKeyConfigured &&
+                _validHttpEndpoint(
+                  _remoteEndpoint('https://$region.tts.speech.microsoft.com'),
+                );
+          }(),
       TTSProvider.volcengine => apiKeyConfigured &&
           _settings.providerOptions['appId']?.trim().isNotEmpty == true &&
           _validHttpEndpoint(

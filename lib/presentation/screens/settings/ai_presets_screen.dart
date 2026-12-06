@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:native_tavern/core/utils/share_utils.dart';
 import '../../../data/models/ai_preset.dart';
+import '../../../domain/services/llm_service.dart';
 import '../../../l10n/generated/app_localizations.dart';
 import '../../providers/ai_preset_providers.dart';
 import '../../theme/app_theme.dart';
@@ -125,13 +126,209 @@ class AIPresetsScreen extends ConsumerWidget {
     );
   }
 
+  String _providerDisplayName(LLMProvider provider) {
+    return switch (provider) {
+      LLMProvider.venice => 'Venice AI (E2EE)',
+      LLMProvider.openai => 'OpenAI',
+      LLMProvider.claude => 'Anthropic Claude',
+      LLMProvider.gemini => 'Google Gemini',
+      LLMProvider.openRouter => 'OpenRouter',
+      LLMProvider.openAICompatible => 'OpenAI Compatible',
+      LLMProvider.deepSeek => 'DeepSeek',
+      LLMProvider.qwen => 'Qwen',
+      LLMProvider.ollama => 'Ollama',
+      LLMProvider.koboldCpp => 'KoboldCpp',
+      LLMProvider.siliconFlow => 'SiliconFlow',
+      LLMProvider.moonshot => 'Moonshot',
+      LLMProvider.zai => 'Z.AI',
+      LLMProvider.miniMax => 'MiniMax',
+    };
+  }
+
+  /// Prompts the user before applying a preset that switches the active LLM
+  /// provider (S28). Returns:
+  /// - `true` to allow switching provider,
+  /// - `false` to apply the preset while keeping the current provider,
+  /// - `null` to cancel applying the preset.
+  Future<bool?> _confirmProviderSwitch(
+    BuildContext context,
+    AIPreset preset,
+    PresetProviderSwitchInfo? switchInfo,
+  ) async {
+    if (switchInfo == null) return true;
+
+    final currentName = _providerDisplayName(switchInfo.currentProvider);
+    final targetName = _providerDisplayName(switchInfo.targetProvider);
+
+    final decision = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Confirm Provider Switch'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Preset "${preset.name}" wants to switch your active AI provider:',
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'Current provider: $currentName',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Target provider: $targetName',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              if (switchInfo.switchesAwayFromVenice) ...[
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: Colors.orange.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: Colors.orange),
+                  ),
+                  child: const Text(
+                    'Warning: Switching away from Venice AI disables Venice '
+                    'end-to-end encryption (E2EE). Future messages will be sent '
+                    'to the target provider instead.',
+                    style: TextStyle(fontSize: 12, color: Colors.orange),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, 'cancel'),
+            child: Text(AppLocalizations.of(dialogContext).cancel),
+          ),
+          OutlinedButton(
+            onPressed: () => Navigator.pop(dialogContext, 'keep'),
+            child: const Text('Keep Current Provider'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, 'switch'),
+            child: const Text('Switch Provider'),
+          ),
+        ],
+      ),
+    );
+
+    if (decision == null || decision == 'cancel') return null;
+    return decision == 'switch';
+  }
+
+  Future<Set<String>?> _confirmEndpointChanges(
+    BuildContext context,
+    AIPreset preset,
+    PresetEndpointInspection inspection,
+  ) async {
+    if (!inspection.hasPendingHttpsChanges) {
+      return const <String>{};
+    }
+
+    final decision = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Confirm Endpoint Changes'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Preset "${preset.name}" requests changing API endpoints to the following HTTPS hosts:',
+              ),
+              const SizedBox(height: 12),
+              ...inspection.pendingHttpsChanges.entries.map((entry) {
+                final uri = Uri.tryParse(entry.value);
+                final host = uri?.host ?? entry.value;
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${entry.key}: $host',
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                      Text(
+                        entry.value,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AppTheme.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }),
+              const SizedBox(height: 8),
+              const Text(
+                'For your security, any existing API key for a changed endpoint '
+                'will be cleared instead of sent to the new host.',
+                style: TextStyle(fontSize: 12, color: Colors.orange),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, 'cancel'),
+            child: Text(AppLocalizations.of(dialogContext).cancel),
+          ),
+          OutlinedButton(
+            onPressed: () => Navigator.pop(dialogContext, 'keep'),
+            child: const Text('Keep Current Endpoints'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, 'allow'),
+            child: const Text('Apply Endpoint Changes'),
+          ),
+        ],
+      ),
+    );
+
+    if (decision == null || decision == 'cancel') return null;
+    if (decision == 'allow') {
+      return inspection.pendingHttpsChanges.keys.toSet();
+    }
+    return const <String>{};
+  }
+
   Future<void> _applyPreset(BuildContext context, WidgetRef ref, AIPreset preset) async {
     final l10n = AppLocalizations.of(context);
     try {
-      await ref.read(aiPresetManagerProvider).applyPreset(preset);
+      final manager = ref.read(aiPresetManagerProvider);
+      final providerSwitch = manager.inspectProviderSwitch(preset);
+      final allowProviderSwitch =
+          await _confirmProviderSwitch(context, preset, providerSwitch);
+      if (allowProviderSwitch == null || !context.mounted) return;
+
+      final inspection = await manager.inspectEndpointChanges(preset);
+      if (!context.mounted) return;
+      final approvedProviders =
+          await _confirmEndpointChanges(context, preset, inspection);
+      if (approvedProviders == null) return;
+
+      await manager.applyPreset(
+        preset,
+        approvedApiUrlProviders: approvedProviders,
+        allowProviderSwitch: allowProviderSwitch,
+      );
       if (context.mounted) {
+        final note = inspection.hasRejectedInsecureUrls
+            ? ' (non-HTTPS endpoints were ignored)'
+            : '';
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(l10n.appliedPreset(preset.name))),
+          SnackBar(content: Text('${l10n.appliedPreset(preset.name)}$note')),
         );
       }
     } catch (e) {
@@ -176,13 +373,39 @@ class AIPresetsScreen extends ConsumerWidget {
         json['preset_name'] = file.name.replaceAll('.json', '');
       }
 
-      // Import using unified format handler
+      // Import using unified format handler (always strips secrets).
       final preset = await ref.read(aiCustomPresetsProvider.notifier).importPreset(json);
-      await ref.read(aiPresetManagerProvider).applyPreset(preset);
+      final manager = ref.read(aiPresetManagerProvider);
+      if (!context.mounted) return;
+      final providerSwitch = manager.inspectProviderSwitch(preset);
+      final allowProviderSwitch =
+          await _confirmProviderSwitch(context, preset, providerSwitch);
+      if (!context.mounted) return;
+      final inspection = await manager.inspectEndpointChanges(preset);
+      if (!context.mounted) return;
+      var applied = false;
+      if (allowProviderSwitch != null) {
+        final approvedProviders =
+            await _confirmEndpointChanges(context, preset, inspection);
+        if (approvedProviders != null) {
+          await manager.applyPreset(
+            preset,
+            approvedApiUrlProviders: approvedProviders,
+            allowProviderSwitch: allowProviderSwitch,
+          );
+          applied = true;
+        }
+      }
 
       if (context.mounted) {
+        final note = inspection.hasRejectedInsecureUrls
+            ? ' (non-HTTPS endpoints were ignored)'
+            : '';
+        final message = applied
+            ? '${l10n.importedAndApplied(preset.name)}$note'
+            : 'Imported "${preset.name}" (not applied).';
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(l10n.importedAndApplied(preset.name))),
+          SnackBar(content: Text(message)),
         );
       }
     } catch (e) {
@@ -226,17 +449,18 @@ class AIPresetsScreen extends ConsumerWidget {
     if (name == null || name.isEmpty || !context.mounted) return;
     final shareOrigin = sharePositionOrigin(context);
 
+    File? tempFile;
     try {
       final json = await ref.read(aiPresetManagerProvider).exportCurrentSettings(name);
       final jsonString = const JsonEncoder.withIndent('  ').convert(json);
 
       final tempDir = await getTemporaryDirectory();
       final fileName = '${name.replaceAll(RegExp(r'[^\w\s-]'), '_')}.json';
-      final file = File('${tempDir.path}/$fileName');
-      await file.writeAsString(jsonString);
+      tempFile = File('${tempDir.path}/$fileName');
+      await tempFile.writeAsString(jsonString);
 
       await SharePlus.instance.share(ShareParams(
-        files: [XFile(file.path)],
+        files: [XFile(tempFile.path)],
         subject: 'NativeTavern AI Preset: $name',
         sharePositionOrigin: shareOrigin,
       ));
@@ -245,6 +469,12 @@ class AIPresetsScreen extends ConsumerWidget {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(l10n.exportFailed(e.toString()))),
         );
+      }
+    } finally {
+      if (tempFile != null && await tempFile.exists()) {
+        try {
+          await tempFile.delete();
+        } catch (_) {}
       }
     }
   }
@@ -330,17 +560,18 @@ class AIPresetsScreen extends ConsumerWidget {
 
   Future<void> _exportPreset(BuildContext context, AIPreset preset) async {
     final shareOrigin = sharePositionOrigin(context);
+    File? tempFile;
     try {
       final json = preset.toExportJson();
       final jsonString = const JsonEncoder.withIndent('  ').convert(json);
 
       final tempDir = await getTemporaryDirectory();
       final fileName = '${preset.name.replaceAll(RegExp(r'[^\w\s-]'), '_')}.json';
-      final file = File('${tempDir.path}/$fileName');
-      await file.writeAsString(jsonString);
+      tempFile = File('${tempDir.path}/$fileName');
+      await tempFile.writeAsString(jsonString);
 
       await SharePlus.instance.share(ShareParams(
-        files: [XFile(file.path)],
+        files: [XFile(tempFile.path)],
         subject: 'NativeTavern AI Preset: ${preset.name}',
         sharePositionOrigin: shareOrigin,
       ));
@@ -350,6 +581,12 @@ class AIPresetsScreen extends ConsumerWidget {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(l10n.exportFailed(e.toString()))),
         );
+      }
+    } finally {
+      if (tempFile != null && await tempFile.exists()) {
+        try {
+          await tempFile.delete();
+        } catch (_) {}
       }
     }
   }

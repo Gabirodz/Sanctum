@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:archive/archive.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -11,7 +10,7 @@ import 'package:native_tavern/core/security/vault_key_derivation.dart';
 import 'package:native_tavern/core/security/vault_metadata.dart';
 import 'package:native_tavern/core/security/vault_service.dart';
 import 'package:native_tavern/data/database/database.dart';
-import 'package:native_tavern/domain/services/sqlite_backup_service.dart';
+import 'package:native_tavern/domain/services/external_call_audit_service.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -58,7 +57,7 @@ void main() {
     late _FakeSqlCipherEngine fakeCipher;
     late VaultService vaultService;
 
-    const testIterations = 1000;
+    const testIterations = VaultMetadata.minIterations;
 
     setUp(() async {
       tempDir = await Directory.systemTemp.createTemp('vault_service_test_');
@@ -70,6 +69,13 @@ void main() {
         databaseOpener: fakeCipher.open,
         databaseRekeyer: (db, newKeyHex) =>
             fakeCipher.rekey(vaultService.vaultFile, db, newKeyHex),
+        plaintextDatabaseMigrator: ({
+          required sourcePlaintextFile,
+          required destinationVaultFile,
+          required rawKeyHex,
+        }) async {
+          return const <String, int>{};
+        },
         prefs: prefs,
         kdfIterations: testIterations,
       );
@@ -284,6 +290,279 @@ void main() {
       final unlockedWithNew =
           await vaultService.unlockVault('BrandNewPass!5678');
       await unlockedWithNew.close();
+    });
+
+    test('R6: migrates legacy plaintext database, verifies row counts, and preserves plaintext DB on failure',
+        () async {
+      final legacyDbFile = vaultService.legacyPlaintextDbFile;
+      final legacyWal = File('${legacyDbFile.path}-wal');
+      final legacyShm = File('${legacyDbFile.path}-shm');
+      await legacyDbFile.writeAsString('legacy-plaintext-bytes');
+      await legacyWal.writeAsString('legacy-wal');
+      await legacyShm.writeAsString('legacy-shm');
+
+      // 1. If migration throws, plaintext DB MUST remain completely intact
+      // and no partial vault files may remain.
+      final failingMigratorService = VaultService(
+        tempDir.path,
+        databaseOpener: fakeCipher.open,
+        plaintextDatabaseMigrator: ({
+          required sourcePlaintextFile,
+          required destinationVaultFile,
+          required rawKeyHex,
+        }) async {
+          await destinationVaultFile.writeAsString('partial-vault');
+          throw const VaultMigrationException('Simulated sqlcipher_export failure');
+        },
+        prefs: prefs,
+        kdfIterations: testIterations,
+      );
+
+      await expectLater(
+        failingMigratorService.createVault('MigrateFailPass!123'),
+        throwsA(isA<VaultMigrationException>()),
+      );
+      expect(legacyDbFile.existsSync(), isTrue);
+      expect(await legacyDbFile.readAsString(), 'legacy-plaintext-bytes');
+      expect(legacyWal.existsSync(), isTrue);
+      expect(failingMigratorService.vaultFile.existsSync(), isFalse);
+      expect(failingMigratorService.vaultMetaFile.existsSync(), isFalse);
+
+      // 2. If row-count verification fails (migrated DB has fewer rows than source),
+      // throw VaultMigrationException and preserve legacy plaintext DB intact.
+      final mismatchService = VaultService(
+        tempDir.path,
+        databaseOpener: fakeCipher.open,
+        plaintextDatabaseMigrator: ({
+          required sourcePlaintextFile,
+          required destinationVaultFile,
+          required rawKeyHex,
+        }) async {
+          return const <String, int>{'characters': 5}; // fakeCipher DB has 0
+        },
+        prefs: prefs,
+        kdfIterations: testIterations,
+      );
+      await expectLater(
+        mismatchService.createVault('MigrateMismatch!123'),
+        throwsA(isA<VaultMigrationException>()),
+      );
+      expect(legacyDbFile.existsSync(), isTrue);
+      expect(mismatchService.vaultFile.existsSync(), isFalse);
+
+      // 3. When migration succeeds and per-table row counts match, vault opens
+      // and legacy database.sqlite/-wal/-shm are deleted.
+      final migratedBackingFile = File(p.join(tempDir.path, 'migrated_fixture.sqlite'));
+      final seedDb = AppDatabase.forTesting(NativeDatabase(migratedBackingFile));
+      await seedDb.into(seedDb.tags).insert(
+            TagsCompanion.insert(
+              id: 'tag-1',
+              name: 'Migrated Tag',
+              createdAt: DateTime.utc(2026, 12, 4),
+            ),
+          );
+      await seedDb.close();
+
+      final verifyingService = VaultService(
+        tempDir.path,
+        databaseOpener: (file, keyHex) {
+          file.parent.createSync(recursive: true);
+          if (!file.existsSync()) {
+            migratedBackingFile.copySync(file.path);
+          }
+          return AppDatabase.forTesting(NativeDatabase(file));
+        },
+        plaintextDatabaseMigrator: ({
+          required sourcePlaintextFile,
+          required destinationVaultFile,
+          required rawKeyHex,
+        }) async {
+          destinationVaultFile.parent.createSync(recursive: true);
+          migratedBackingFile.copySync(destinationVaultFile.path);
+          return const <String, int>{'tags': 1};
+        },
+        prefs: prefs,
+        kdfIterations: testIterations,
+      );
+      final opened = await verifyingService.createVault('MigrateGood!1234');
+      addTearDown(opened.close);
+      expect(legacyDbFile.existsSync(), isFalse);
+      expect(legacyWal.existsSync(), isFalse);
+      expect(legacyShm.existsSync(), isFalse);
+      expect(verifyingService.partialVaultFile.existsSync(), isFalse);
+      final rows = await opened.select(opened.tags).get();
+      expect(rows, hasLength(1));
+      expect(rows.single.name, 'Migrated Tag');
+    });
+
+    test('R7: reads device pepper back after creation and fails closed when keystore is empty or corrupt on Android',
+        () async {
+      // 1. Empty pepper store with requireDevicePepper=true fails creation.
+      final emptyPepperService = VaultService(
+        tempDir.path,
+        databaseOpener: fakeCipher.open,
+        devicePepperStore: _BrokenPepperStore(returnEmptyOnCreate: true),
+        requireDevicePepper: true,
+        prefs: prefs,
+        kdfIterations: testIterations,
+      );
+      await expectLater(
+        emptyPepperService.createVault('AndroidKeystore!123'),
+        throwsA(isA<VaultKeystoreUnavailableException>()),
+      );
+      expect(emptyPepperService.vaultFile.existsSync(), isFalse);
+
+      // 2. Read-back mismatch fails creation and cleans up pepper + vault.
+      final corruptReadbackStore =
+          _BrokenPepperStore(corruptReadBack: true);
+      final corruptReadbackService = VaultService(
+        tempDir.path,
+        databaseOpener: fakeCipher.open,
+        devicePepperStore: corruptReadbackStore,
+        requireDevicePepper: true,
+        prefs: prefs,
+        kdfIterations: testIterations,
+      );
+      await expectLater(
+        corruptReadbackService.createVault('AndroidKeystore!123'),
+        throwsA(isA<VaultKeystoreUnavailableException>()),
+      );
+      expect(corruptReadbackService.vaultFile.existsSync(), isFalse);
+      expect(corruptReadbackStore.deletedCalled, isTrue);
+    });
+
+    test('R16: clamps metadata iterations on read and auto-upgrades legacy vaults on unlock',
+        () async {
+      // 1. Metadata iterations below min or above max are rejected immediately.
+      for (final badIter in <int>[
+        0,
+        1,
+        VaultMetadata.minIterations - 1,
+        VaultMetadata.maxIterations + 1,
+        999999999,
+      ]) {
+        await vaultService.vaultMetaFile.writeAsString(
+          jsonEncode(<String, dynamic>{
+            'schemaVersion': 1,
+            'kdf': VaultMetadata.defaultKdf,
+            'iterations': badIter,
+            'saltHex': VaultKeyDerivation.bytesToHex(
+              Uint8List.fromList(List<int>.filled(32, 0x11)),
+            ),
+            'createdAt': '2026-12-04T00:00:00Z',
+            'updatedAt': '2026-12-04T00:00:00Z',
+            'keystoreBound': false,
+          }),
+        );
+        await expectLater(
+          VaultMetadata.readFromFile(vaultService.vaultMetaFile),
+          throwsA(isA<FormatException>()),
+          reason: 'iterations=$badIter must be rejected on read',
+        );
+      }
+      await vaultService.vaultMetaFile.delete();
+
+      // 2. Create legacy unbound vault at minIterations (100,000), then unlock
+      // with upgraded service (150,000 iterations + device pepper store).
+      final legacyCreated = await vaultService.createVault('UpgradeVault!1234');
+      await legacyCreated.close();
+
+      final metaBefore =
+          await VaultMetadata.readFromFile(vaultService.vaultMetaFile);
+      expect(metaBefore!.iterations, VaultMetadata.minIterations);
+      expect(metaBefore.keystoreBound, isFalse);
+
+      final pepperStore = MemoryVaultDevicePepperStore();
+      final upgradedIterations = VaultMetadata.minIterations + 50000;
+      final upgradedService = VaultService(
+        tempDir.path,
+        databaseOpener: fakeCipher.open,
+        databaseRekeyer: (db, newKeyHex) =>
+            fakeCipher.rekey(vaultService.vaultFile, db, newKeyHex),
+        devicePepperStore: pepperStore,
+        prefs: prefs,
+        kdfIterations: upgradedIterations,
+      );
+
+      final unlocked = await upgradedService.unlockVault('UpgradeVault!1234');
+      await unlocked.close();
+
+      final metaAfter =
+          await VaultMetadata.readFromFile(upgradedService.vaultMetaFile);
+      expect(metaAfter!.iterations, upgradedIterations);
+      expect(metaAfter.keystoreBound, isTrue);
+      expect(pepperStore.hasPepper, isTrue);
+      expect(fakeCipher.rekeyHistory, hasLength(1));
+
+      // Subsequent unlock succeeds with the upgraded metadata + pepper.
+      final reUnlocked = await upgradedService.unlockVault('UpgradeVault!1234');
+      await reUnlocked.close();
+    });
+
+    test('R17 & R18: wipeVault deletes full data directory, media, audit log, chat_images, and prefs; audit log rotates under cap',
+        () async {
+      final docsDir = await Directory.systemTemp.createTemp('vault_wipe_docs_');
+      addTearDown(() async {
+        if (docsDir.existsSync()) await docsDir.delete(recursive: true);
+      });
+      final nativeDataPath = p.join(docsDir.path, 'NativeTavern');
+      final service = VaultService(
+        nativeDataPath,
+        databaseOpener: fakeCipher.open,
+        prefs: prefs,
+        kdfIterations: testIterations,
+      );
+
+      final db = await service.createVault('FullWipePass!1234');
+      await db.close();
+
+      // Populate media, Live2D, MCP, chat_images, and audit log.
+      final avatarFile = File(p.join(nativeDataPath, 'avatars', 'a.png'));
+      final mcpFile = File(p.join(nativeDataPath, 'mcp', 'settings.json'));
+      final chatImgFile = File(p.join(docsDir.path, 'chat_images', 'c.png'));
+      await avatarFile.parent.create(recursive: true);
+      await mcpFile.parent.create(recursive: true);
+      await chatImgFile.parent.create(recursive: true);
+      await avatarFile.writeAsBytes(const <int>[1, 2, 3]);
+      await mcpFile.writeAsString('{"servers":[]}');
+      await chatImgFile.writeAsBytes(const <int>[4, 5, 6]);
+
+      // Verify R18 bounded rotation on FileExternalCallAuditRepository.
+      final auditRepo = FileExternalCallAuditRepository(
+        dataPath: nativeDataPath,
+        maxFileBytes: 1024,
+        maxEntries: 20,
+      );
+      for (var i = 0; i < 30; i++) {
+        await auditRepo.record(
+          ExternalCallAuditRecord.forRequest(
+            requestUri: Uri.parse('https://api.example.com/v1/item/$i'),
+            capabilityId: 'llm.chat',
+            dataTypes: const {ExternalDataType.prompt},
+            outcome: ExternalCallOutcome.succeeded,
+            costAttribution: ExternalCostAttribution.userServiceAccount,
+            statusCode: 200,
+          ),
+        );
+      }
+      final auditFile = File(p.join(nativeDataPath, 'audit', 'external_calls.jsonl'));
+      expect(auditFile.existsSync(), isTrue);
+      expect(await auditFile.length(), lessThanOrEqualTo(1024));
+      final recentAudit = await auditRepo.readRecent(limit: 50);
+      expect(recentAudit, isNotEmpty);
+
+      await prefs.setString('custom_user_pref', 'should-be-wiped');
+      await prefs.setBool(VaultService.flagSecurePrefsKey, true);
+
+      await service.wipeVault(prefs: prefs);
+
+      expect(service.vaultFile.existsSync(), isFalse);
+      expect(avatarFile.existsSync(), isFalse);
+      expect(mcpFile.existsSync(), isFalse);
+      expect(auditFile.existsSync(), isFalse);
+      expect(chatImgFile.existsSync(), isFalse);
+      expect(prefs.containsKey('custom_user_pref'), isFalse);
+      expect(prefs.getBool(VaultService.flagSecurePrefsKey), isTrue);
     });
 
     test('wipeVault removes all vault files, legacy files, and plaintext prefs', () async {
@@ -721,70 +1000,40 @@ void main() {
       );
     });
   });
+}
 
-  group('SqliteBackupService encrypted vault archives', () {
-    late Directory tempDir;
-    late Directory backupDir;
-    late SqliteBackupService service;
+class _BrokenPepperStore implements VaultDevicePepperStore {
+  final bool returnEmptyOnCreate;
+  final bool corruptReadBack;
+  bool deletedCalled = false;
+  Uint8List? _stored;
 
-    setUp(() async {
-      tempDir = await Directory.systemTemp.createTemp('sqlite_vault_backup_');
-      backupDir = Directory(p.join(tempDir.path, 'backups'));
-      service = SqliteBackupService.forTesting(
-        dataPath: p.join(tempDir.path, 'data'),
-        backupDir: backupDir.path,
-      );
-    });
-
-    tearDown(() async {
-      if (tempDir.existsSync()) {
-        await tempDir.delete(recursive: true);
-      }
-    });
-
-    test('backs up and restores vault.sqlite with vault_meta.json and encrypted metadata', () async {
-      final vaultFile = await service.getVaultDatabaseFile();
-      final metaFile = await service.getVaultMetadataFile();
-      await vaultFile.parent.create(recursive: true);
-      await vaultFile.writeAsBytes(utf8.encode('encrypted-vault-bytes-v1'));
-
-      final originalMeta = VaultMetadata.create(iterations: 1000);
-      await originalMeta.writeAtomically(metaFile);
-
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
-      final archiveFile = await service.createBackup(
-        customName: 'test_vault_backup',
-        database: db,
-      );
-      expect(archiveFile.existsSync(), isTrue);
-
-      // Inspect zip archive contents.
-      final archive = ZipDecoder().decodeBytes(await archiveFile.readAsBytes());
-      final fileNames = archive.map((f) => f.name).toSet();
-      expect(fileNames, contains('vault.sqlite'));
-      expect(fileNames, contains(VaultMetadata.defaultFileName));
-      expect(fileNames, contains('metadata.json'));
-
-      final metadataEntry = archive.firstWhere((f) => f.name == 'metadata.json');
-      final metadataMap = jsonDecode(
-        utf8.decode(metadataEntry.content as List<int>),
-      ) as Map<String, dynamic>;
-      expect(metadataMap['encrypted'], isTrue);
-
-      // Mutate live files, then restore from backup.
-      await vaultFile.writeAsBytes(utf8.encode('overwritten-bytes'));
-      await VaultMetadata.create(iterations: 2000).writeAtomically(metaFile);
-
-      await service.restoreBackup(backupFile: archiveFile);
-
-      expect(
-        utf8.decode(await vaultFile.readAsBytes()),
-        'encrypted-vault-bytes-v1',
-      );
-      final restoredMeta = await VaultMetadata.readFromFile(metaFile);
-      expect(restoredMeta, equals(originalMeta));
-    });
+  _BrokenPepperStore({
+    this.returnEmptyOnCreate = false,
+    this.corruptReadBack = false,
   });
+
+  @override
+  Future<Uint8List?> readPepper() async {
+    if (_stored == null) return null;
+    if (corruptReadBack) {
+      final mutated = Uint8List.fromList(_stored!);
+      mutated[0] ^= 0xff;
+      return mutated;
+    }
+    return Uint8List.fromList(_stored!);
+  }
+
+  @override
+  Future<Uint8List> getOrCreatePepper() async {
+    if (returnEmptyOnCreate) return Uint8List(0);
+    _stored = VaultKeyDerivation.generateSalt(32);
+    return Uint8List.fromList(_stored!);
+  }
+
+  @override
+  Future<void> deletePepper() async {
+    deletedCalled = true;
+    _stored = null;
+  }
 }

@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import '../../../core/security/endpoint_security_policy.dart';
+import '../../../core/security/venice_egress_guard.dart';
 import '../../../data/models/instruct_template.dart';
 import '../../../domain/models/venice_e2ee.dart';
 import '../../../domain/services/llm_service.dart';
@@ -540,9 +542,8 @@ class _ApiKeyTileState extends ConsumerState<_ApiKeyTile> {
   }
 }
 
-/// Returns `true` when [apiUrl] targets a non-localhost host over cleartext
-/// `http://`, where API keys and prompts are exposed in transit and blocked on
-/// Android outside localhost/private networks.
+/// Returns `true` when [apiUrl] targets a non-loopback host over cleartext
+/// `http://`, where API keys and prompts are exposed in transit (S5 / M5).
 bool isInsecureCleartextHttpApiUrl(String apiUrl) {
   final trimmed = apiUrl.trim();
   if (trimmed.isEmpty) return false;
@@ -550,9 +551,9 @@ bool isInsecureCleartextHttpApiUrl(String apiUrl) {
   if (uri == null || uri.scheme.toLowerCase() != 'http') {
     return false;
   }
-  final host = uri.host.toLowerCase();
+  final host = uri.host.trim().toLowerCase();
   if (host.isEmpty) return false;
-  return host != 'localhost' && host != '127.0.0.1' && host != '::1';
+  return !EndpointSecurityPolicy.isLoopbackHost(host);
 }
 
 class _CleartextHttpWarningCard extends StatelessWidget {
@@ -650,28 +651,34 @@ class _ApiUrlTile extends ConsumerWidget {
     );
   }
 
-  void _showApiUrlDialog(
-      BuildContext context, WidgetRef ref, LLMConfig config) {
+  Future<void> _showApiUrlDialog(
+      BuildContext context, WidgetRef ref, LLMConfig config) async {
     final controller = TextEditingController(text: config.apiUrl);
+    String? validationError;
 
-    showDialog(
+    await showDialog<void>(
       context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setDialogState) {
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) {
           final isInsecure = isInsecureCleartextHttpApiUrl(controller.text);
           return AlertDialog(
-            title: Text(AppLocalizations.of(context)!.apiUrl),
+            title: Text(AppLocalizations.of(dialogContext)!.apiUrl),
             content: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 TextField(
                   controller: controller,
+                  keyboardType: TextInputType.url,
                   decoration: InputDecoration(
-                    labelText: AppLocalizations.of(context)!.apiEndpointUrl,
+                    labelText: AppLocalizations.of(dialogContext)!.apiEndpointUrl,
+                    errorText: validationError,
+                    errorMaxLines: 3,
                   ),
                   autofocus: true,
-                  onChanged: (_) => setDialogState(() {}),
+                  onChanged: (_) => setDialogState(() {
+                    validationError = null;
+                  }),
                 ),
                 if (isInsecure) ...[
                   const SizedBox(height: 12),
@@ -684,23 +691,37 @@ class _ApiUrlTile extends ConsumerWidget {
             ),
             actions: [
               TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: Text(AppLocalizations.of(context)!.cancel),
+                onPressed: () => Navigator.pop(dialogContext),
+                child: Text(AppLocalizations.of(dialogContext)!.cancel),
               ),
               TextButton(
-                onPressed: () {
+                onPressed: () async {
+                  final result = await confirmAndValidateApiEndpoint(
+                    dialogContext,
+                    controller.text,
+                    allowEmpty: false,
+                  );
+                  if (!dialogContext.mounted) return;
+                  if (!result.allowed) {
+                    setDialogState(() {
+                      validationError = result.errorMessage ??
+                          'Only https:// (or loopback/opted-in LAN http://) endpoints are allowed.';
+                    });
+                    return;
+                  }
                   ref
                       .read(llmConfigProvider.notifier)
-                      .updateApiUrl(controller.text);
-                  Navigator.pop(context);
+                      .updateApiUrl(controller.text.trim());
+                  Navigator.pop(dialogContext);
                 },
-                child: Text(AppLocalizations.of(context)!.save),
+                child: Text(AppLocalizations.of(dialogContext)!.save),
               ),
             ],
           );
         },
       ),
     );
+    controller.dispose();
   }
 }
 
@@ -1081,8 +1102,6 @@ class _VeniceE2eeSection extends ConsumerWidget {
       return const SizedBox.shrink();
     }
 
-    final notifier = ref.read(llmConfigProvider.notifier);
-
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1096,58 +1115,21 @@ class _VeniceE2eeSection extends ConsumerWidget {
                 ),
           ),
         ),
-        SwitchListTile(
-          secondary: const Icon(Icons.enhanced_encryption),
-          title: const Text('Enable E2EE for supported models'),
-          subtitle: const Text(
-            'Encrypt user & system messages client-side to an attested Intel TDX enclave',
+        // The Venice provider is E2EE-only and always strict. These are fixed
+        // guarantees, not settings, so there are no toggles to weaken them.
+        const ListTile(
+          key: Key('venice-e2ee-policy-tile'),
+          leading: Icon(Icons.enhanced_encryption),
+          title: Text('End-to-end encrypted, strict (always on)'),
+          subtitle: Text(
+            'Only E2EE models are offered. Every request is encrypted '
+            'client-side to an Intel TDX enclave whose certificate chain is '
+            'verified on this device; prior assistant turns are folded into '
+            'the encrypted context; replies are shown only after the '
+            'enclave response signature verifies. Nothing falls back to '
+            'plaintext. For non-private Venice models, use the '
+            'OpenAI-compatible provider.',
           ),
-          value: config.veniceE2eeEnabled,
-          onChanged: notifier.updateVeniceE2eeEnabled,
-        ),
-        SwitchListTile(
-          key: const Key('venice-require-e2ee-switch'),
-          secondary: const Icon(Icons.lock_outline),
-          title: const Text('Require E2EE (Block Plaintext Fallback)'),
-          subtitle: const Text(
-            'Refuse requests unless the selected model advertises E2EE support',
-          ),
-          value: config.veniceRequireE2ee,
-          onChanged: notifier.updateVeniceRequireE2ee,
-        ),
-        SwitchListTile(
-          key: const Key('venice-fold-assistant-history-switch'),
-          secondary: const Icon(Icons.layers_outlined),
-          title: const Text('Zero-Plaintext History (Fold Assistant Turns)'),
-          subtitle: const Text(
-            'Fold prior assistant replies into encrypted context so 100% of chat history is ciphertext on the wire',
-          ),
-          value: config.veniceFoldAssistantHistory,
-          onChanged: config.veniceE2eeEnabled
-              ? notifier.updateVeniceFoldAssistantHistory
-              : null,
-        ),
-        SwitchListTile(
-          secondary: const Icon(Icons.gpp_good_outlined),
-          title: const Text('Strict Fail-Closed E2EE'),
-          subtitle: const Text(
-            'Never fall back to plaintext if attestation, decryption, or signature checks fail',
-          ),
-          value: config.veniceStrictE2ee,
-          onChanged: config.veniceE2eeEnabled
-              ? notifier.updateVeniceStrictE2ee
-              : null,
-        ),
-        SwitchListTile(
-          secondary: const Icon(Icons.verified_outlined),
-          title: const Text('Auto-Verify Response Signatures'),
-          subtitle: const Text(
-            'Verify EIP-191 enclave signatures after each E2EE response',
-          ),
-          value: config.veniceAutoVerifySignatures,
-          onChanged: config.veniceE2eeEnabled
-              ? notifier.updateVeniceAutoVerifySignatures
-              : null,
         ),
         ListTile(
           leading: const Icon(Icons.shield_outlined),
@@ -1155,15 +1137,12 @@ class _VeniceE2eeSection extends ConsumerWidget {
           subtitle: const Text(
             'View TDX measurements, verify signatures & run NVIDIA NRAS GPU check',
           ),
-          trailing: Row(
+          trailing: const Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              VeniceSecurityBadge(
-                isE2eeModelHint: config.veniceE2eeEnabled &&
-                    config.model.toLowerCase().contains('e2ee'),
-              ),
-              const SizedBox(width: 4),
-              const Icon(Icons.chevron_right),
+              VeniceSecurityBadge(isE2eeModelHint: true),
+              SizedBox(width: 4),
+              Icon(Icons.chevron_right),
             ],
           ),
           onTap: () => VeniceSecurityInspectorSheet.show(context),
@@ -1504,6 +1483,102 @@ class _ConnectionProfilesTile extends ConsumerWidget {
                                       .remove(profile.id),
                                 ),
                                 onTap: () async {
+                                  final activeConfig =
+                                      ref.read(llmConfigProvider);
+                                  final leavingVenice =
+                                      activeConfig.provider ==
+                                              LLMProvider.venice &&
+                                          profile.config.provider !=
+                                              LLMProvider.venice;
+                                  final weakeningVenice =
+                                      activeConfig.provider ==
+                                              LLMProvider.venice &&
+                                          profile.config.provider ==
+                                              LLMProvider.venice &&
+                                          ((activeConfig.veniceE2eeEnabled &&
+                                                  !profile.config
+                                                      .veniceE2eeEnabled) ||
+                                              (activeConfig.veniceRequireE2ee &&
+                                                  !profile.config
+                                                      .veniceRequireE2ee) ||
+                                              (activeConfig.veniceStrictE2ee &&
+                                                  !profile.config
+                                                      .veniceStrictE2ee) ||
+                                              (activeConfig
+                                                      .veniceAutoVerifySignatures &&
+                                                  !profile.config
+                                                      .veniceAutoVerifySignatures) ||
+                                              (activeConfig
+                                                      .veniceFoldAssistantHistory &&
+                                                  !profile.config
+                                                      .veniceFoldAssistantHistory));
+
+                                  if (leavingVenice || weakeningVenice) {
+                                    final confirmed = await showDialog<bool>(
+                                      context: context,
+                                      builder: (dialogContext) => AlertDialog(
+                                        key: const Key(
+                                          'venice-profile-switch-confirm-dialog',
+                                        ),
+                                        title: Row(
+                                          children: [
+                                            const Icon(
+                                              Icons.warning_amber_rounded,
+                                              color: Color(0xFFF59E0B),
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Expanded(
+                                              child: Text(
+                                                leavingVenice
+                                                    ? 'Switch Off Venice E2EE?'
+                                                    : 'Lower Venice E2EE Security?',
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        content: Text(
+                                          leavingVenice
+                                              ? 'Applying "${profile.name}" will switch off Venice E2EE '
+                                                  'and connect to ${_providerLabel(profile.config.provider)} '
+                                                  '(plaintext API).\n\n'
+                                                  'Are you sure you want to apply this connection profile?'
+                                              : 'Applying "${profile.name}" will turn off one or more '
+                                                  'Venice E2EE protections currently enabled.\n\n'
+                                                  'Are you sure you want to apply this connection profile?',
+                                        ),
+                                        actions: [
+                                          TextButton(
+                                            key: const Key(
+                                              'venice-profile-switch-cancel',
+                                            ),
+                                            onPressed: () =>
+                                                Navigator.of(dialogContext)
+                                                    .pop(false),
+                                            child: Text(
+                                              AppLocalizations.of(
+                                                      dialogContext)!
+                                                  .cancel,
+                                            ),
+                                          ),
+                                          FilledButton(
+                                            key: const Key(
+                                              'venice-profile-switch-confirm',
+                                            ),
+                                            onPressed: () =>
+                                                Navigator.of(dialogContext)
+                                                    .pop(true),
+                                            child: Text(
+                                              leavingVenice
+                                                  ? 'Switch Off E2EE'
+                                                  : 'Apply Anyway',
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    );
+                                    if (confirmed != true) return;
+                                  }
+
                                   await ref
                                       .read(connectionProfilesProvider.notifier)
                                       .apply(profile.id);

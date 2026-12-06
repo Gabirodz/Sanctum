@@ -23,8 +23,73 @@ class AIPreset {
 
   // Provider Settings
   final String? provider;
-  // Map of provider name -> {model, apiKey, apiUrl}
+  // Map of provider name -> {model, apiUrl} (secrets such as apiKey/customHeaders
+  // are ALWAYS stripped from presets; see R5).
   final Map<String, Map<String, dynamic>>? providerSettings;
+
+  /// Keys that must NEVER be stored in, loaded from, or exported inside a preset.
+  static const Set<String> _forbiddenProviderKeys = <String>{
+    'apikey',
+    'api_key',
+    'customheaders',
+    'custom_headers',
+    'authorization',
+    'bearertoken',
+    'bearer_token',
+    'token',
+    'secret',
+    'password',
+    'openrouterprovider',
+  };
+
+  /// Returns true only for valid HTTPS endpoint URLs with a non-empty host.
+  /// Presets must never redirect traffic to `http://` or non-HTTPS schemes (R5).
+  static bool isValidHttpsPresetUrl(String? rawUrl) {
+    if (rawUrl == null) return false;
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return false;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null) return false;
+    return uri.scheme.toLowerCase() == 'https' && uri.host.isNotEmpty;
+  }
+
+  /// Strips all secret fields (`apiKey`, `customHeaders`, tokens, etc.) from
+  /// [providerSettings], preserving only non-secret model and URL metadata.
+  static Map<String, Map<String, dynamic>>? sanitizeProviderSettings(
+    Map<String, Map<String, dynamic>>? settings,
+  ) {
+    if (settings == null) return null;
+    final cleaned = <String, Map<String, dynamic>>{};
+    for (final entry in settings.entries) {
+      final filtered = <String, dynamic>{};
+      for (final field in entry.value.entries) {
+        final lower = field.key.toLowerCase();
+        if (_forbiddenProviderKeys.contains(lower)) continue;
+        if (field.key == 'model' || field.key == 'apiUrl') {
+          filtered[field.key] = field.value;
+        }
+      }
+      if (filtered.isNotEmpty) {
+        cleaned[entry.key] = filtered;
+      }
+    }
+    return cleaned.isEmpty ? null : cleaned;
+  }
+
+  /// Returns a copy of this preset guaranteed free of secret fields.
+  AIPreset sanitized() => AIPreset(
+        id: id,
+        name: name,
+        description: description,
+        isBuiltIn: isBuiltIn,
+        createdAt: createdAt,
+        updatedAt: updatedAt,
+        generationSettings: generationSettings,
+        promptManagerConfig: promptManagerConfig,
+        instructTemplateId: instructTemplateId,
+        provider: provider,
+        providerSettings: sanitizeProviderSettings(providerSettings),
+      );
 
   const AIPreset({
     required this.id,
@@ -83,13 +148,13 @@ class AIPreset {
       if (promptManagerConfig != null)
         'prompt_order': _promptConfigToSillyTavernFormat(promptManagerConfig!),
       
-      // NativeTavern-specific fields
+      // NativeTavern-specific fields (never includes API keys or custom headers)
       '_native_tavern': {
         'version': 1,
         'instructTemplateId': instructTemplateId,
         'createdAt': createdAt.toIso8601String(),
         'provider': provider,
-        'providerSettings': providerSettings,
+        'providerSettings': sanitizeProviderSettings(providerSettings),
       },
     };
     return json;
@@ -124,7 +189,7 @@ class AIPreset {
     ];
   }
 
-  /// Full JSON for storage
+  /// Full JSON for storage (always stripped of secrets)
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,
@@ -136,10 +201,19 @@ class AIPreset {
         'promptManagerConfig': promptManagerConfig?.toJson(),
         'instructTemplateId': instructTemplateId,
         'provider': provider,
-        'providerSettings': providerSettings,
+        'providerSettings': sanitizeProviderSettings(providerSettings),
       };
 
   factory AIPreset.fromJson(Map<String, dynamic> json) {
+    final rawProviderSettings =
+        (json['providerSettings'] as Map<String, dynamic>?)?.map(
+      (key, value) => MapEntry(
+        key,
+        (value as Map<String, dynamic>).map(
+          (k, v) => MapEntry(k, v),
+        ),
+      ),
+    );
     return AIPreset(
       id: json['id'] as String,
       name: json['name'] as String,
@@ -157,14 +231,7 @@ class AIPreset {
           : null,
       instructTemplateId: json['instructTemplateId'] as String?,
       provider: json['provider'] as String?,
-      providerSettings: (json['providerSettings'] as Map<String, dynamic>?)?.map(
-        (key, value) => MapEntry(
-          key,
-          (value as Map<String, dynamic>).map(
-            (k, v) => MapEntry(k, v),
-          ),
-        ),
-      ),
+      providerSettings: sanitizeProviderSettings(rawProviderSettings),
     );
   }
 
@@ -172,6 +239,15 @@ class AIPreset {
   factory AIPreset.fromExportJson(Map<String, dynamic> json, String id) {
     // Check if it's the legacy NativeTavern format with nested generationSettings
     if (json['generationSettings'] != null) {
+      final rawProviderSettings =
+          (json['providerSettings'] as Map<String, dynamic>?)?.map(
+        (key, value) => MapEntry(
+          key,
+          (value as Map<String, dynamic>).map(
+            (k, v) => MapEntry(k, v),
+          ),
+        ),
+      );
       return AIPreset(
         id: id,
         name: json['name'] as String? ?? 'Imported Preset',
@@ -191,14 +267,7 @@ class AIPreset {
             : null,
         instructTemplateId: json['instructTemplateId'] as String?,
         provider: json['provider'] as String?,
-        providerSettings: (json['providerSettings'] as Map<String, dynamic>?)?.map(
-          (key, value) => MapEntry(
-            key,
-            (value as Map<String, dynamic>).map(
-              (k, v) => MapEntry(k, v),
-            ),
-          ),
-        ),
+        providerSettings: sanitizeProviderSettings(rawProviderSettings),
       );
     }
 
@@ -234,26 +303,26 @@ class AIPreset {
     
     Map<String, Map<String, dynamic>>? providerSettings;
     if (nativeTavernMeta?['providerSettings'] != null) {
-      providerSettings = (nativeTavernMeta!['providerSettings'] as Map<String, dynamic>).map(
-        (key, value) => MapEntry(
-          key,
-          (value as Map<String, dynamic>).map(
-            (k, v) => MapEntry(k, v),
+      providerSettings = sanitizeProviderSettings(
+        (nativeTavernMeta!['providerSettings'] as Map<String, dynamic>).map(
+          (key, value) => MapEntry(
+            key,
+            (value as Map<String, dynamic>).map(
+              (k, v) => MapEntry(k, v),
+            ),
           ),
         ),
       );
     } else if (nativeTavernMeta?['model'] != null) {
-      // Legacy support: migrate single provider settings to map if present
-      // Assume it belongs to the active 'provider' if set, or just skip
-       if (provider != null) {
-         providerSettings = {
-           provider: {
-             'model': nativeTavernMeta!['model'],
-             'apiKey': nativeTavernMeta['apiKey'],
-             'apiUrl': nativeTavernMeta['apiUrl'],
-           }
-         };
-       }
+      // Legacy support: migrate single provider settings to map (stripping apiKey).
+      if (provider != null) {
+        providerSettings = sanitizeProviderSettings({
+          provider: {
+            'model': nativeTavernMeta!['model'],
+            'apiUrl': nativeTavernMeta['apiUrl'],
+          },
+        });
+      }
     }
 
     // Parse generation settings from root level

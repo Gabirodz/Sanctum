@@ -1,5 +1,8 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:native_tavern/core/security/vault_secret_settings_store.dart';
+import 'package:native_tavern/core/services/initialization_service.dart';
+import 'package:native_tavern/data/database/database.dart';
 import 'package:native_tavern/data/models/vector_storage.dart';
 import 'package:native_tavern/domain/services/embedding_service.dart';
 import 'package:native_tavern/domain/services/vector_storage_service.dart';
@@ -25,38 +28,71 @@ final embeddingServiceProvider = Provider<EmbeddingService>((ref) {
 final vectorStorageSettingsProvider =
     StateNotifierProvider<VectorStorageSettingsNotifier, VectorStorageSettings>(
         (ref) {
-  return VectorStorageSettingsNotifier();
+  AppDatabase? db;
+  try {
+    db = ref.watch(databaseProvider);
+  } on UnimplementedError {
+    db = null;
+  }
+  return VectorStorageSettingsNotifier(db: db);
 });
 
-/// Notifier for managing vector storage settings
+/// Notifier for managing vector storage settings (stores embedding API key in encrypted vault DB, R10)
 class VectorStorageSettingsNotifier
     extends StateNotifier<VectorStorageSettings> {
   static const _storageKey = 'vector_storage_settings';
+  static const _secretFields = <String>{'embeddingApiKey'};
+  final AppDatabase? _db;
+  final SharedPreferences? _prefs;
+  late final Future<void> ready;
+  Future<void> _pendingWrite = Future<void>.value();
 
-  VectorStorageSettingsNotifier() : super(const VectorStorageSettings()) {
-    _loadSettings();
+  VectorStorageSettingsNotifier({
+    AppDatabase? db,
+    SharedPreferences? prefs,
+  })  : _db = db,
+        _prefs = prefs,
+        super(const VectorStorageSettings()) {
+    ready = _loadSettings();
+  }
+
+  Future<void> flushPersistence() async {
+    await ready;
+    await _pendingWrite;
   }
 
   Future<void> _loadSettings() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final json = prefs.getString(_storageKey);
+      final json = await VaultSecretSettingsStore.loadAndMigrate(
+        storageKey: _storageKey,
+        secretFields: _secretFields,
+        db: _db,
+        prefs: _prefs,
+      );
       if (json != null) {
-        state = VectorStorageSettings.deserialize(json);
+        state = VectorStorageSettings.fromJson(json);
       }
     } catch (e) {
       // Keep default settings on error
     }
   }
 
-  Future<void> _saveSettings() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(
-          _storageKey, VectorStorageSettings.serialize(state));
-    } catch (e) {
-      // Ignore save errors
-    }
+  Future<void> _saveSettings() {
+    final snapshot = state.toJson();
+    _pendingWrite = _pendingWrite.then((_) async {
+      try {
+        await VaultSecretSettingsStore.save(
+          storageKey: _storageKey,
+          json: snapshot,
+          secretFields: _secretFields,
+          db: _db,
+          prefs: _prefs,
+        );
+      } catch (e) {
+        // Ignore save errors
+      }
+    });
+    return _pendingWrite;
   }
 
   /// Toggle enabled state

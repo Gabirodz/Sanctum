@@ -6,6 +6,8 @@ import 'package:native_tavern/domain/models/mcp.dart';
 import 'package:native_tavern/domain/repositories/mcp_repository.dart';
 import 'package:native_tavern/domain/services/mcp/mcp_client_manager.dart';
 import 'package:native_tavern/domain/services/tool_calling/tool_execution_audit_service.dart';
+import 'package:native_tavern/presentation/providers/ai_data_sharing_consent_providers.dart';
+import 'package:native_tavern/presentation/providers/external_call_audit_providers.dart';
 
 final mcpSettingsRepositoryProvider = Provider<McpSettingsRepository>((ref) {
   return FileMcpSettingsRepository(dataPath: ref.watch(dataPathProvider));
@@ -33,6 +35,8 @@ final mcpClientManagerProvider = Provider<McpClientManager>((ref) {
     credentialRepository: ref.watch(mcpCredentialRepositoryProvider),
     activityRepository: ref.watch(mcpActivityRepositoryProvider),
     toolAuditRepository: ref.watch(toolExecutionAuditRepositoryProvider),
+    externalCallAuditRepository: ref.watch(externalCallAuditRepositoryProvider),
+    consentRepository: ref.watch(aiDataSharingConsentRepositoryProvider),
   );
   ref.onDispose(() => unawaited(manager.close()));
   return manager;
@@ -152,6 +156,9 @@ final class McpManagementController extends StateNotifier<McpManagementState> {
 
   McpToolPermission permissionFor(String serverId, String toolName) =>
       _manager.permissionFor(serverId, toolName);
+
+  bool canAlwaysAllowTool(McpToolDescriptor tool) =>
+      _manager.canAlwaysAllowTool(tool);
 
   bool hasNameCollision(McpToolDescriptor tool) =>
       _manager.hasNameCollision(tool);

@@ -1,10 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:googleapis/drive/v3.dart' as drive;
 import 'package:extension_google_sign_in_as_googleapis_auth/extension_google_sign_in_as_googleapis_auth.dart';
-import 'package:intl/intl.dart';
+import 'package:native_tavern/domain/services/encrypted_backup_crypto.dart';
 
 enum GoogleDriveBackupUploadPart { data, media }
 
@@ -150,18 +151,24 @@ class GoogleDriveService {
       _currentUser ??= await googleSignIn.signIn();
 
       if (_currentUser == null) {
-        debugPrint('GoogleDriveService: Sign in cancelled');
+        if (kDebugMode) {
+          debugPrint('GoogleDriveService: Sign in cancelled');
+        }
         return false;
       }
 
-      debugPrint('GoogleDriveService: Signed in as ${_currentUser!.email}');
+      if (kDebugMode) {
+        debugPrint('GoogleDriveService: Signed in (account redacted)');
+      }
 
       // Initialize Drive API
       await _initDriveApi();
 
       return true;
     } catch (e) {
-      debugPrint('GoogleDriveService: Sign in error: $e');
+      if (kDebugMode) {
+        debugPrint('GoogleDriveService: Sign in error: $e');
+      }
       _currentUser = null;
       _driveApi = null;
       _backupFolderId = null;
@@ -179,20 +186,26 @@ class GoogleDriveService {
       _currentUser = await googleSignIn.signInSilently();
 
       if (_currentUser == null) {
-        debugPrint(
-            'GoogleDriveService: Silent sign in failed - no cached credentials');
+        if (kDebugMode) {
+          debugPrint(
+              'GoogleDriveService: Silent sign in failed - no cached credentials');
+        }
         return false;
       }
 
-      debugPrint(
-          'GoogleDriveService: Silently signed in as ${_currentUser!.email}');
+      if (kDebugMode) {
+        debugPrint(
+            'GoogleDriveService: Silently signed in (account redacted)');
+      }
 
       // Initialize Drive API
       await _initDriveApi();
 
       return true;
     } catch (e) {
-      debugPrint('GoogleDriveService: Silent sign in error: $e');
+      if (kDebugMode) {
+        debugPrint('GoogleDriveService: Silent sign in error: $e');
+      }
       return false;
     }
   }
@@ -204,9 +217,13 @@ class GoogleDriveService {
       _currentUser = null;
       _driveApi = null;
       _backupFolderId = null;
-      debugPrint('GoogleDriveService: Signed out');
+      if (kDebugMode) {
+        debugPrint('GoogleDriveService: Signed out');
+      }
     } catch (e) {
-      debugPrint('GoogleDriveService: Sign out error: $e');
+      if (kDebugMode) {
+        debugPrint('GoogleDriveService: Sign out error: $e');
+      }
     }
   }
 
@@ -221,7 +238,9 @@ class GoogleDriveService {
       }
 
       _driveApi = drive.DriveApi(httpClient);
-      debugPrint('GoogleDriveService: Drive API initialized');
+      if (kDebugMode) {
+        debugPrint('GoogleDriveService: Drive API initialized');
+      }
 
       // Get or create backup folder
       final folderId = await _getOrCreateBackupFolder();
@@ -229,7 +248,9 @@ class GoogleDriveService {
         throw StateError('Failed to initialize the Google Drive backup folder');
       }
     } catch (e) {
-      debugPrint('GoogleDriveService: Drive API init error: $e');
+      if (kDebugMode) {
+        debugPrint('GoogleDriveService: Drive API init error: $e');
+      }
       _driveApi = null;
       rethrow;
     }
@@ -252,7 +273,9 @@ class GoogleDriveService {
 
       if (response.files != null && response.files!.isNotEmpty) {
         _backupFolderId = response.files!.first.id;
-        debugPrint('GoogleDriveService: Found backup folder: $_backupFolderId');
+        if (kDebugMode) {
+          debugPrint('GoogleDriveService: Found backup folder: $_backupFolderId');
+        }
         return _backupFolderId;
       }
 
@@ -263,11 +286,16 @@ class GoogleDriveService {
 
       final createdFolder = await _driveApi!.files.create(folder);
       _backupFolderId = createdFolder.id;
-      debugPrint('GoogleDriveService: Created backup folder: $_backupFolderId');
+      if (kDebugMode) {
+        debugPrint(
+            'GoogleDriveService: Created backup folder: $_backupFolderId');
+      }
 
       return _backupFolderId;
     } catch (e) {
-      debugPrint('GoogleDriveService: Get/create folder error: $e');
+      if (kDebugMode) {
+        debugPrint('GoogleDriveService: Get/create folder error: $e');
+      }
       rethrow;
     }
   }
@@ -275,7 +303,9 @@ class GoogleDriveService {
   /// List all backups in Google Drive
   Future<List<GoogleDriveBackupInfo>> listBackups() async {
     if (_driveApi == null) {
-      debugPrint('GoogleDriveService: Drive API not initialized');
+      if (kDebugMode) {
+        debugPrint('GoogleDriveService: Drive API not initialized');
+      }
       return [];
     }
 
@@ -298,78 +328,15 @@ class GoogleDriveService {
           .map((f) => GoogleDriveBackupInfo.fromDriveFile(f))
           .toList();
     } catch (e) {
-      debugPrint('GoogleDriveService: List backups error: $e');
+      if (kDebugMode) {
+        debugPrint('GoogleDriveService: List backups error: $e');
+      }
       return [];
     }
   }
 
-  /// Upload backup to Google Drive
-  Future<GoogleDriveBackupInfo?> uploadBackup({
-    required Map<String, dynamic> data,
-    void Function(double progress)? onProgress,
-  }) async {
-    if (_driveApi == null) {
-      debugPrint('GoogleDriveService: Drive API not initialized');
-      return null;
-    }
-
-    try {
-      onProgress?.call(0.0);
-
-      final folderId = await _getOrCreateBackupFolder();
-      if (folderId == null) {
-        debugPrint('GoogleDriveService: Failed to get backup folder');
-        return null;
-      }
-
-      // Create backup data
-      final timestamp =
-          DateFormat('yyyy-MM-dd_HH-mm-ss').format(DateTime.now());
-      final fileName = 'NativeTavern_backup_$timestamp.ntb';
-
-      final backupPackage = {
-        'version': 2,
-        'app': 'NativeTavern',
-        'createdAt': DateTime.now().toIso8601String(),
-        'provider': 'googleDrive',
-        'data': data,
-      };
-
-      final content = jsonEncode(backupPackage);
-      final bytes = utf8.encode(content);
-
-      onProgress?.call(0.3);
-
-      // Create file metadata
-      final fileMetadata = drive.File()
-        ..name = fileName
-        ..parents = [folderId]
-        ..mimeType = 'application/json';
-
-      // Upload file
-      final media = drive.Media(
-        Stream.value(bytes),
-        bytes.length,
-      );
-
-      final uploadedFile = await _driveApi!.files.create(
-        fileMetadata,
-        uploadMedia: media,
-        $fields: 'id, name, size, createdTime, modifiedTime',
-      );
-
-      onProgress?.call(1.0);
-
-      debugPrint('GoogleDriveService: Uploaded backup: ${uploadedFile.id}');
-      return GoogleDriveBackupInfo.fromDriveFile(uploadedFile);
-    } catch (e) {
-      debugPrint('GoogleDriveService: Upload error: $e');
-      return null;
-    }
-  }
-
-  /// Upload a canonical JSON backup and its optional media sidecar. The JSON
-  /// upload completes first; a sidecar error does not invalidate that backup.
+  /// Upload an encrypted `.ntb` backup and its optional encrypted `.ntm`
+  /// media sidecar (R4 / R11). Refuses to upload plaintext files.
   Future<GoogleDriveBackupInfo?> uploadBackupFiles({
     required File dataFile,
     File? mediaFile,
@@ -384,6 +351,13 @@ class GoogleDriveService {
       onPartChanged?.call(GoogleDriveBackupUploadPart.data);
       onProgress?.call(0);
       final dataBytes = await dataFile.readAsBytes();
+      if (!EncryptedBackupCrypto.isEncryptedBackupEnvelope(
+        utf8.decode(dataBytes, allowMalformed: true),
+      )) {
+        throw const FormatException(
+          'Refusing to upload unencrypted backup to Google Drive.',
+        );
+      }
       final uploaded = await _uploadBytes(
         folderId: folderId,
         fileName: dataFile.uri.pathSegments.last,
@@ -394,14 +368,24 @@ class GoogleDriveService {
       if (mediaFile != null) {
         try {
           onPartChanged?.call(GoogleDriveBackupUploadPart.media);
+          final mediaBytes = await mediaFile.readAsBytes();
+          if (!EncryptedBackupCrypto.isEncryptedMediaEnvelope(
+            Uint8List.fromList(mediaBytes),
+          )) {
+            throw const FormatException(
+              'Refusing to upload unencrypted media sidecar to Google Drive.',
+            );
+          }
           await _uploadBytes(
             folderId: folderId,
             fileName: mediaFile.uri.pathSegments.last,
-            mimeType: 'application/zip',
-            bytes: await mediaFile.readAsBytes(),
+            mimeType: 'application/octet-stream',
+            bytes: mediaBytes,
           );
         } catch (error) {
-          debugPrint('GoogleDriveService: Optional media upload error: $error');
+          if (kDebugMode) {
+            debugPrint('GoogleDriveService: Optional media upload error: $error');
+          }
           lastMediaWarning =
               'The data backup succeeded, but media upload failed.';
         }
@@ -409,7 +393,9 @@ class GoogleDriveService {
       onProgress?.call(1);
       return GoogleDriveBackupInfo.fromDriveFile(uploaded);
     } catch (error) {
-      debugPrint('GoogleDriveService: Backup file upload error: $error');
+      if (kDebugMode) {
+        debugPrint('GoogleDriveService: Backup file upload error: $error');
+      }
       return null;
     }
   }
@@ -437,7 +423,9 @@ class GoogleDriveService {
     void Function(double progress)? onProgress,
   }) async {
     if (_driveApi == null) {
-      debugPrint('GoogleDriveService: Drive API not initialized');
+      if (kDebugMode) {
+        debugPrint('GoogleDriveService: Drive API not initialized');
+      }
       return null;
     }
 
@@ -452,21 +440,32 @@ class GoogleDriveService {
 
       onProgress?.call(0.5);
 
-      // Read content
-      final bytes = <int>[];
+      // Read content with hard upper bound (R12 / R24).
+      final bytes = BytesBuilder(copy: false);
+      var totalBytes = 0;
       await for (final chunk in response.stream) {
-        bytes.addAll(chunk);
+        totalBytes += chunk.length;
+        if (totalBytes > EncryptedBackupCrypto.maxJsonEnvelopeBytes) {
+          throw const FormatException(
+            'Downloaded backup exceeds maximum allowed size.',
+          );
+        }
+        bytes.add(chunk);
       }
 
-      final content = utf8.decode(bytes);
+      final content = utf8.decode(bytes.takeBytes());
       final data = jsonDecode(content) as Map<String, dynamic>;
 
       onProgress?.call(1.0);
 
-      debugPrint('GoogleDriveService: Downloaded backup from: $fileId');
+      if (kDebugMode) {
+        debugPrint('GoogleDriveService: Downloaded backup from: $fileId');
+      }
       return data;
     } catch (e) {
-      debugPrint('GoogleDriveService: Download error: $e');
+      if (kDebugMode) {
+        debugPrint('GoogleDriveService: Download error: $e');
+      }
       return null;
     }
   }
@@ -499,13 +498,22 @@ class GoogleDriveService {
         companionId,
         downloadOptions: drive.DownloadOptions.fullMedia,
       ) as drive.Media;
-      final bytes = <int>[];
+      final bytes = BytesBuilder(copy: false);
+      var totalBytes = 0;
       await for (final chunk in media.stream) {
-        bytes.addAll(chunk);
+        totalBytes += chunk.length;
+        if (totalBytes > EncryptedBackupCrypto.maxMediaEnvelopeBytes) {
+          throw const FormatException(
+            'Downloaded media sidecar exceeds maximum allowed size.',
+          );
+        }
+        bytes.add(chunk);
       }
-      return bytes;
+      return bytes.takeBytes();
     } catch (error) {
-      debugPrint('GoogleDriveService: Media download error: $error');
+      if (kDebugMode) {
+        debugPrint('GoogleDriveService: Media download error: $error');
+      }
       return null;
     }
   }
@@ -513,7 +521,9 @@ class GoogleDriveService {
   /// Delete backup from Google Drive
   Future<bool> deleteBackup(String fileId) async {
     if (_driveApi == null) {
-      debugPrint('GoogleDriveService: Drive API not initialized');
+      if (kDebugMode) {
+        debugPrint('GoogleDriveService: Drive API not initialized');
+      }
       return false;
     }
 
@@ -541,13 +551,19 @@ class GoogleDriveService {
           }
         }
       } catch (error) {
-        debugPrint('GoogleDriveService: Optional media delete error: $error');
+        if (kDebugMode) {
+          debugPrint('GoogleDriveService: Optional media delete error: $error');
+        }
       }
       await _driveApi!.files.delete(fileId);
-      debugPrint('GoogleDriveService: Deleted backup: $fileId');
+      if (kDebugMode) {
+        debugPrint('GoogleDriveService: Deleted backup: $fileId');
+      }
       return true;
     } catch (e) {
-      debugPrint('GoogleDriveService: Delete error: $e');
+      if (kDebugMode) {
+        debugPrint('GoogleDriveService: Delete error: $e');
+      }
       return false;
     }
   }

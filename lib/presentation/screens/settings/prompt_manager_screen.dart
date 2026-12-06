@@ -8,6 +8,7 @@ import 'package:native_tavern/data/models/prompt_manager.dart';
 import 'package:native_tavern/presentation/providers/prompt_manager_providers.dart';
 import 'package:native_tavern/presentation/theme/app_theme.dart';
 import 'package:native_tavern/presentation/widgets/common/adaptive_popup_menu.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:native_tavern/l10n/generated/app_localizations.dart';
@@ -319,6 +320,48 @@ class PromptManagerScreen extends ConsumerWidget {
     }
   }
 
+  /// Writes a serialized prompt preset JSON string to a transient temp file,
+  /// invokes [shareHandler], and guarantees deletion of the temp file in
+  /// `finally` (S29).
+  @visibleForTesting
+  static Future<void> shareSerializedPresetWithCleanup({
+    required String name,
+    required String jsonString,
+    required Rect? sharePositionOrigin,
+    Future<Directory> Function()? tempDirectoryProvider,
+    Future<ShareResult> Function(ShareParams params)? shareHandler,
+  }) async {
+    final getTempDir = tempDirectoryProvider ?? getTemporaryDirectory;
+    final share = shareHandler ?? SharePlus.instance.share;
+
+    final safeBase = name
+        .replaceAll(RegExp(r'[^A-Za-z0-9._-]+'), '_')
+        .replaceAll(RegExp(r'\.{2,}'), '_')
+        .replaceAll(RegExp(r'^[._]+|[._]+$'), '');
+    final fileName = '${safeBase.isEmpty ? 'prompt_preset' : safeBase}.json';
+
+    File? tempFile;
+    try {
+      final tempDir = await getTempDir();
+      tempFile = File(p.join(tempDir.path, fileName));
+      await tempFile.writeAsString(jsonString, flush: true);
+
+      await share(ShareParams(
+        files: [XFile(tempFile.path)],
+        subject: 'NativeTavern Prompt Preset: $name',
+        sharePositionOrigin: sharePositionOrigin,
+      ));
+    } finally {
+      if (tempFile != null && await tempFile.exists()) {
+        try {
+          await tempFile.delete();
+        } catch (_) {
+          // Best-effort cleanup of temporary export file.
+        }
+      }
+    }
+  }
+
   Future<void> _exportPreset(BuildContext context, WidgetRef ref) async {
     final nameController = TextEditingController(text: 'My Prompt Preset');
 
@@ -353,18 +396,11 @@ class PromptManagerScreen extends ConsumerWidget {
     try {
       final json = ref.read(promptManagerProvider.notifier).exportToJson(name);
       final jsonString = const JsonEncoder.withIndent('  ').convert(json);
-
-      // Save to temp file and share
-      final tempDir = await getTemporaryDirectory();
-      final fileName = '${name.replaceAll(RegExp(r'[^\w\s-]'), '_')}.json';
-      final file = File('${tempDir.path}/$fileName');
-      await file.writeAsString(jsonString);
-
-      await SharePlus.instance.share(ShareParams(
-        files: [XFile(file.path)],
-        subject: 'NativeTavern Prompt Preset: $name',
+      await shareSerializedPresetWithCleanup(
+        name: name,
+        jsonString: jsonString,
         sharePositionOrigin: shareOrigin,
-      ));
+      );
     } catch (e) {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(

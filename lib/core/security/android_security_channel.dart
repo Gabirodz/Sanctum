@@ -12,6 +12,16 @@ class AndroidSecurityChannel {
   /// Method name used to toggle `WindowManager.LayoutParams.FLAG_SECURE`.
   static const String setFlagSecureMethod = 'setFlagSecure';
 
+  /// Method name used to query `SystemClock.elapsedRealtime()` (milliseconds
+  /// since boot including deep sleep, R19).
+  static const String elapsedRealtimeMsMethod = 'elapsedRealtimeMs';
+
+  /// Method name used to query whether Android offers an on-device-only
+  /// speech recognizer (`SpeechRecognizer.isOnDeviceRecognitionAvailable`,
+  /// API 31+). System speech-to-text is refused unless this is `true`.
+  static const String isOnDeviceSpeechRecognitionAvailableMethod =
+      'isOnDeviceSpeechRecognitionAvailable';
+
   /// Default shared channel instance.
   static const AndroidSecurityChannel instance = AndroidSecurityChannel();
 
@@ -40,6 +50,49 @@ class AndroidSecurityChannel {
       return false;
     } on PlatformException {
       return false;
+    }
+  }
+
+  /// Returns whether Android can run speech recognition fully on-device.
+  ///
+  /// Fails closed: returns `false` when the channel is unavailable, the
+  /// platform reports an error, or the device is below Android 12 (API 31).
+  Future<bool> isOnDeviceSpeechRecognitionAvailable() async {
+    if (kIsWeb) {
+      return false;
+    }
+    try {
+      final result = await _channel.invokeMethod<bool>(
+        isOnDeviceSpeechRecognitionAvailableMethod,
+      );
+      return result == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Queries Android `SystemClock.elapsedRealtime()` (milliseconds since boot,
+  /// INCLUDING time spent in deep sleep / Doze) so vault auto-lock cannot be
+  /// bypassed by letting the device sleep (R19).
+  ///
+  /// Returns `null` when unavailable (e.g., non-Android platforms or host tests).
+  Future<int?> getElapsedRealtimeMs() async {
+    if (kIsWeb) {
+      return null;
+    }
+    try {
+      final result = await _channel.invokeMethod<Object?>(
+        elapsedRealtimeMsMethod,
+      );
+      if (result is int) return result;
+      if (result is num) return result.toInt();
+      return null;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
     }
   }
 }

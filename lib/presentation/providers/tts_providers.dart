@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/vault_secret_settings_store.dart';
+import 'package:native_tavern/core/services/initialization_service.dart';
+import 'package:native_tavern/data/database/database.dart';
 import 'package:native_tavern/domain/services/tts_service.dart';
 import 'package:native_tavern/presentation/providers/ai_data_sharing_consent_providers.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -19,24 +22,49 @@ final ttsServiceProvider = Provider<TTSService>((ref) {
 /// Provider for TTS settings
 final ttsSettingsProvider =
     StateNotifierProvider<TTSSettingsNotifier, TTSSettings>((ref) {
-  return TTSSettingsNotifier(ref.watch(ttsServiceProvider));
+  AppDatabase? db;
+  try {
+    db = ref.watch(databaseProvider);
+  } on UnimplementedError {
+    db = null;
+  }
+  return TTSSettingsNotifier(ref.watch(ttsServiceProvider), db: db);
 });
 
-/// Notifier for TTS settings
+/// Notifier for TTS settings (stores API keys in encrypted vault DB, R10)
 class TTSSettingsNotifier extends StateNotifier<TTSSettings> {
   static const _prefsKey = 'tts_settings';
+  static const _secretFields = <String>{'apiKey'};
   final TTSService _service;
+  final AppDatabase? _db;
+  final SharedPreferences? _prefs;
+  late final Future<void> ready;
+  Future<void> _pendingWrite = Future<void>.value();
 
-  TTSSettingsNotifier(this._service) : super(const TTSSettings()) {
-    _loadSettings();
+  TTSSettingsNotifier(
+    this._service, {
+    AppDatabase? db,
+    SharedPreferences? prefs,
+  })  : _db = db,
+        _prefs = prefs,
+        super(const TTSSettings()) {
+    ready = _loadSettings();
+  }
+
+  Future<void> flushPersistence() async {
+    await ready;
+    await _pendingWrite;
   }
 
   Future<void> _loadSettings() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final jsonStr = prefs.getString(_prefsKey);
-      if (jsonStr != null) {
-        final json = jsonDecode(jsonStr) as Map<String, dynamic>;
+      final json = await VaultSecretSettingsStore.loadAndMigrate(
+        storageKey: _prefsKey,
+        secretFields: _secretFields,
+        db: _db,
+        prefs: _prefs,
+      );
+      if (json != null) {
         state = TTSSettings.fromJson(json);
         _service.updateSettings(state);
       }
@@ -45,15 +73,23 @@ class TTSSettingsNotifier extends StateNotifier<TTSSettings> {
     }
   }
 
-  Future<void> _saveSettings() async {
+  Future<void> _saveSettings() {
     _service.updateSettings(state);
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final jsonStr = jsonEncode(state.toJson());
-      await prefs.setString(_prefsKey, jsonStr);
-    } catch (e) {
-      // Ignore save errors
-    }
+    final snapshot = state.toJson();
+    _pendingWrite = _pendingWrite.then((_) async {
+      try {
+        await VaultSecretSettingsStore.save(
+          storageKey: _prefsKey,
+          json: snapshot,
+          secretFields: _secretFields,
+          db: _db,
+          prefs: _prefs,
+        );
+      } catch (e) {
+        // Ignore save errors
+      }
+    });
+    return _pendingWrite;
   }
 
   void setEnabled(bool enabled) {

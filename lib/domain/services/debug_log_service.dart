@@ -56,6 +56,74 @@ class DebugLogService {
   DebugLogService._internal();
 
   static const int _maxLogs = 1000;
+  static const String _redactedPlaceholder = '[REDACTED]';
+
+  static final List<RegExp> _secretPatterns = <RegExp>[
+    // Bearer / API key headers and tokens
+    RegExp(r'(Bearer\s+)[A-Za-z0-9._\-~+/=]+', caseSensitive: false),
+    RegExp(r'\b(sk-[A-Za-z0-9_\-]{8,})\b'),
+    RegExp(
+      r'((?:x-api-key|authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|passphrase|password)\s*[:=]\s*)([^\s,;"\x27}]+)',
+      caseSensitive: false,
+    ),
+    // JSON secret fields
+    RegExp(
+      r'("(?:apiKey|api_key|embeddingApiKey|authorization|bearerToken|token|secret|password|passphrase|customHeaders)"\s*:\s*)"(?:\\.|[^"\\])*"',
+      caseSensitive: false,
+    ),
+  ];
+
+  static final List<RegExp> _messageBodyPatterns = <RegExp>[
+    // JSON message / prompt / response / character content fields
+    RegExp(
+      r'("(?:content|prompt|reasoning|reasoning_content|system|text|body|description|personality|scenario|first_mes|mes_example|summary)"\s*:\s*)"(?:\\.|[^"\\])*"',
+      caseSensitive: false,
+    ),
+    // Role-prefixed prompt dumps such as "[0] user: hello..."
+    RegExp(
+      r'(\[\d+\]\s*(?:system|user|assistant|tool)\s*:\s*).+',
+      caseSensitive: false,
+    ),
+    // Known content-bearing log prefixes
+    RegExp(
+      r'((?:Full Content|Content Preview|Context preview|Generated summary|Translation|Detecting language for|WorldRuntime (?:posted|commented)|chunk|Prompt|System)\s*:\s*).+',
+      caseSensitive: false,
+    ),
+  ];
+
+  /// Redacts API keys, tokens, and message/prompt/response bodies from log
+  /// text before storing or exporting (R8).
+  static String redactSensitiveText(String input) {
+    if (input.isEmpty) return input;
+    var output = input;
+    for (final pattern in _secretPatterns) {
+      output = output.replaceAllMapped(pattern, (match) {
+        if (match.groupCount >= 2 && match.group(1) != null) {
+          return '${match.group(1)}$_redactedPlaceholder';
+        }
+        if (match.groupCount == 1 &&
+            match.group(1) != null &&
+            !match.group(1)!.startsWith('sk-')) {
+          return '${match.group(1)}$_redactedPlaceholder';
+        }
+        return _redactedPlaceholder;
+      });
+    }
+    for (final pattern in _messageBodyPatterns) {
+      output = output.replaceAllMapped(pattern, (match) {
+        final prefix = match.group(1) ?? '';
+        if (prefix.endsWith(': ') || prefix.endsWith(':')) {
+          final isJsonField = prefix.trimLeft().startsWith('"');
+          return isJsonField
+              ? '$prefix"$_redactedPlaceholder"'
+              : '$prefix$_redactedPlaceholder';
+        }
+        return '$prefix$_redactedPlaceholder';
+      });
+    }
+    return output;
+  }
+
   final Queue<LogEntry> _logs = Queue<LogEntry>();
   final _logController = StreamController<LogEntry>.broadcast();
   
@@ -76,18 +144,22 @@ class DebugLogService {
     if (_isCapturing) return;
     _isCapturing = true;
 
-    // Override debugPrint to capture Flutter logs
+    // Override debugPrint to capture Flutter logs (always redacting bodies/secrets)
     _originalDebugPrint = debugPrint;
     debugPrint = (String? message, {int? wrapWidth}) {
+      final sanitized =
+          message == null ? null : redactSensitiveText(message);
       // Call original debugPrint
-      _originalDebugPrint?.call(message, wrapWidth: wrapWidth);
-      
-      // Capture the log
-      if (message != null) {
+      if (kDebugMode) {
+        _originalDebugPrint?.call(sanitized, wrapWidth: wrapWidth);
+      }
+
+      // Capture the redacted log
+      if (sanitized != null) {
         _addLog(LogEntry(
           timestamp: DateTime.now(),
           level: 'DEBUG',
-          message: message,
+          message: sanitized,
           source: 'Flutter',
         ));
       }
@@ -121,7 +193,7 @@ class DebugLogService {
     ));
   }
 
-  /// Add a log entry manually
+  /// Add a log entry manually (redacts message bodies and secrets, R8).
   void log(
     String message, {
     String level = 'INFO',
@@ -130,23 +202,28 @@ class DebugLogService {
     StackTrace? stackTrace,
   }) {
     if (!_isCapturing) return;
-    
+
+    final redactedMessage = redactSensitiveText(message);
+    final redactedError = error == null ? null : redactSensitiveText(error);
+
     _addLog(LogEntry(
       timestamp: DateTime.now(),
       level: level,
-      message: message,
+      message: redactedMessage,
       source: source,
-      error: error,
+      error: redactedError,
       stackTrace: stackTrace,
     ));
 
-    // Also log to developer console
-    developer.log(
-      message,
-      name: source ?? 'App',
-      error: error,
-      stackTrace: stackTrace,
-    );
+    // Only log to developer console in debug builds.
+    if (kDebugMode) {
+      developer.log(
+        redactedMessage,
+        name: source ?? 'App',
+        error: redactedError,
+        stackTrace: stackTrace,
+      );
+    }
   }
 
   void _addLog(LogEntry entry) {
@@ -165,9 +242,9 @@ class DebugLogService {
     _logs.clear();
   }
 
-  /// Export logs as string
+  /// Export logs as string (always redacted)
   String exportLogs() {
-    return _logs.map((e) => e.toString()).join('\n');
+    return _logs.map((e) => redactSensitiveText(e.toString())).join('\n');
   }
 
   /// Dispose the service

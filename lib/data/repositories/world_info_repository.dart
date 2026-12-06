@@ -313,59 +313,47 @@ class WorldInfoRepository {
     String text,
     List<String> worldInfoIds,
   ) async {
-    debugPrint('=== Repository.findMatchingEntries ===');
-    debugPrint('Searching in ${worldInfoIds.length} world infos');
-    debugPrint('Text length: ${text.length}');
-    
     final matchingEntries = <models.WorldInfoEntry>[];
-    
+
     for (final worldInfoId in worldInfoIds) {
       final entries = await getEntriesForWorldInfo(worldInfoId);
-      debugPrint('World info $worldInfoId has ${entries.length} entries');
-      
+
       for (final entry in entries) {
         if (!entry.enabled) {
-          debugPrint('  Entry "${entry.comment.isNotEmpty ? entry.comment : entry.keys.join(", ")}" is disabled, skipping');
           continue;
         }
-        
+
         // Entries with no keys are treated as constant (always included)
         // They will be handled by WorldInfoMatcher, skip them here to avoid duplicates
         if (entry.keys.isEmpty) {
-          debugPrint('  Entry "${entry.comment.isNotEmpty ? entry.comment : "(no keys)"}" has no keys, treating as constant');
           continue;
         }
-        
+
         final textToSearch = entry.caseSensitive ? text : text.toLowerCase();
-        
+
         bool keyMatched = false;
-        String matchedKey = '';
         for (final key in entry.keys) {
           // Skip empty keys
           if (key.trim().isEmpty) continue;
-          
+
           final searchKey = entry.caseSensitive ? key : key.toLowerCase();
-          
+
           if (entry.matchWholeWords) {
             final regex = RegExp(r'\b' + RegExp.escape(searchKey) + r'\b');
             keyMatched = regex.hasMatch(textToSearch);
           } else {
             keyMatched = textToSearch.contains(searchKey);
           }
-          
+
           if (keyMatched) {
-            matchedKey = key;
             break;
           }
         }
-        
+
         if (!keyMatched) {
-          debugPrint('  Entry "${entry.comment.isNotEmpty ? entry.comment : entry.keys.join(", ")}" - no key match (keys: ${entry.keys})');
           continue;
         }
-        
-        debugPrint('  Entry "${entry.comment.isNotEmpty ? entry.comment : entry.keys.join(", ")}" - key "$matchedKey" matched!');
-        
+
         // Check secondary keys if selective
         if (entry.selective && entry.secondaryKeys.isNotEmpty) {
           bool secondaryMatched = false;
@@ -373,26 +361,22 @@ class WorldInfoRepository {
             final searchKey = entry.caseSensitive ? key : key.toLowerCase();
             if (textToSearch.contains(searchKey)) {
               secondaryMatched = true;
-              debugPrint('    Secondary key "$key" also matched');
               break;
             }
           }
           if (!secondaryMatched) {
-            debugPrint('    But no secondary key matched (selective mode), skipping');
             continue;
           }
         }
-        
+
         // Check probability
         if (entry.probability < 100) {
           final random = DateTime.now().millisecondsSinceEpoch % 100;
           if (random >= entry.probability) {
-            debugPrint('    But probability check failed (${entry.probability}%), skipping');
             continue;
           }
         }
-        
-        debugPrint('    -> ADDED to matches');
+
         matchingEntries.add(entry);
       }
     }
@@ -511,12 +495,13 @@ class WorldInfoRepository {
 
           // Create entries
           final entries = json['entries'] as List<dynamic>? ?? [];
-          debugPrint('Loading ${entries.length} entries for ${json['name']}');
-          
+          if (kDebugMode) {
+            debugPrint('Loading ${entries.length} entries for world info $worldInfoId');
+          }
+
           for (final entryJson in entries) {
             final entry = entryJson as Map<String, dynamic>;
-            debugPrint('  - Loading entry: ${entry['id']} with keys: ${entry['keys']}');
-            
+
             try {
               await _db.into(_db.worldInfoEntries).insert(
                 WorldInfoEntriesCompanion(
@@ -547,20 +532,27 @@ class WorldInfoRepository {
                   extensionsJson: Value(entry['extensions'] != null ? jsonEncode(entry['extensions']) : '{}'),
                 ),
               );
-            } catch (entryError, entryStack) {
-              debugPrint('  ❌ Failed to insert entry ${entry['id']}: $entryError');
-              debugPrint('  Entry data: ${jsonEncode(entry)}');
+            } catch (entryError) {
+              if (kDebugMode) {
+                debugPrint('Failed to insert entry ${entry['id']}: $entryError');
+              }
             }
           }
-          
-          debugPrint('✅ Loaded built-in world info: ${json['name']} with ${entries.length} entries');
+
+          if (kDebugMode) {
+            debugPrint('✅ Loaded built-in world info $worldInfoId (${entries.length} entries)');
+          }
         } catch (e, stackTrace) {
-          debugPrint('❌ Failed to load built-in world info from $assetPath: $e');
-          debugPrint('Stack trace: $stackTrace');
+          if (kDebugMode) {
+            debugPrint('❌ Failed to load built-in world info from $assetPath: $e');
+            debugPrint('Stack trace: $stackTrace');
+          }
         }
       }
     } catch (e) {
-      debugPrint('Failed to load built-in world infos: $e');
+      if (kDebugMode) {
+        debugPrint('Failed to load built-in world infos: $e');
+      }
     }
   }
 }

@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/bounded_zip.dart';
 import 'package:native_tavern/data/models/world_info.dart';
 import 'package:native_tavern/core/utils/share_utils.dart';
 import 'package:native_tavern/domain/services/world_info_import.dart';
@@ -15,6 +16,7 @@ import 'package:native_tavern/presentation/screens/world_info/world_info_entry_e
 import 'package:native_tavern/presentation/theme/app_theme.dart';
 import 'package:native_tavern/presentation/widgets/common/adaptive_popup_menu.dart';
 import 'package:native_tavern/l10n/generated/app_localizations.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
@@ -40,7 +42,136 @@ void _log(String message, {String? error, StackTrace? stackTrace}) {
 
 /// Screen for managing World Info / Lorebooks
 class WorldInfoScreen extends ConsumerWidget {
+  /// Hard pre-read size cap for imported World Info JSON files (S24).
+  static const int maxWorldInfoImportBytes = 16 * 1024 * 1024;
+
   const WorldInfoScreen({super.key});
+
+  /// Returns a distinct lorebook name that never collides with any name in
+  /// [existingNames] (case-insensitive), preventing imported JSON files from
+  /// silently merging entries into an existing lorebook (S26).
+  static String resolveUniqueImportedLorebookName(
+    String requestedName,
+    Iterable<String> existingNames,
+  ) {
+    final trimmed = requestedName.trim();
+    final baseName = trimmed.isEmpty ? 'Imported Lorebook' : trimmed;
+    final occupied = existingNames
+        .map((existing) => existing.trim().toLowerCase())
+        .where((existing) => existing.isNotEmpty)
+        .toSet();
+    if (!occupied.contains(baseName.toLowerCase())) {
+      return baseName;
+    }
+    var suffix = 2;
+    while (occupied.contains('$baseName ($suffix)'.toLowerCase())) {
+      suffix++;
+    }
+    return '$baseName ($suffix)';
+  }
+
+  /// Reads a World Info JSON import payload with a pre-read file length cap
+  /// (S24).
+  static Future<String> readBoundedWorldInfoImportContent({
+    Uint8List? bytes,
+    String? filePath,
+    int maxBytes = maxWorldInfoImportBytes,
+  }) async {
+    if (bytes != null) {
+      checkBoundedBytes(
+        bytes,
+        maxBytes: maxBytes,
+        label: 'World Info JSON',
+      );
+      return utf8.decode(bytes);
+    }
+    if (filePath != null) {
+      return readBoundedFileString(
+        File(filePath),
+        maxBytes: maxBytes,
+        label: 'World Info JSON',
+      );
+    }
+    throw Exception('Could not read file');
+  }
+
+  /// Parses an imported World Info JSON string while:
+  /// - enforcing [maxWorldInfoImportBytes] (S24)
+  /// - forcing `effectiveIsGlobal` to `false` by default even if the JSON sets
+  ///   `"isGlobal": true`, unless [allowGlobalOptIn] is explicitly true (S26)
+  /// - assigning a distinct non-colliding name so imports never silently merge
+  ///   into an existing lorebook (S26).
+  static ({
+    String name,
+    String? description,
+    bool fileRequestedGlobal,
+    bool effectiveIsGlobal,
+    Map<String, dynamic> json,
+  }) prepareWorldInfoImport(
+    String jsonString, {
+    required String fallbackFileName,
+    required Iterable<String> existingNames,
+    bool allowGlobalOptIn = false,
+    int maxBytes = maxWorldInfoImportBytes,
+  }) {
+    if (jsonString.length > maxBytes ||
+        utf8.encode(jsonString).length > maxBytes) {
+      throw BoundedZipException(
+        'The World Info JSON exceeds the maximum allowed size of $maxBytes bytes.',
+      );
+    }
+    final decoded = jsonDecode(jsonString);
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('World Info JSON must be a JSON object.');
+    }
+    final originalData = decoded['originalData'];
+    final rawName = decoded['name']?.toString() ??
+        (originalData is Map ? originalData['name']?.toString() : null) ??
+        fallbackFileName.replaceAll(RegExp(r'\.json$', caseSensitive: false), '');
+    final uniqueName = resolveUniqueImportedLorebookName(rawName, existingNames);
+    final description = decoded['description']?.toString();
+    final fileRequestedGlobal = decoded['isGlobal'] == true;
+    return (
+      name: uniqueName,
+      description: description,
+      fileRequestedGlobal: fileRequestedGlobal,
+      effectiveIsGlobal: allowGlobalOptIn && fileRequestedGlobal,
+      json: decoded,
+    );
+  }
+
+  /// Exports [worldInfo] to a temporary JSON file, invokes [shareFile], and
+  /// always deletes the temporary file in a `finally` block (S29).
+  static Future<File> exportWorldInfoTempFile(
+    WorldInfo worldInfo, {
+    required Future<void> Function(File file) shareFile,
+    Future<Directory> Function()? tempDirectoryProvider,
+  }) async {
+    final json = worldInfo.toJson();
+    final jsonString = const JsonEncoder.withIndent('  ').convert(json);
+    final tempDir =
+        await (tempDirectoryProvider ?? getTemporaryDirectory)();
+    final sanitized = worldInfo.name
+        .replaceAll(RegExp(r'[^\w\s-]'), '_')
+        .trim();
+    final baseName = sanitized.isEmpty ? 'world_info' : sanitized;
+    final fileName =
+        '${baseName}_${DateTime.now().microsecondsSinceEpoch}.json';
+    final file = File(p.join(tempDir.path, fileName));
+    try {
+      await file.writeAsString(jsonString);
+      await shareFile(file);
+    } finally {
+      try {
+        if (file.existsSync()) {
+          await file.delete();
+        }
+      } catch (_) {
+        // Best-effort temporary export cleanup.
+      }
+    }
+    return file;
+  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -252,44 +383,52 @@ class WorldInfoScreen extends ConsumerWidget {
 
       final file = result.files.first;
       _log('Selected file: ${file.name}');
-      String jsonString;
-
-      if (file.bytes != null) {
-        jsonString = utf8.decode(file.bytes!);
-      } else if (file.path != null) {
-        jsonString = await File(file.path!).readAsString();
-      } else {
-        throw Exception('Could not read file');
-      }
+      final jsonString = await readBoundedWorldInfoImportContent(
+        bytes: file.bytes,
+        filePath: file.path,
+      );
 
       _log('File content length: ${jsonString.length} chars');
 
-      final json = jsonDecode(jsonString) as Map<String, dynamic>;
-      _log('Parsed JSON keys: ${json.keys.toList()}');
+      final existingWorldInfos =
+          ref.read(worldInfoNotifierProvider).valueOrNull ?? const <WorldInfo>[];
+      final prepared = prepareWorldInfoImport(
+        jsonString,
+        fallbackFileName: file.name,
+        existingNames: existingWorldInfos.map((w) => w.name),
+      );
+      _log('Parsed JSON keys: ${prepared.json.keys.toList()}');
 
-      // Get world info name
-      final name = json['name']?.toString() ??
-          json['originalData']?['name']?.toString() ??
-          file.name.replaceAll('.json', '');
-      final description = json['description']?.toString();
+      // S26: Ignore imported `isGlobal: true` by default; require explicit
+      // user opt-in before applying an imported lorebook globally to all chats.
+      var effectiveIsGlobal = false;
+      if (prepared.fileRequestedGlobal) {
+        if (!context.mounted) return;
+        final optInGlobal = await _confirmGlobalWorldInfoImport(
+          context,
+          lorebookName: prepared.name,
+        );
+        if (optInGlobal == null) {
+          _log('User cancelled world info import');
+          return;
+        }
+        effectiveIsGlobal = optInGlobal;
+      }
 
-      _log('Creating world info: $name');
+      _log('Creating world info: ${prepared.name} (isGlobal=$effectiveIsGlobal)');
 
-      await ref.read(worldInfoNotifierProvider.notifier).createWorldInfo(
-            name: name,
-            description: description,
-            isGlobal: json['isGlobal'] == true,
-          );
-
-      // Import entries with full ST field fidelity (position, constant,
-      // order, probability, timed effects, recursion flags, role, ...)
-      final createdWorldInfos =
-          ref.read(worldInfoNotifierProvider).valueOrNull ?? [];
+      // S26: Always capture the newly created WorldInfo instance directly by
+      // its returned ID so entries are never merged into an existing lorebook
+      // that happens to share a name.
       final createdWorldInfo =
-          createdWorldInfos.firstWhere((w) => w.name == name);
+          await ref.read(worldInfoNotifierProvider.notifier).createWorldInfo(
+                name: prepared.name,
+                description: prepared.description,
+                isGlobal: effectiveIsGlobal,
+              );
 
       final parsedEntries =
-          WorldInfoImport.parseEntries(json, createdWorldInfo.id);
+          WorldInfoImport.parseEntries(prepared.json, createdWorldInfo.id);
       _log(
           'Adding ${parsedEntries.length} entries to world info: ${createdWorldInfo.id}');
 
@@ -322,7 +461,7 @@ class WorldInfoScreen extends ConsumerWidget {
 
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(l10n!.importedAndApplied(name))),
+          SnackBar(content: Text(l10n.importedAndApplied(prepared.name))),
         );
       }
     } catch (e, st) {
@@ -335,6 +474,55 @@ class WorldInfoScreen extends ConsumerWidget {
         );
       }
     }
+  }
+
+  static Future<bool?> _confirmGlobalWorldInfoImport(
+    BuildContext context, {
+    required String lorebookName,
+  }) {
+    var applyGlobally = false;
+    return showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) {
+          final l10n = AppLocalizations.of(dialogContext);
+          return AlertDialog(
+            title: Text(l10n.import),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Importing "$lorebookName" as a new lorebook. '
+                  'The file requested global scope, which is disabled by default '
+                  'so imported lorebooks cannot silently inject context into every chat.',
+                ),
+                const SizedBox(height: 12),
+                CheckboxListTile(
+                  key: const Key('world-info-import-global-opt-in'),
+                  contentPadding: EdgeInsets.zero,
+                  value: applyGlobally,
+                  onChanged: (value) =>
+                      setDialogState(() => applyGlobally = value ?? false),
+                  title: Text(l10n.globalScope),
+                  subtitle: Text(l10n.applyToAllChats),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext, null),
+                child: Text(l10n.cancel),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogContext, applyGlobally),
+                child: Text(l10n.import),
+              ),
+            ],
+          );
+        },
+      ),
+    );
   }
 }
 
@@ -509,20 +697,14 @@ class _WorldInfoCard extends StatelessWidget {
       BuildContext context, WorldInfo worldInfo) async {
     final shareOrigin = sharePositionOrigin(context);
     try {
-      final json = worldInfo.toJson();
-      final jsonString = const JsonEncoder.withIndent('  ').convert(json);
-
-      final tempDir = await getTemporaryDirectory();
-      final fileName =
-          '${worldInfo.name.replaceAll(RegExp(r'[^\w\s-]'), '_')}.json';
-      final file = File('${tempDir.path}/$fileName');
-      await file.writeAsString(jsonString);
-
-      await SharePlus.instance.share(ShareParams(
-        files: [XFile(file.path)],
-        subject: 'NativeTavern World Info: ${worldInfo.name}',
-        sharePositionOrigin: shareOrigin,
-      ));
+      await WorldInfoScreen.exportWorldInfoTempFile(
+        worldInfo,
+        shareFile: (file) => SharePlus.instance.share(ShareParams(
+          files: [XFile(file.path)],
+          subject: 'NativeTavern World Info: ${worldInfo.name}',
+          sharePositionOrigin: shareOrigin,
+        )),
+      );
     } catch (e) {
       if (context.mounted) {
         final l10n = AppLocalizations.of(context);

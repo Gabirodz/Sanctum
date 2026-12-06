@@ -2,8 +2,10 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/venice_egress_guard.dart';
 import 'package:native_tavern/domain/services/stt_service.dart';
 import 'package:native_tavern/l10n/generated/app_localizations.dart';
+import 'package:native_tavern/presentation/providers/settings_providers.dart';
 import 'package:native_tavern/presentation/providers/stt_providers.dart';
 import 'package:native_tavern/presentation/theme/app_theme.dart';
 
@@ -13,9 +15,12 @@ class STTSettingsScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final settings = ref.watch(sttSettingsProvider);
+    final llmConfig = ref.watch(llmConfigProvider);
     final session = ref.watch(sttSessionProvider);
     final available = ref.watch(sttAvailableProvider);
     final l10n = AppLocalizations.of(context);
+    final showVeniceEgressWarning =
+        isVeniceE2eeActive(llmConfig) && settings.provider.isRemote;
 
     return Scaffold(
       appBar: AppBar(
@@ -37,6 +42,12 @@ class STTSettingsScreen extends ConsumerWidget {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          if (showVeniceEgressWarning)
+            buildVeniceEgressWarningBanner(
+              featureName:
+                  'Remote Speech-to-Text (${settings.provider.displayName})',
+              destinationLabel: settings.effectiveEndpoint,
+            ),
           if (session.message != null && _isFailure(session.phase))
             _StatusPanel(
               message: session.message!,
@@ -297,52 +308,73 @@ class STTSettingsScreen extends ConsumerWidget {
     final keyController = TextEditingController(text: settings.apiKey);
     final modelController = TextEditingController(text: settings.model);
     final l10n = AppLocalizations.of(context);
+    String? endpointError;
     await showDialog<void>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text(settings.provider.displayName),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: endpointController,
-                keyboardType: TextInputType.url,
-                decoration: InputDecoration(
-                  labelText: l10n.apiEndpoint,
-                  hintText: settings.effectiveEndpoint,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: Text(settings.provider.displayName),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: endpointController,
+                  keyboardType: TextInputType.url,
+                  decoration: InputDecoration(
+                    labelText: l10n.apiEndpoint,
+                    hintText: settings.effectiveEndpoint,
+                    errorText: endpointError,
+                    errorMaxLines: 3,
+                  ),
+                  onChanged: (_) => setDialogState(() {
+                    endpointError = null;
+                  }),
                 ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: keyController,
-                obscureText: true,
-                decoration: InputDecoration(labelText: l10n.apiKey),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: modelController,
-                decoration: InputDecoration(labelText: l10n.model),
-              ),
-            ],
+                const SizedBox(height: 12),
+                TextField(
+                  controller: keyController,
+                  obscureText: true,
+                  decoration: InputDecoration(labelText: l10n.apiKey),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: modelController,
+                  decoration: InputDecoration(labelText: l10n.model),
+                ),
+              ],
+            ),
           ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: Text(l10n.cancel),
+            ),
+            FilledButton(
+              onPressed: () async {
+                final result = await confirmAndValidateApiEndpoint(
+                  dialogContext,
+                  endpointController.text,
+                  allowEmpty: settings.provider != STTProvider.selfHosted,
+                );
+                if (!dialogContext.mounted) return;
+                if (!result.allowed) {
+                  setDialogState(() {
+                    endpointError = result.errorMessage ??
+                        'Only https:// (or loopback/opted-in LAN http://) endpoints are allowed.';
+                  });
+                  return;
+                }
+                final notifier = ref.read(sttSettingsProvider.notifier);
+                notifier.setApiEndpoint(endpointController.text.trim());
+                notifier.setApiKey(keyController.text);
+                notifier.setModel(modelController.text);
+                Navigator.pop(dialogContext);
+              },
+              child: Text(l10n.save),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: Text(l10n.cancel),
-          ),
-          FilledButton(
-            onPressed: () {
-              final notifier = ref.read(sttSettingsProvider.notifier);
-              notifier.setApiEndpoint(endpointController.text);
-              notifier.setApiKey(keyController.text);
-              notifier.setModel(modelController.text);
-              Navigator.pop(dialogContext);
-            },
-            child: Text(l10n.save),
-          ),
-        ],
       ),
     );
     endpointController.dispose();

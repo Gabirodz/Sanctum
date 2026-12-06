@@ -129,21 +129,32 @@ void main() {
       );
     });
 
-    test('read-only tools run after an explicit settings grant', () async {
+    test('read-only tools obey S23 global approval boundary after settings grant',
+        () async {
       final approvals = <ToolExecutionPreview>[];
       final audit = MemoryToolExecutionAuditRepository();
       final variables = _FakeVariableReader(
         globalValues: const {'hp': 12},
+        localValues: const {
+          'chat-active': {'local_hp': 9},
+        },
       );
       final worldInfo = _worldInfo(
         id: 'global-book',
         name: 'Places',
         content: 'The moon castle stands above the silver lake.',
       );
+      final charWorldInfo = _worldInfo(
+        id: 'char-book',
+        name: 'Alice Notes',
+        content: 'Alice remembers the moon castle.',
+        isGlobal: false,
+        characterId: 'char-a',
+      );
       final service = BuiltInToolExecutionService(
         registry: _registry(
           variableReader: variables,
-          worldInfoSource: _FakeWorldInfoSource([worldInfo]),
+          worldInfoSource: _FakeWorldInfoSource([worldInfo, charWorldInfo]),
         ),
         auditRepository: audit,
       );
@@ -152,7 +163,14 @@ void main() {
         ReadVariableToolExecutor.toolName,
         SearchWorldInfoToolExecutor.toolName,
       });
+      final chatContext = ToolInvocationContext(
+        maxDepth: 1,
+        cancellationToken: ToolCancellationController().token,
+        currentChatId: 'chat-active',
+        currentCharacterId: 'char-a',
+      );
 
+      // Local-only / current-chat read tools run without approval prompts.
       final dice = await service.execute(
         service.prepare(_call(
           RollDiceToolExecutor.toolName,
@@ -164,12 +182,71 @@ void main() {
           return ToolApprovalDecision.approveOnce;
         },
       );
+      final localVariable = await service.execute(
+        service.prepare(_call(
+          ReadVariableToolExecutor.toolName,
+          const {'scope': 'local', 'name': 'local_hp'},
+        )),
+        permissions: permissions,
+        invocationContext: chatContext,
+        requestApproval: (preview) async {
+          approvals.add(preview);
+          return ToolApprovalDecision.approveOnce;
+        },
+      );
+      final charSearch = await service.execute(
+        service.prepare(_call(
+          SearchWorldInfoToolExecutor.toolName,
+          const {'query': 'moon castle', 'scope': 'character'},
+        )),
+        permissions: permissions,
+        invocationContext: chatContext,
+        requestApproval: (preview) async {
+          approvals.add(preview);
+          return ToolApprovalDecision.approveOnce;
+        },
+      );
+
+      expect(dice.status, ToolResultStatus.succeeded);
+      expect(_output(dice)['rolls'], hasLength(2));
+      expect(localVariable.status, ToolResultStatus.succeeded);
+      expect(_output(localVariable), containsPair('value', 9));
+      expect(charSearch.status, ToolResultStatus.succeeded);
+      expect(_output(charSearch)['match_count'], 1);
+      expect(approvals, isEmpty);
+
+      // S23: Global variables and global world info MUST require explicit
+      // one-time user approval and fail closed when no approval handler is set.
+      final unapprovedGlobalVar = await service.execute(
+        service.prepare(_call(
+          ReadVariableToolExecutor.toolName,
+          const {'scope': 'global', 'name': 'hp'},
+        )),
+        permissions: permissions,
+      );
+      final unapprovedGlobalSearch = await service.execute(
+        service.prepare(_call(
+          SearchWorldInfoToolExecutor.toolName,
+          const {'query': 'moon castle'},
+        )),
+        permissions: permissions,
+      );
+      expect(unapprovedGlobalVar.status, ToolResultStatus.failed);
+      expect(_errorCode(unapprovedGlobalVar), 'approval_required');
+      expect(unapprovedGlobalSearch.status, ToolResultStatus.failed);
+      expect(_errorCode(unapprovedGlobalSearch), 'approval_required');
+
+      // With explicit one-time user approval, global reads succeed.
       final variable = await service.execute(
         service.prepare(_call(
           ReadVariableToolExecutor.toolName,
           const {'scope': 'global', 'name': 'hp'},
         )),
         permissions: permissions,
+        requestApproval: (preview) async {
+          approvals.add(preview);
+          return ToolApprovalDecision.approveOnce;
+        },
       );
       final search = await service.execute(
         service.prepare(_call(
@@ -177,23 +254,20 @@ void main() {
           const {'query': 'moon castle'},
         )),
         permissions: permissions,
+        requestApproval: (preview) async {
+          approvals.add(preview);
+          return ToolApprovalDecision.approveOnce;
+        },
       );
 
-      expect(dice.status, ToolResultStatus.succeeded);
-      expect(_output(dice)['rolls'], hasLength(2));
+      expect(variable.status, ToolResultStatus.succeeded);
       expect(_output(variable), containsPair('value', 12));
+      expect(search.status, ToolResultStatus.succeeded);
       expect(_output(search)['match_count'], 1);
-      expect(approvals, isEmpty);
-      final records = await audit.readRecent();
-      expect(records, hasLength(3));
-      expect(
-        records.every(
-          (record) =>
-              record.authorizationSource ==
-              ToolAuthorizationSource.userSettings,
-        ),
-        isTrue,
-      );
+      expect(approvals, hasLength(2));
+      expect(approvals.every((p) => p.requiresConfirmation), isTrue);
+      final records = await audit.readRecent(limit: 10);
+      expect(records, hasLength(7));
     });
 
     test('write tools require one-time approval and cannot self-authorize',
@@ -233,6 +307,168 @@ void main() {
         )),
         _builtInError('invalid_arguments'),
       );
+    });
+
+    test('R13: scopes read_variable strictly to active chat and fails closed without scope',
+        () async {
+      final variables = _FakeVariableReader(
+        localValues: const {
+          'chat-active': {'secret': 'active-chat-secret'},
+          'chat-other': {'secret': 'other-chat-private-secret'},
+        },
+      );
+      final audit = MemoryToolExecutionAuditRepository();
+      final service = BuiltInToolExecutionService(
+        registry: _registry(variableReader: variables),
+        auditRepository: audit,
+      );
+      final permissions = ToolPermissionSnapshot.fromUserSettings(
+        const {ReadVariableToolExecutor.toolName},
+      );
+
+      // 1. Missing active chat scope -> denied (fail closed).
+      final unscoped = await service.execute(
+        service.prepare(_call(
+          ReadVariableToolExecutor.toolName,
+          const {'scope': 'local', 'chat_id': 'chat-other', 'name': 'secret'},
+        )),
+        permissions: permissions,
+      );
+      expect(unscoped.status, ToolResultStatus.failed);
+      expect(_errorCode(unscoped), 'forbidden_scope');
+
+      // 2. Cross-chat read attempt -> denied.
+      final crossChat = await service.execute(
+        service.prepare(_call(
+          ReadVariableToolExecutor.toolName,
+          const {'scope': 'local', 'chat_id': 'chat-other', 'name': 'secret'},
+        )),
+        permissions: permissions,
+        invocationContext: ToolInvocationContext(
+          maxDepth: 1,
+          cancellationToken: ToolCancellationController().token,
+          currentChatId: 'chat-active',
+        ),
+      );
+      expect(crossChat.status, ToolResultStatus.failed);
+      expect(_errorCode(crossChat), 'forbidden_scope');
+      expect(jsonEncode(crossChat.output), isNot(contains('other-chat-private-secret')));
+
+      // 3. Matching active chat (explicit or omitted chat_id) -> succeeds.
+      final activeExplicit = await service.execute(
+        service.prepare(_call(
+          ReadVariableToolExecutor.toolName,
+          const {'scope': 'local', 'chat_id': 'chat-active', 'name': 'secret'},
+        )),
+        permissions: permissions,
+        invocationContext: ToolInvocationContext(
+          maxDepth: 1,
+          cancellationToken: ToolCancellationController().token,
+          currentChatId: 'chat-active',
+        ),
+      );
+      expect(activeExplicit.status, ToolResultStatus.succeeded);
+      expect(_output(activeExplicit)['value'], 'active-chat-secret');
+
+      final activeOmitted = await service.execute(
+        service.prepare(_call(
+          ReadVariableToolExecutor.toolName,
+          const {'scope': 'local', 'name': 'secret'},
+        )),
+        permissions: permissions,
+        invocationContext: ToolInvocationContext(
+          maxDepth: 1,
+          cancellationToken: ToolCancellationController().token,
+          currentChatId: 'chat-active',
+        ),
+      );
+      expect(activeOmitted.status, ToolResultStatus.succeeded);
+      expect(_output(activeOmitted)['value'], 'active-chat-secret');
+    });
+
+    test('R13: scopes search_world_info to active character and allowed world infos',
+        () async {
+      final globalBook = _worldInfo(
+        id: 'wi-global',
+        name: 'Global Lore',
+        content: 'Shared moon castle lore.',
+        isGlobal: true,
+      );
+      final activeCharBook = _worldInfo(
+        id: 'wi-char-a',
+        name: 'Alice Lore',
+        content: 'Alice moon castle diary.',
+        isGlobal: false,
+        characterId: 'char-a',
+      );
+      final foreignCharBook = _worldInfo(
+        id: 'wi-char-b',
+        name: 'Bob Secret Lore',
+        content: 'Bob private moon castle vault key.',
+        isGlobal: false,
+        characterId: 'char-b',
+      );
+      final service = BuiltInToolExecutionService(
+        registry: _registry(
+          worldInfoSource: _FakeWorldInfoSource([
+            globalBook,
+            activeCharBook,
+            foreignCharBook,
+          ]),
+        ),
+      );
+      final permissions = ToolPermissionSnapshot.fromUserSettings(
+        const {SearchWorldInfoToolExecutor.toolName},
+      );
+      final contextForAlice = ToolInvocationContext(
+        maxDepth: 1,
+        cancellationToken: ToolCancellationController().token,
+        currentChatId: 'chat-a',
+        currentCharacterId: 'char-a',
+        allowedWorldInfoIds: const {'wi-global', 'wi-char-a'},
+      );
+
+      // Foreign character_id is explicitly rejected.
+      final foreignChar = await service.execute(
+        service.prepare(_call(
+          SearchWorldInfoToolExecutor.toolName,
+          const {'query': 'moon castle', 'character_id': 'char-b'},
+        )),
+        permissions: permissions,
+        invocationContext: contextForAlice,
+      );
+      expect(foreignChar.status, ToolResultStatus.failed);
+      expect(_errorCode(foreignChar), 'forbidden_scope');
+
+      // Disallowed world_info_id is explicitly rejected.
+      final foreignBook = await service.execute(
+        service.prepare(_call(
+          SearchWorldInfoToolExecutor.toolName,
+          const {'query': 'moon castle', 'world_info_id': 'wi-char-b'},
+        )),
+        permissions: permissions,
+        invocationContext: contextForAlice,
+      );
+      expect(foreignBook.status, ToolResultStatus.failed);
+      expect(_errorCode(foreignBook), 'forbidden_scope');
+
+      // Unfiltered query (includes global lore) requires explicit approval (S23)
+      // and returns global + active character entries, never Bob's.
+      final allowed = await service.execute(
+        service.prepare(_call(
+          SearchWorldInfoToolExecutor.toolName,
+          const {'query': 'moon castle'},
+        )),
+        permissions: permissions,
+        invocationContext: contextForAlice,
+        requestApproval: (_) async => ToolApprovalDecision.approveOnce,
+      );
+      expect(allowed.status, ToolResultStatus.succeeded);
+      final results = _output(allowed)['results'] as List<dynamic>;
+      final returnedIds =
+          results.map((r) => (r as Map)['world_info_id']).toSet();
+      expect(returnedIds, equals({'wi-global', 'wi-char-a'}));
+      expect(jsonEncode(allowed.output), isNot(contains('Bob private')));
     });
   });
 
@@ -538,12 +774,15 @@ WorldInfo _worldInfo({
   required String id,
   required String name,
   required String content,
+  bool isGlobal = true,
+  String? characterId,
 }) {
   final now = DateTime.utc(2026, 8, 8);
   return WorldInfo(
     id: id,
     name: name,
-    isGlobal: true,
+    isGlobal: isGlobal,
+    characterId: characterId,
     createdAt: now,
     modifiedAt: now,
     entries: [
@@ -594,10 +833,11 @@ final class _FakeImageGenerator implements ToolImageGenerator {
 
 final class _FakeVariableReader implements ToolVariableReader {
   final Map<String, Object?> globalValues;
-  final Map<String, Map<String, Object?>> localValues = const {};
+  final Map<String, Map<String, Object?>> localValues;
 
   _FakeVariableReader({
     this.globalValues = const {},
+    this.localValues = const {},
   });
 
   @override

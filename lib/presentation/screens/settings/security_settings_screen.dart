@@ -7,6 +7,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import 'package:native_tavern/core/security/android_security_channel.dart';
+import 'package:native_tavern/core/security/bounded_zip.dart';
+import 'package:native_tavern/core/security/endpoint_security_policy.dart';
 import 'package:native_tavern/core/security/vault_key_derivation.dart';
 import 'package:native_tavern/core/security/vault_service.dart';
 import 'package:native_tavern/core/services/initialization_service.dart';
@@ -42,6 +44,10 @@ class SecuritySettingsScreen extends ConsumerStatefulWidget {
   /// Optional file-pick hook for encrypted backups (for tests).
   final Future<String?> Function()? onPickEncryptedBackup;
 
+  /// Optional store override for explicitly opted-in LAN `http://` hosts
+  /// (defaults to [LanHttpAllowlistStore.instance]).
+  final LanHttpAllowlistStore? lanAllowlistStore;
+
   const SecuritySettingsScreen({
     super.key,
     this.controller,
@@ -49,6 +55,7 @@ class SecuritySettingsScreen extends ConsumerStatefulWidget {
     this.backupService,
     this.onSaveEncryptedBackup,
     this.onPickEncryptedBackup,
+    this.lanAllowlistStore,
   });
 
   @override
@@ -324,8 +331,17 @@ class _SecuritySettingsScreenState
         }
         final selected = picked.files.single;
         if (selected.path != null) {
-          payload = await File(selected.path!).readAsString();
+          final bytes = await BoundedZipReader.readFileWithCap(
+            File(selected.path!),
+            maxBytes: EncryptedBackupCrypto.maxJsonEnvelopeBytes,
+            label: 'encrypted backup',
+          );
+          payload = utf8.decode(bytes);
         } else if (selected.bytes != null) {
+          if (selected.bytes!.length >
+              EncryptedBackupCrypto.maxJsonEnvelopeBytes) {
+            throw const FormatException('Backup file exceeds maximum size.');
+          }
           payload = utf8.decode(selected.bytes!);
         }
       }
@@ -375,6 +391,27 @@ class _SecuritySettingsScreenState
     } catch (error) {
       _showSnackBar(
         _cleanErrorMessage(error, 'Failed to import encrypted backup.'),
+        isError: true,
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isBusy = false);
+      }
+    }
+  }
+
+  Future<void> _handleRevokeLanHost(
+    LanHttpAllowlistStore store,
+    String host,
+  ) async {
+    if (_isBusy) return;
+    setState(() => _isBusy = true);
+    try {
+      await store.removeHost(host);
+      _showSnackBar('Revoked cleartext HTTP access for $host.');
+    } catch (error) {
+      _showSnackBar(
+        _cleanErrorMessage(error, 'Failed to revoke LAN host.'),
         isError: true,
       );
     } finally {
@@ -517,6 +554,17 @@ class _SecuritySettingsScreenState
           _buildSectionHeader(
             theme,
             colorScheme,
+            'Allowed LAN HTTP Hosts',
+          ),
+          _buildLanAllowlistSection(
+            theme,
+            colorScheme,
+            widget.lanAllowlistStore ?? LanHttpAllowlistStore.instance,
+          ),
+          const Divider(height: 24),
+          _buildSectionHeader(
+            theme,
+            colorScheme,
             'Danger Zone',
             isDanger: true,
           ),
@@ -535,8 +583,9 @@ class _SecuritySettingsScreenState
               ),
             ),
             subtitle: const Text(
-              'Permanently delete your encrypted database, chats, characters, '
-              'and local settings',
+              'Permanently delete the encrypted database, chats, characters, '
+              'imported media & Live2D files, drafts, MCP tokens, audit logs, '
+              'caches, keystore secret, and local settings',
             ),
             onTap: controller == null
                 ? null
@@ -544,6 +593,55 @@ class _SecuritySettingsScreenState
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildLanAllowlistSection(
+    ThemeData theme,
+    ColorScheme colorScheme,
+    LanHttpAllowlistStore store,
+  ) {
+    return ListenableBuilder(
+      listenable: store,
+      builder: (BuildContext context, Widget? _) {
+        final hosts = store.allowedHosts.toList()..sort();
+        if (hosts.isEmpty) {
+          return const ListTile(
+            key: Key('security-lan-allowlist-empty'),
+            leading: Icon(Icons.https_outlined),
+            title: Text('No Cleartext LAN Hosts Allowed'),
+            subtitle: Text(
+              'All non-loopback API endpoints currently require HTTPS.',
+            ),
+          );
+        }
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: hosts.map((String host) {
+            return ListTile(
+              key: Key('security-lan-host-$host'),
+              leading: Icon(
+                Icons.lan_rounded,
+                color: colorScheme.tertiary,
+              ),
+              title: Text(host),
+              subtitle: const Text(
+                'Explicitly opted-in for cleartext http:// on your local network',
+              ),
+              trailing: TextButton(
+                key: Key('security-lan-revoke-$host'),
+                onPressed: _isBusy
+                    ? null
+                    : () => _handleRevokeLanHost(store, host),
+                style: TextButton.styleFrom(
+                  foregroundColor: colorScheme.error,
+                ),
+                child: const Text('Revoke'),
+              ),
+            );
+          }).toList(growable: false),
+        );
+      },
     );
   }
 
@@ -679,13 +777,25 @@ class _SecuritySettingsScreenState
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'SQLCipher encrypts the local database (chats, character '
-                      'metadata, personas, world info, API keys, and settings). '
-                      'Exported files and cached media assets on disk are '
-                      'stored outside the SQLite database. Zero-recovery '
-                      'encryption: your passphrase is never stored on disk or '
-                      'sent to any server. If forgotten, local database data '
-                      'cannot be recovered.',
+                      'Encrypted in SQLCipher vault: chats, messages, '
+                      'character cards, personas, world info, memory records, '
+                      'AI presets, and all API keys (LLM, TTS, STT, image '
+                      'generation, translation, embeddings).\n\n'
+                      'Stored unencrypted in app sandbox: saved media files '
+                      '(avatars, chat images, backgrounds, sprites, '
+                      'attachments, Live2D assets), MCP server configuration '
+                      '(mcp/settings.json — bearer tokens are stored in device '
+                      'secure storage), local backups (backups/), drafts '
+                      '(e.g. RPG drafts in app support storage), the rotated '
+                      'external-call domain audit log '
+                      '(audit/external_calls.jsonl — metadata only, no '
+                      'prompts), and temporary exports or TTS/STT audio files '
+                      'in temp/cache directories.\n\n'
+                      'Zero-recovery & device binding: your passphrase is '
+                      'never stored on disk or sent to any server, and on '
+                      'Android the vault key is bound to the device Keystore. '
+                      'Losing the passphrase or device Keystore without an '
+                      'encrypted backup makes local vault data unrecoverable.',
                       style: theme.textTheme.bodySmall?.copyWith(
                         color: colorScheme.onSurfaceVariant,
                       ),
@@ -1057,8 +1167,10 @@ class _WipeLocalVaultDialogState extends State<_WipeLocalVaultDialog> {
         children: <Widget>[
           Text(
             'This will permanently delete your encrypted local database, '
-            'chats, characters, personas, and settings. This action cannot '
-            'be undone.',
+            'chats, characters, personas, worlds, imported media & Live2D '
+            'assets, audit logs, caches, device keystore secret, and local '
+            'preferences. External cloud/exported backups are not affected. '
+            'This action cannot be undone.',
             style: theme.textTheme.bodyMedium,
           ),
           const SizedBox(height: 16),

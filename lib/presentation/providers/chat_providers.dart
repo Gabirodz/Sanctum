@@ -340,8 +340,11 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
     final runtime = _ref.read(toolRuntimeProvider.notifier);
     final handle = runtime.beginGeneration(chatId);
     try {
+      final activeCharacterId =
+          state.currentResponderId ?? state.character?.id ?? state.chat?.characterId;
       final result = await _ref.read(toolGenerationLoopProvider).run(
             chatId: chatId,
+            characterId: activeCharacterId,
             messages: messages,
             config: config,
             settings: settings,
@@ -576,7 +579,9 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
       }
     } catch (e, stackTrace) {
       if (loadGeneration != _chatLoadGeneration) return;
-      debugPrint('❌ ChatProvider error: $e\n$stackTrace');
+      if (kDebugMode) {
+        debugPrint('❌ ChatProvider error: $e\n$stackTrace');
+      }
       state = ActiveChatState(isLoading: false, error: e.toString());
     }
   }
@@ -611,7 +616,9 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
         isLoadingOlderMessages: false,
       );
     } catch (e, stackTrace) {
-      debugPrint('❌ ChatProvider loadOlderMessages error: $e\n$stackTrace');
+      if (kDebugMode) {
+        debugPrint('❌ ChatProvider loadOlderMessages error: $e\n$stackTrace');
+      }
       state =
           state.copyWith(isLoadingOlderMessages: false, error: e.toString());
     }
@@ -630,7 +637,9 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
         isLoadingOlderMessages: false,
       );
     } catch (e, stackTrace) {
-      debugPrint('❌ ChatProvider load context error: $e\n$stackTrace');
+      if (kDebugMode) {
+        debugPrint('❌ ChatProvider load context error: $e\n$stackTrace');
+      }
       state =
           state.copyWith(isLoadingOlderMessages: false, error: e.toString());
       rethrow;
@@ -790,7 +799,9 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
 
       return chat.id;
     } catch (e, stackTrace) {
-      debugPrint('❌ ChatProvider createChat error: $e\n$stackTrace');
+      if (kDebugMode) {
+        debugPrint('❌ ChatProvider createChat error: $e\n$stackTrace');
+      }
       state = state.copyWith(isLoading: false, error: e.toString());
       return null;
     }
@@ -898,7 +909,9 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
 
       return chat.id;
     } catch (e, stackTrace) {
-      debugPrint('❌ ChatProvider createGroupChat error: $e\n$stackTrace');
+      if (kDebugMode) {
+        debugPrint('❌ ChatProvider createGroupChat error: $e\n$stackTrace');
+      }
       state = state.copyWith(isLoading: false, error: e.toString());
       return null;
     }
@@ -1037,7 +1050,10 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
         state = state.copyWith(isGenerating: false);
         return;
       }
-      debugPrint('❌ ChatProvider sendMessage error: $e\n$stackTrace');
+      _discardTrailingEmptyAssistantPlaceholder();
+      if (kDebugMode) {
+        debugPrint('❌ ChatProvider sendMessage error: $e\n$stackTrace');
+      }
       state = state.copyWith(isGenerating: false, error: e.toString());
     }
   }
@@ -1155,7 +1171,10 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
         state = state.copyWith(isGenerating: false);
         return;
       }
-      debugPrint('❌ ChatProvider regenerateLastMessage error: $e\n$stackTrace');
+      if (kDebugMode) {
+        debugPrint(
+            '❌ ChatProvider regenerateLastMessage error: $e\n$stackTrace');
+      }
       state = state.copyWith(isGenerating: false, error: e.toString());
     }
   }
@@ -1423,7 +1442,9 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
         state = state.copyWith(isGenerating: false);
         return;
       }
-      debugPrint('❌ ChatProvider swipeGenerate error: $e\n$stackTrace');
+      if (kDebugMode) {
+        debugPrint('❌ ChatProvider swipeGenerate error: $e\n$stackTrace');
+      }
       state = state.copyWith(isGenerating: false, error: e.toString());
     }
   }
@@ -1625,9 +1646,12 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
         state = state.copyWith(isGenerating: false);
         return;
       }
-      debugPrint(
-        '❌ ChatProvider _generateAssistantResponse error: $e\n$stackTrace',
-      );
+      _discardTrailingEmptyAssistantPlaceholder();
+      if (kDebugMode) {
+        debugPrint(
+          '❌ ChatProvider _generateAssistantResponse error: $e\n$stackTrace',
+        );
+      }
       state = state.copyWith(isGenerating: false, error: e.toString());
     }
   }
@@ -1660,9 +1684,11 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
       );
       // Use recent messages for building context
       chatMessages = recentMessages;
-      debugPrint(
-        '📝 Using summary + ${chatMessages.length} recent messages for context',
-      );
+      if (kDebugMode) {
+        debugPrint(
+          '📝 Using summary + ${chatMessages.length} recent messages for context',
+        );
+      }
     }
 
     // Find matching World Info entries
@@ -1779,9 +1805,11 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
         chatId: state.chat!.id,
       );
       messages.add({'role': 'assistant', 'content': summaryMessage.content});
-      debugPrint(
-        '📌 Added summary to context: ${latestSummary.content.substring(0, min(100, latestSummary.content.length))}...',
-      );
+      if (kDebugMode) {
+        debugPrint(
+          '📌 Added summary to context (${latestSummary.content.length} chars)',
+        );
+      }
     }
 
     // Add chat messages with depth-based injections
@@ -1950,28 +1978,13 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
       messages.addAll(sectionMessages);
     }
 
-    // Debug logging
-    print('=== Built Context Messages ===');
-    print('Total messages: ${messages.length}');
-    print('Pre-chat sections: ${preChatSections.length}');
-    print('Post-chat sections: ${postChatSections.length}');
-    print('Depth-based sections: ${depthBasedSections.length}');
-    print('Chat messages: ${chatMessages.length}');
-    for (var i = 0; i < messages.length; i++) {
-      final msg = messages[i];
-      final content = msg['content'];
-      String preview;
-      if (content is String) {
-        preview =
-            content.length > 100 ? '${content.substring(0, 100)}...' : content;
-      } else if (content is List) {
-        preview = '[Multimodal: ${content.length} parts]';
-      } else {
-        preview = content.toString();
-      }
-      print('[$i] ${msg['role']}: $preview');
+    if (kDebugMode) {
+      debugPrint(
+        'Built context messages: total=${messages.length}, '
+        'preChat=${preChatSections.length}, postChat=${postChatSections.length}, '
+        'depth=${depthBasedSections.length}, chat=${chatMessages.length}',
+      );
     }
-    print('=== End Context Messages ===');
 
     return _applyContextContributors(
       messages,
@@ -2392,9 +2405,11 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
         chatId: state.chat!.id,
       );
       messages.add({'role': 'assistant', 'content': summaryMessage.content});
-      debugPrint(
-        '📌 Added summary to context: ${latestSummary.content.substring(0, min(100, latestSummary.content.length))}...',
-      );
+      if (kDebugMode) {
+        debugPrint(
+          '📌 Added summary to context (${latestSummary.content.length} chars)',
+        );
+      }
     }
 
     // Add chat messages with depth-based injections
@@ -2566,65 +2581,15 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
     }.toList();
 
     // Debug logging - Enhanced for troubleshooting
-    debugPrint(
-      '\n╔══════════════════════════════════════════════════════════════',
-    );
-    debugPrint('║ 🌍 WORLD INFO DEBUG - Finding matching entries');
-    debugPrint(
-      '╠══════════════════════════════════════════════════════════════',
-    );
-    debugPrint('║ Current character: ${character.name} (ID: ${character.id})');
-    debugPrint('║ Active IDs from provider: $activeIds');
-    debugPrint('║ Total world infos in database: ${allWorldInfos.length}');
-    debugPrint(
-      '╠──────────────────────────────────────────────────────────────',
-    );
-
-    for (final wi in allWorldInfos) {
-      final included = allWorldInfoIds.contains(wi.id);
-      final isGlobalMatch = wi.isGlobal;
-      final isCharacterMatch = wi.characterId == character.id;
-      final isManuallyActive = activeIds.contains(wi.id);
-
-      final status = included ? '✅ INCLUDED' : '❌ EXCLUDED';
-      final reasons = <String>[];
-      if (!wi.enabled) reasons.add('disabled');
-      if (isGlobalMatch) reasons.add('global (isGlobal=true)');
-      if (isCharacterMatch) reasons.add('linked to this character');
-      if (isManuallyActive) reasons.add('manually activated');
-
-      debugPrint('║');
-      debugPrint('║ $status ${wi.name}');
-      debugPrint('║   • ID: ${wi.id}');
-      debugPrint('║   • Entries: ${wi.entries.length}');
-      debugPrint('║   • enabled: ${wi.enabled}');
-      debugPrint('║   • isGlobal: ${wi.isGlobal}');
+    if (kDebugMode) {
       debugPrint(
-        '║   • characterId: ${wi.characterId ?? "null (not linked to any character)"}',
+        'WorldInfo lookup: characterId=${character.id}, '
+        'totalWorldInfos=${allWorldInfos.length}, '
+        'selectedIds=${allWorldInfoIds.length}',
       );
-      if (reasons.isNotEmpty) {
-        debugPrint('║   • Reasons: ${reasons.join(", ")}');
-      }
-      if (!wi.enabled) {
-        debugPrint('║   ⚠️ World Info is DISABLED - will not be used!');
-      }
-      if (!wi.isGlobal && wi.characterId == null && !isManuallyActive) {
-        debugPrint(
-          '║   ℹ️ Not global and not linked - enable isGlobal to use with all characters',
-        );
-      }
     }
 
-    debugPrint(
-      '╠──────────────────────────────────────────────────────────────',
-    );
-    debugPrint('║ Final world info IDs to search: $allWorldInfoIds');
-    debugPrint(
-      '╚══════════════════════════════════════════════════════════════\n',
-    );
-
     if (allWorldInfoIds.isEmpty) {
-      debugPrint('⚠️ No world info IDs to search - returning empty list');
       return [];
     }
 
@@ -2640,20 +2605,6 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
     }
 
     final contextText = contextBuffer.toString();
-    debugPrint(
-      '\n╔══════════════════════════════════════════════════════════════',
-    );
-    debugPrint('║ 🔍 WORLD INFO MATCHING');
-    debugPrint(
-      '╠══════════════════════════════════════════════════════════════',
-    );
-    debugPrint('║ Context text length: ${contextText.length} chars');
-    debugPrint(
-      '║ Context preview: ${contextText.substring(0, min(200, contextText.length))}...',
-    );
-    debugPrint(
-      '╠──────────────────────────────────────────────────────────────',
-    );
 
     // Find matching entries
     final matchedEntries = await _worldInfoMatcher.findMatchingEntries(
@@ -2661,40 +2612,12 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
       worldInfoIds: allWorldInfoIds,
     );
 
-    debugPrint('║');
-    if (matchedEntries.isEmpty) {
-      debugPrint('║ ⚠️ NO MATCHED ENTRIES!');
-      debugPrint('║ Possible reasons:');
-      debugPrint('║   • World Info is not enabled');
-      debugPrint('║   • Entry is not enabled');
-      debugPrint('║   • Entry is not constant and keys don\'t match context');
+    if (kDebugMode) {
       debugPrint(
-        '║   • World Info is not linked to this character and not global',
+        'WorldInfo matching complete: contextChars=${contextText.length}, '
+        'matchedEntries=${matchedEntries.length}',
       );
-    } else {
-      debugPrint('║ ✅ MATCHED ${matchedEntries.length} ENTRIES:');
-      for (final entry in matchedEntries) {
-        final name = entry.comment.isNotEmpty
-            ? entry.comment
-            : (entry.keys.isEmpty
-                ? "(constant, no keys)"
-                : entry.keys.join(", "));
-        final isConstant = entry.constant || entry.keys.isEmpty;
-        debugPrint('║   • [${entry.position.name}] $name');
-        debugPrint(
-          '║     enabled=${entry.enabled}, constant=${entry.constant}, keys=${entry.keys}',
-        );
-        if (isConstant) {
-          debugPrint('║     → Included as CONSTANT entry');
-        }
-        debugPrint(
-          '║     Content: ${entry.content.substring(0, min(50, entry.content.length))}...',
-        );
-      }
     }
-    debugPrint(
-      '╚══════════════════════════════════════════════════════════════\n',
-    );
 
     return matchedEntries;
   }
@@ -2726,7 +2649,9 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
         }
       } catch (e) {
         // Skip invalid attachments
-        print('Error loading attachment: $e');
+        if (kDebugMode) {
+        debugPrint('Error loading attachment: $e');
+      }
       }
     }
 
@@ -2744,7 +2669,9 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
     if (chat == null) return;
 
     if (!config.autoSummarizeEnabled) {
-      debugPrint('📝 Auto-summarization disabled');
+      if (kDebugMode) {
+        debugPrint('📝 Auto-summarization disabled');
+      }
       return;
     }
 
@@ -2756,11 +2683,15 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
     );
 
     if (!shouldSummarize) {
-      debugPrint('📝 No summarization needed');
+      if (kDebugMode) {
+        debugPrint('📝 No summarization needed');
+      }
       return;
     }
 
-    debugPrint('🔄 Triggering auto-summarization...');
+    if (kDebugMode) {
+      debugPrint('🔄 Triggering auto-summarization...');
+    }
 
     try {
       // Get character and persona for summary context
@@ -2776,11 +2707,15 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
             ); // Subsequent summaries: only new messages
 
       if (messagesToSummarize.isEmpty) {
-        debugPrint('📝 No messages to summarize');
+        if (kDebugMode) {
+          debugPrint('📝 No messages to summarize');
+        }
         return;
       }
 
-      debugPrint('📝 Summarizing ${messagesToSummarize.length} messages...');
+      if (kDebugMode) {
+        debugPrint('📝 Summarizing ${messagesToSummarize.length} messages...');
+      }
 
       // Generate summary
       final summary = await _summarizationService.generateSummary(
@@ -2799,14 +2734,16 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
       // Update state
       state = state.copyWith(chat: updatedChat);
 
-      debugPrint(
-        '✅ Summary created successfully (${updatedSummaries.length} total summaries)',
-      );
-      debugPrint(
-        '📌 Summary preview: ${summary.content.substring(0, min(100, summary.content.length))}...',
-      );
+      if (kDebugMode) {
+        debugPrint(
+          '✅ Summary created successfully (${updatedSummaries.length} total summaries, '
+          '${summary.content.length} chars)',
+        );
+      }
     } catch (e) {
-      debugPrint('❌ Failed to create summary: $e');
+      if (kDebugMode) {
+        debugPrint('❌ Failed to create summary: $e');
+      }
       // Don't fail the entire message sending if summarization fails
     }
   }
@@ -3103,7 +3040,9 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
           );
         }
       } catch (error, stackTrace) {
-        debugPrint('Story write failed: $error\n$stackTrace');
+        if (kDebugMode) {
+          debugPrint('Story write failed: $error\n$stackTrace');
+        }
       }
       return;
     }
@@ -3245,10 +3184,12 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
       );
       await _runPreparedGroupResponse(prepared, config);
     } catch (error, stackTrace) {
-      debugPrint(
-        '❌ ChatProvider group response preparation error: '
-        '$error\n$stackTrace',
-      );
+      if (kDebugMode) {
+        debugPrint(
+          '❌ ChatProvider group response preparation error: '
+          '$error\n$stackTrace',
+        );
+      }
       state = state.copyWith(error: error.toString());
     } finally {
       state = state.copyWith(
@@ -3279,10 +3220,12 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
       for (final prepared in preparedResponses) {
         prepared.session.close();
       }
-      debugPrint(
-        '❌ ChatProvider group response preparation error: '
-        '$error\n$stackTrace',
-      );
+      if (kDebugMode) {
+        debugPrint(
+          '❌ ChatProvider group response preparation error: '
+          '$error\n$stackTrace',
+        );
+      }
       state = state.copyWith(
         isGenerating: false,
         error: error.toString(),
@@ -3432,9 +3375,11 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
     } on ChatGenerationCancelledException {
       _removeEmptyMessage(assistantMessage.id);
     } catch (error, stackTrace) {
-      debugPrint(
-        '❌ ChatProvider group response error: $error\n$stackTrace',
-      );
+      if (kDebugMode) {
+        debugPrint(
+          '❌ ChatProvider group response error: $error\n$stackTrace',
+        );
+      }
       _removeEmptyMessage(assistantMessage.id);
       state = state.copyWith(error: error.toString());
     } finally {

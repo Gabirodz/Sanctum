@@ -3,12 +3,12 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:archive/archive.dart';
 import 'package:charset/charset.dart' as charset;
 import 'package:crypto/crypto.dart';
 import 'package:html/dom.dart' as html_dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:markdown/markdown.dart' as markdown;
+import 'package:native_tavern/core/security/bounded_zip.dart';
 import 'package:path/path.dart' as path;
 import 'package:pdfrx/pdfrx.dart';
 import 'package:xml/xml.dart';
@@ -180,7 +180,11 @@ abstract interface class DataBankPdfTextExtractor {
 }
 
 final class PdfrxDataBankPdfTextExtractor implements DataBankPdfTextExtractor {
-  const PdfrxDataBankPdfTextExtractor();
+  final int maxPages;
+
+  const PdfrxDataBankPdfTextExtractor({
+    this.maxPages = DataBankIngestionService.defaultMaxPdfPageCount,
+  });
 
   @override
   Future<List<DataBankPdfPage>> extractPages(
@@ -201,6 +205,13 @@ final class PdfrxDataBankPdfTextExtractor implements DataBankPdfTextExtractor {
 
       final pages = <DataBankPdfPage>[];
       final totalPages = document.pages.length;
+      if (totalPages > maxPages) {
+        throw DataBankIngestionException(
+          DataBankIngestionFailureCode.corruptDocument,
+          'The PDF has $totalPages pages, exceeding the maximum allowed limit '
+          'of $maxPages pages.',
+        );
+      }
       for (var index = 0; index < totalPages; index++) {
         cancellationToken.throwIfCancelled();
         final pageText = await document.pages[index].loadText();
@@ -235,28 +246,40 @@ final class PdfrxDataBankPdfTextExtractor implements DataBankPdfTextExtractor {
 typedef DataBankStagingDirectoryProvider = Future<Directory> Function();
 
 final class DataBankIngestionService {
+  static const int defaultMaxTextDocumentBytes = 25 * 1024 * 1024;
+  static const int defaultMaxPdfDocumentBytes = 32 * 1024 * 1024;
+  static const int defaultMaxPdfPageCount = 500;
   static const int defaultMaxEpubCompressedBytes = 50 * 1024 * 1024;
   static const int defaultMaxEpubEntryCount = 5000;
   static const int defaultMaxEpubUncompressedBytes = 100 * 1024 * 1024;
 
   final DataBankPdfTextExtractor _pdfTextExtractor;
   final DataBankStagingDirectoryProvider _createStagingDirectory;
+  final int _maxTextDocumentBytes;
+  final int _maxPdfDocumentBytes;
+  final int _maxPdfPageCount;
   final int _maxEpubCompressedBytes;
   final int _maxEpubEntryCount;
   final int _maxEpubUncompressedBytes;
 
   DataBankIngestionService({
-    DataBankPdfTextExtractor pdfTextExtractor =
-        const PdfrxDataBankPdfTextExtractor(),
+    DataBankPdfTextExtractor? pdfTextExtractor,
     DataBankStagingDirectoryProvider? createStagingDirectory,
+    int maxTextDocumentBytes = defaultMaxTextDocumentBytes,
+    int maxPdfDocumentBytes = defaultMaxPdfDocumentBytes,
+    int maxPdfPageCount = defaultMaxPdfPageCount,
     int maxEpubCompressedBytes = defaultMaxEpubCompressedBytes,
     int maxEpubEntryCount = defaultMaxEpubEntryCount,
     int maxEpubUncompressedBytes = defaultMaxEpubUncompressedBytes,
-  })  : _pdfTextExtractor = pdfTextExtractor,
+  })  : _pdfTextExtractor = pdfTextExtractor ??
+            PdfrxDataBankPdfTextExtractor(maxPages: maxPdfPageCount),
         _createStagingDirectory = createStagingDirectory ??
             (() => Directory.systemTemp.createTemp(
                   'native_tavern_data_bank_',
                 )),
+        _maxTextDocumentBytes = maxTextDocumentBytes,
+        _maxPdfDocumentBytes = maxPdfDocumentBytes,
+        _maxPdfPageCount = maxPdfPageCount,
         _maxEpubCompressedBytes = maxEpubCompressedBytes,
         _maxEpubEntryCount = maxEpubEntryCount,
         _maxEpubUncompressedBytes = maxEpubUncompressedBytes;
@@ -285,7 +308,7 @@ final class DataBankIngestionService {
           'source${path.extension(request.sourceFile.path)}',
         ),
       );
-      final staged = await _stageAndHash(request, stagedFile);
+      final staged = await _stageAndHash(request, stagedFile, sourceType);
       request.cancellationToken.throwIfCancelled();
 
       final parsed = await _parse(
@@ -376,11 +399,31 @@ final class DataBankIngestionService {
     }
   }
 
+  int? _maxSourceBytesForFormat(DataBankDocumentFormat format) {
+    return switch (format) {
+      DataBankDocumentFormat.plainText ||
+      DataBankDocumentFormat.markdown ||
+      DataBankDocumentFormat.html =>
+        _maxTextDocumentBytes,
+      DataBankDocumentFormat.epub => _maxEpubCompressedBytes,
+      DataBankDocumentFormat.pdf => _maxPdfDocumentBytes,
+    };
+  }
+
   Future<_StagedSource> _stageAndHash(
     DataBankIngestionRequest request,
     File stagedFile,
+    _SourceType sourceType,
   ) async {
+    final maxSourceBytes = _maxSourceBytesForFormat(sourceType.format);
     final byteSize = await request.sourceFile.length();
+    if (maxSourceBytes != null && byteSize > maxSourceBytes) {
+      throw DataBankIngestionException(
+        DataBankIngestionFailureCode.corruptDocument,
+        'The document exceeds the maximum allowed size of '
+        '$maxSourceBytes bytes.',
+      );
+    }
     final digestCompleter = Completer<Digest>();
     final digestSink = sha256.startChunkedConversion(
       ChunkedConversionSink.withCallback(
@@ -394,9 +437,16 @@ final class DataBankIngestionService {
     try {
       await for (final bytes in request.sourceFile.openRead()) {
         request.cancellationToken.throwIfCancelled();
+        copiedBytes += bytes.length;
+        if (maxSourceBytes != null && copiedBytes > maxSourceBytes) {
+          throw DataBankIngestionException(
+            DataBankIngestionFailureCode.corruptDocument,
+            'The document exceeds the maximum allowed size of '
+            '$maxSourceBytes bytes.',
+          );
+        }
         digestSink.add(bytes);
         output.add(bytes);
-        copiedBytes += bytes.length;
         _report(
           request,
           DataBankIngestionProgress(
@@ -435,6 +485,26 @@ final class DataBankIngestionService {
     }
   }
 
+  Future<Uint8List> _readStagedBytesWithCap(
+    File stagedFile, {
+    required int maxBytes,
+    required String label,
+  }) async {
+    try {
+      return await BoundedZipReader.readFileWithCap(
+        stagedFile,
+        maxBytes: maxBytes,
+        label: label,
+      );
+    } on BoundedZipException catch (error) {
+      throw DataBankIngestionException(
+        DataBankIngestionFailureCode.corruptDocument,
+        error.message,
+        cause: error,
+      );
+    }
+  }
+
   Future<_ParsedDocument> _parse(
     File stagedFile,
     _SourceType sourceType,
@@ -442,23 +512,43 @@ final class DataBankIngestionService {
   ) async {
     switch (sourceType.format) {
       case DataBankDocumentFormat.plainText:
-        return _parsePlainText(await stagedFile.readAsBytes(), request);
+        return _parsePlainText(
+          await _readStagedBytesWithCap(
+            stagedFile,
+            maxBytes: _maxTextDocumentBytes,
+            label: 'text document',
+          ),
+          request,
+        );
       case DataBankDocumentFormat.markdown:
-        return _parseMarkdown(await stagedFile.readAsBytes(), request);
+        return _parseMarkdown(
+          await _readStagedBytesWithCap(
+            stagedFile,
+            maxBytes: _maxTextDocumentBytes,
+            label: 'markdown document',
+          ),
+          request,
+        );
       case DataBankDocumentFormat.html:
-        return _parseHtml(await stagedFile.readAsBytes(), request);
+        return _parseHtml(
+          await _readStagedBytesWithCap(
+            stagedFile,
+            maxBytes: _maxTextDocumentBytes,
+            label: 'HTML document',
+          ),
+          request,
+        );
       case DataBankDocumentFormat.pdf:
         return _parsePdf(stagedFile, request);
       case DataBankDocumentFormat.epub:
-        final fileLength = await stagedFile.length();
-        if (fileLength > _maxEpubCompressedBytes) {
-          throw DataBankIngestionException(
-            DataBankIngestionFailureCode.corruptDocument,
-            'The EPUB archive exceeds the maximum allowed size of '
-            '$_maxEpubCompressedBytes bytes.',
-          );
-        }
-        return _parseEpub(await stagedFile.readAsBytes(), request);
+        return _parseEpub(
+          await _readStagedBytesWithCap(
+            stagedFile,
+            maxBytes: _maxEpubCompressedBytes,
+            label: 'EPUB archive',
+          ),
+          request,
+        );
     }
   }
 
@@ -529,13 +619,35 @@ final class DataBankIngestionService {
     File file,
     DataBankIngestionRequest request,
   ) async {
+    final byteSize = await file.length();
+    if (byteSize > _maxPdfDocumentBytes) {
+      throw DataBankIngestionException(
+        DataBankIngestionFailureCode.corruptDocument,
+        'The PDF exceeds the maximum allowed size of '
+        '$_maxPdfDocumentBytes bytes.',
+      );
+    }
     final pages = await _pdfTextExtractor.extractPages(
       file,
       cancellationToken: request.cancellationToken,
       onProgress: (completed, total) {
+        if (total > _maxPdfPageCount || completed > _maxPdfPageCount) {
+          throw DataBankIngestionException(
+            DataBankIngestionFailureCode.corruptDocument,
+            'The PDF exceeds the maximum allowed page count of '
+            '$_maxPdfPageCount pages.',
+          );
+        }
         _reportParseUnit(request, completed, total);
       },
     );
+    if (pages.length > _maxPdfPageCount) {
+      throw DataBankIngestionException(
+        DataBankIngestionFailureCode.corruptDocument,
+        'The PDF has ${pages.length} pages, exceeding the maximum allowed '
+        'limit of $_maxPdfPageCount pages.',
+      );
+    }
     return _ParsedDocument(
       segments: pages
           .map(
@@ -563,40 +675,25 @@ final class DataBankIngestionService {
       );
     }
 
-    var entryCount = 0;
-    var declaredUncompressedBytes = 0;
-    final Archive archive;
+    final List<BoundedZipEntry> decodedEntries;
     try {
-      archive = ZipDecoder().decodeBytes(
+      decodedEntries = BoundedZipReader.decodeZipBytesBounded(
         bytes,
-        verify: true,
-        callback: (ArchiveFile entry) {
-          entryCount++;
-          if (entryCount > _maxEpubEntryCount) {
-            throw DataBankIngestionException(
-              DataBankIngestionFailureCode.corruptDocument,
-              'The EPUB archive exceeds the maximum entry count of '
-              '$_maxEpubEntryCount.',
-            );
-          }
-          if (entry.size < 0) {
-            throw const DataBankIngestionException(
-              DataBankIngestionFailureCode.corruptDocument,
-              'The EPUB archive contains an invalid entry size.',
-            );
-          }
-          declaredUncompressedBytes += entry.size;
-          if (declaredUncompressedBytes > _maxEpubUncompressedBytes) {
-            throw DataBankIngestionException(
-              DataBankIngestionFailureCode.corruptDocument,
-              'The EPUB archive uncompressed size exceeds the maximum '
-              'allowed limit of $_maxEpubUncompressedBytes bytes.',
-            );
-          }
-        },
+        limits: BoundedZipLimits(
+          maxCompressedBytes: _maxEpubCompressedBytes,
+          maxEntries: _maxEpubEntryCount,
+          maxEntryUncompressedBytes: _maxEpubUncompressedBytes,
+          maxTotalUncompressedBytes: _maxEpubUncompressedBytes,
+        ),
+        verifyCrc: true,
+        rejectSymlinks: true,
       );
-    } on DataBankIngestionException {
-      rethrow;
+    } on BoundedZipException catch (error) {
+      throw DataBankIngestionException(
+        DataBankIngestionFailureCode.corruptDocument,
+        error.message,
+        cause: error,
+      );
     } catch (error) {
       throw DataBankIngestionException(
         DataBankIngestionFailureCode.corruptDocument,
@@ -606,9 +703,9 @@ final class DataBankIngestionService {
     }
 
     final budget = _EpubExtractionBudget(_maxEpubUncompressedBytes);
-    final entries = <String, ArchiveFile>{
-      for (final entry in archive.files)
-        if (entry.isFile) path.posix.normalize(entry.name): entry,
+    final entries = <String, Uint8List>{
+      for (final entry in decodedEntries)
+        path.posix.normalize(entry.name): entry.bytes,
     };
     final container = _readArchiveText(
       entries,
@@ -1170,7 +1267,7 @@ bool _hasSelectedBlockAncestor(
 }
 
 Set<String> _readEncryptedEpubPaths(
-  Map<String, ArchiveFile> entries, {
+  Map<String, Uint8List> entries, {
   required _EpubExtractionBudget budget,
 }) {
   final entry = entries['META-INF/encryption.xml'];
@@ -1186,7 +1283,7 @@ Set<String> _readEncryptedEpubPaths(
 }
 
 Map<String, String> _readEpubNavigationTitles(
-  Map<String, ArchiveFile> entries,
+  Map<String, Uint8List> entries,
   Map<String, _EpubManifestItem> manifest, {
   required _EpubExtractionBudget budget,
 }) {
@@ -1234,7 +1331,7 @@ Map<String, String> _readEpubNavigationTitles(
 }
 
 String _readArchiveText(
-  Map<String, ArchiveFile> entries,
+  Map<String, Uint8List> entries,
   String archivePath, {
   required String description,
   required _EpubExtractionBudget budget,
@@ -1250,16 +1347,9 @@ String _readArchiveText(
 }
 
 String _archiveEntryText(
-  ArchiveFile entry, {
+  Uint8List content, {
   required _EpubExtractionBudget budget,
 }) {
-  final content = entry.content;
-  if (content is! List<int>) {
-    throw const DataBankIngestionException(
-      DataBankIngestionFailureCode.corruptDocument,
-      'An EPUB entry could not be decoded.',
-    );
-  }
   budget.consume(content.length);
   return utf8.decode(content, allowMalformed: false);
 }

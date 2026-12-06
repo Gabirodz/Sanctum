@@ -1,4 +1,3 @@
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
@@ -172,6 +171,42 @@ void main() {
           reason: 'Sanitized CSS must not contain "$forbidden"',
         );
       }
+    });
+
+    test('R27: rejects CSS values and stylesheets that still contain backslashes after decoding',
+        () {
+      const doubleEscaped = r'''
+<style>
+  \5c 40import "https://evil.example/double-import.css";
+  .tainted-after-import { color: red; }
+  .double {
+    color: #123456;
+    background: \5c 75rl(https://evil.example/x.gif);
+    background-image: \\75rl(https://evil.example/y.gif);
+    cursor: \5c 75\5c 72\5c 6c(https://evil.example/z.png);
+  }
+</style>
+<div style="color: #abcdef; background: \5c 75rl(https://evil.example/inline.gif); background-image: \\75rl(https://evil.example/inline2.gif);">
+  Safe Content
+</div>
+''';
+
+      final cleaned = HtmlSanitizer.sanitize(doubleEscaped, blockRemoteImages: false);
+
+      expect(cleaned, contains('Safe Content'));
+      expect(cleaned, contains('color: #123456'));
+      expect(cleaned, contains('color: #abcdef'));
+      expect(cleaned, isNot(contains('evil.example')));
+      expect(cleaned, isNot(contains(r'\')));
+      expect(cleaned, isNot(contains('tainted-after-import')));
+      expect(
+        HtmlSanitizer.sanitizeInlineStyle(r'background: \5c 75rl(https://evil.example/x)'),
+        isEmpty,
+      );
+      expect(
+        HtmlSanitizer.sanitizeStyleSheet(r'.x { background: \5c 75rl(https://evil.example/x); }'),
+        isEmpty,
+      );
     });
 
     test('enforces blockRemoteImages on <img> and always blocks http/javascript/svg/file',
@@ -578,8 +613,8 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Must NOT instantiate CachedNetworkImage automatically.
-        expect(find.byType(CachedNetworkImage), findsNothing);
+        // Must NOT instantiate the remote network image automatically.
+        expect(find.byKey(const Key('safe-remote-network-image')), findsNothing);
         expect(find.byKey(const Key('blocked-remote-image-card')), findsOneWidget);
         expect(find.textContaining('tracker.example'), findsWidgets);
         expect(find.text('Load Image'), findsOneWidget);
@@ -589,7 +624,7 @@ void main() {
         await tester.pump();
 
         expect(find.byKey(const Key('blocked-remote-image-card')), findsNothing);
-        expect(find.byType(CachedNetworkImage), findsOneWidget);
+        expect(find.byKey(const Key('safe-remote-network-image')), findsOneWidget);
       },
     );
 
@@ -609,7 +644,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.byType(CachedNetworkImage), findsNothing);
+        expect(find.byKey(const Key('safe-remote-network-image')), findsNothing);
         expect(
           find.byKey(const Key('blocked-cleartext-image-card')),
           findsOneWidget,
@@ -651,7 +686,7 @@ void main() {
         await tester.pumpAndSettle();
 
         // Default setting blocks remote images.
-        expect(find.byType(CachedNetworkImage), findsNothing);
+        expect(find.byKey(const Key('safe-remote-network-image')), findsNothing);
         expect(find.byKey(const Key('blocked-remote-image-card')), findsOneWidget);
 
         // Disabling blockRemoteImages in settings reactively unlocks remote HTTPS images.
@@ -662,7 +697,7 @@ void main() {
         await tester.pump();
 
         expect(find.byKey(const Key('blocked-remote-image-card')), findsNothing);
-        expect(find.byType(CachedNetworkImage), findsOneWidget);
+        expect(find.byKey(const Key('safe-remote-network-image')), findsOneWidget);
       },
     );
 
@@ -682,7 +717,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.byType(CachedNetworkImage), findsNothing);
+        expect(find.byKey(const Key('safe-remote-network-image')), findsNothing);
         expect(find.byKey(const Key('blocked-remote-image-card')), findsNothing);
         expect(find.byType(Image), findsOneWidget);
       },

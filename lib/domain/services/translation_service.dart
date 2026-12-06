@@ -209,7 +209,11 @@ class TranslationService {
     try {
       // Here we would call the actual translation API
       // For now, simulate with debug output
-      debugPrint('Translation: "$text" from $source to $target');
+      if (kDebugMode) {
+        debugPrint(
+          'Translation: ${text.length} chars from $source to $target',
+        );
+      }
 
       // Simulate API call delay
       await Future.delayed(const Duration(milliseconds: 500));
@@ -244,7 +248,9 @@ class TranslationService {
 
     try {
       // Here we would call the language detection API
-      debugPrint('Detecting language for: "$text"');
+      if (kDebugMode) {
+        debugPrint('Detecting language for ${text.length} chars');
+      }
 
       // Simulate API call
       await Future.delayed(const Duration(milliseconds: 200));

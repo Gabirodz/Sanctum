@@ -1,12 +1,13 @@
 import 'dart:convert';
 
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:markdown/markdown.dart' as md;
+import 'package:native_tavern/core/security/endpoint_security_policy.dart';
 import 'package:native_tavern/core/security/html_sanitizer.dart';
+import 'package:native_tavern/core/security/safe_network_image_provider.dart';
 import 'package:native_tavern/l10n/generated/app_localizations.dart';
 import 'package:native_tavern/presentation/providers/settings_providers.dart';
 import 'package:native_tavern/presentation/theme/app_theme.dart';
@@ -713,7 +714,21 @@ class _MessageContentWidgetState extends State<MessageContentWidget> {
       );
     }
 
-    // 4. Remote HTTPS image: require explicit per-image opt-in when blocked.
+    // 4. Reject private, loopback, link-local, or local/internal hosts (S21).
+    final publicCheck = EndpointSecurityPolicy.validatePublicHttpsUrl(uri);
+    if (!publicCheck.allowed) {
+      return _buildBlockedImageCard(
+        context,
+        key: const Key('blocked-private-host-image-card'),
+        icon: Icons.block,
+        title: 'Blocked private or local image host',
+        subtitle: publicCheck.errorMessage ??
+            'Private, loopback, or local image hosts are not permitted.',
+        urlPreview: rawUrl,
+      );
+    }
+
+    // 5. Remote HTTPS image: require explicit per-image opt-in when blocked.
     final isApproved = _approvedRemoteImageUrls.contains(rawUrl);
     if (blockRemoteImages && !isApproved) {
       return _buildBlockedImageCard(
@@ -733,22 +748,27 @@ class _MessageContentWidgetState extends State<MessageContentWidget> {
       );
     }
 
-    // 5. Allowed HTTPS image (either setting disabled or user explicitly tapped Load).
+    // 6. Allowed public HTTPS image (loaded via SafeNetworkImageProvider:
+    // no redirects, DNS private-IP SSRF guard, bounded size, no disk cache).
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 8),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(8),
-        child: CachedNetworkImage(
-          imageUrl: rawUrl,
+        child: Image(
+          key: const Key('safe-remote-network-image'),
+          image: SafeNetworkImageProvider(rawUrl),
           fit: BoxFit.contain,
-          placeholder: (context, url) => Container(
-            height: 200,
-            color: AppTheme.darkBackground,
-            child: const Center(
-              child: CircularProgressIndicator(strokeWidth: 2),
-            ),
-          ),
-          errorWidget: (context, url, error) => _buildBrokenImageBox(),
+          loadingBuilder: (context, child, loadingProgress) {
+            if (loadingProgress == null) return child;
+            return Container(
+              height: 200,
+              color: AppTheme.darkBackground,
+              child: const Center(
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+            );
+          },
+          errorBuilder: (context, error, stackTrace) => _buildBrokenImageBox(),
         ),
       ),
     );

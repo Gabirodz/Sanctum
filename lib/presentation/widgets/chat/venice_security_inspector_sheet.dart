@@ -2,10 +2,29 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:native_tavern/domain/models/venice_e2ee.dart';
+import 'package:native_tavern/domain/services/llm_service.dart';
 import 'package:native_tavern/domain/services/venice/venice_e2ee_crypto.dart';
 import 'package:native_tavern/domain/services/venice/venice_tee_service.dart';
 import 'package:native_tavern/presentation/providers/venice_security_providers.dart';
 import 'package:native_tavern/presentation/theme/app_theme.dart';
+
+VeniceTofuPinStatus _effectiveTofuStatus(VeniceConnectionSecurityState state) {
+  if (state.tofuStatus != VeniceTofuPinStatus.none) {
+    return state.tofuStatus;
+  }
+  return state.attestation?.tofuStatus ?? VeniceTofuPinStatus.none;
+}
+
+VeniceEnclaveMeasurements? _effectiveTofuPinned(
+  VeniceConnectionSecurityState state,
+) =>
+    state.tofuPinnedMeasurements ?? state.attestation?.tofuPinnedMeasurements;
+
+VeniceEnclaveMeasurements? _effectiveTofuObserved(
+  VeniceConnectionSecurityState state,
+) =>
+    state.tofuObservedMeasurements ??
+    state.attestation?.tofuObservedMeasurements;
 
 /// Compact tappable pill displaying the live Venice E2EE / TEE security
 /// posture in the ChatScreen AppBar or AI Config screen.
@@ -81,7 +100,20 @@ class VeniceSecurityBadge extends ConsumerWidget {
     VeniceConnectionSecurityState state,
     bool? e2eeHint,
   ) {
-    // Response signature failure always takes highest visual priority.
+    final tofuStatus = _effectiveTofuStatus(state);
+
+    // TOFU enclave code fingerprint change always takes highest visual priority.
+    if (tofuStatus == VeniceTofuPinStatus.changed) {
+      return const _BadgePresentation(
+        label: 'Code Changed',
+        tooltip:
+            'ALERT: Venice enclave code fingerprint changed since first use (fail-closed) — tap to inspect',
+        color: Color(0xFFEF4444),
+        icon: Icons.gpp_bad,
+      );
+    }
+
+    // Response signature failure always takes high visual priority.
     if (state.signatureStatus == VeniceSignatureStatus.failed) {
       return const _BadgePresentation(
         label: 'Signature Failed',
@@ -92,13 +124,19 @@ class VeniceSecurityBadge extends ConsumerWidget {
       );
     }
 
-    if (state.signatureStatus == VeniceSignatureStatus.error &&
-        (state.status == VeniceSecurityStatus.e2eeVerified ||
-            state.status == VeniceSecurityStatus.e2eeActive)) {
+    if (state.status == VeniceSecurityStatus.e2eeUnverifiedResponse ||
+        state.signatureStatus == VeniceSignatureStatus.unverified ||
+        (state.signatureStatus == VeniceSignatureStatus.error &&
+            (state.status == VeniceSecurityStatus.e2eeVerified ||
+                state.status == VeniceSecurityStatus.e2eeActive)) ||
+        (state.lastRequestId != null &&
+            state.signatureStatus != VeniceSignatureStatus.verified &&
+            (state.status == VeniceSecurityStatus.e2eeVerified ||
+                state.status == VeniceSecurityStatus.e2eeActive))) {
       return const _BadgePresentation(
-        label: 'Sig Warning',
+        label: 'Unverified Response',
         tooltip:
-            'Venice response signature could not be fetched — tap to inspect or retry',
+            'Venice response signature has not been verified — tap to inspect or verify',
         color: Color(0xFFF59E0B),
         icon: Icons.warning_amber_rounded,
       );
@@ -108,12 +146,32 @@ class VeniceSecurityBadge extends ConsumerWidget {
       case VeniceSecurityStatus.e2eeVerified:
         if (state.trustLevel ==
             VeniceAttestationTrustLevel.locallyVerifiedChain) {
+          final pinned = state.attestation?.measurementsPinnedAndVerified == true;
+          if (pinned) {
+            return const _BadgePresentation(
+              label: 'E2EE Verified',
+              tooltip:
+                  'Venice E2EE Verified (Intel PCK chain & pinned enclave measurements verified locally) — tap to inspect',
+              color: Color(0xFF22C55E),
+              icon: Icons.verified_user,
+            );
+          }
+          if (tofuStatus == VeniceTofuPinStatus.firstUsePinned ||
+              tofuStatus == VeniceTofuPinStatus.matched) {
+            return const _BadgePresentation(
+              label: 'TDX Attested (TOFU)',
+              tooltip:
+                  'Genuine Intel TDX hardware verified locally and enclave code fingerprint remembered via TOFU (vendor allowlist not pinned) — tap to inspect',
+              color: Color(0xFF38BDF8),
+              icon: Icons.verified_user_outlined,
+            );
+          }
           return const _BadgePresentation(
-            label: 'E2EE Verified',
+            label: 'TDX Attested',
             tooltip:
-                'Venice E2EE Verified (Intel PCK chain verified locally; MRTD & TCB collateral not pinned) — tap to inspect',
-            color: Color(0xFF22C55E),
-            icon: Icons.verified_user,
+                'Genuine Intel TDX hardware verified locally, but Venice enclave code identity (MRTD/RTMR) is NOT pinned — tap to inspect',
+            color: Color(0xFF38BDF8),
+            icon: Icons.verified_user_outlined,
           );
         }
         return const _BadgePresentation(
@@ -130,6 +188,14 @@ class VeniceSecurityBadge extends ConsumerWidget {
               'Venice E2EE Active — ${VeniceTeeService.unchainedAttestationScopeNote}',
           color: Color(0xFF38BDF8),
           icon: Icons.lock,
+        );
+      case VeniceSecurityStatus.e2eeUnverifiedResponse:
+        return const _BadgePresentation(
+          label: 'Unverified Response',
+          tooltip:
+              'Venice response signature has not been verified — tap to inspect or verify',
+          color: Color(0xFFF59E0B),
+          icon: Icons.warning_amber_rounded,
         );
       case VeniceSecurityStatus.verifying:
         return const _BadgePresentation(
@@ -231,11 +297,12 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
     final quote = att?.parsedTdxQuote;
     final sig = securityState.lastSignatureVerification;
     final nras = securityState.nrasResult;
+    final tofuStatus = _effectiveTofuStatus(securityState);
+    final tofuPinned = _effectiveTofuPinned(securityState);
+    final tofuObserved = _effectiveTofuObserved(securityState);
 
-    final isE2eeConfigured = config.veniceRequireE2ee ||
-        (config.veniceE2eeEnabled &&
-            (cap?.supportsE2EE == true ||
-                effectiveModelId.toLowerCase().contains('e2ee')));
+    // The Venice provider is E2EE-only (always strict, no plaintext path).
+    final isE2eeConfigured = config.provider == LLMProvider.venice;
 
     final banner = _buildBannerInfo(
       securityState,
@@ -276,7 +343,8 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
         : (quote != null &&
                 quote.teeType == VeniceTeeService.tdxTeeType &&
                 (quote.version == 4 || quote.version == 5) &&
-                quote.tdxQuoteSignatureVerified != false
+                quote.hasQuoteSignature &&
+                quote.tdxQuoteSignatureVerified == true
             ? _ChecklistItemStatus.pass
             : _ChecklistItemStatus.fail);
 
@@ -286,7 +354,8 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
       check4ChainStatus = _ChecklistItemStatus.pending;
     } else if (quote?.qeReportBindingVerified == false ||
         quote?.qeReportSignatureVerified == false ||
-        quote?.certChainSignatureInvalid == true) {
+        quote?.certChainSignatureInvalid == true ||
+        quote?.pckCertChainVerified == false) {
       check4ChainStatus = _ChecklistItemStatus.fail;
     } else if (att.pckCertChainVerified &&
         att.qeReportBindingVerified &&
@@ -296,6 +365,29 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
       check4ChainStatus = _ChecklistItemStatus.warn;
     }
 
+    // 4b. Enclave code measurements (MRTD/RTMR) vendor allowlist pinning (R2).
+    final _ChecklistItemStatus check4bMeasurementPinStatus;
+    if (att == null) {
+      check4bMeasurementPinStatus = _ChecklistItemStatus.pending;
+    } else if (att.measurementsPinnedAndVerified) {
+      check4bMeasurementPinStatus = _ChecklistItemStatus.pass;
+    } else if (att.policyFailures.any(
+      (f) => f.contains('MRTD/RTMR') || f.contains('measurement pinning'),
+    )) {
+      check4bMeasurementPinStatus = _ChecklistItemStatus.fail;
+    } else {
+      check4bMeasurementPinStatus = _ChecklistItemStatus.warn;
+    }
+
+    // 4c. Enclave code fingerprint (TOFU) (S6).
+    final check4cTofuStatus = switch (tofuStatus) {
+      VeniceTofuPinStatus.changed => _ChecklistItemStatus.fail,
+      VeniceTofuPinStatus.matched ||
+      VeniceTofuPinStatus.firstUsePinned =>
+        _ChecklistItemStatus.pass,
+      VeniceTofuPinStatus.none => _ChecklistItemStatus.pending,
+    };
+
     // 5. Enclave debug mode disabled.
     final check5DebugStatus = quote == null
         ? _ChecklistItemStatus.pending
@@ -303,7 +395,7 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
             ? _ChecklistItemStatus.pass
             : _ChecklistItemStatus.fail);
 
-    // 6. Local signing key binding in REPORTDATA[0..20].
+    // 6. Local signing key binding in REPORTDATA[0..20] & zero padding [20..32] (T-6).
     final localKeyBound = att != null &&
         (att.keyBoundLocally ||
             (att.signingKey != null &&
@@ -311,7 +403,8 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
                 VeniceE2eeCrypto.verifyKeyBinding(
                   att.signingKey!,
                   quote.reportData,
-                )));
+                ) &&
+                VeniceTeeService.hasZeroReportDataPadding(quote.reportData)));
     final check6KeyStatus = att == null
         ? _ChecklistItemStatus.pending
         : (localKeyBound
@@ -321,7 +414,8 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
     // 7. Ephemeral secp256k1 ECDH + HKDF-SHA256 + AES-256-GCM transport.
     final check7CryptoStatus = switch (securityState.status) {
       VeniceSecurityStatus.e2eeVerified ||
-      VeniceSecurityStatus.e2eeActive =>
+      VeniceSecurityStatus.e2eeActive ||
+      VeniceSecurityStatus.e2eeUnverifiedResponse =>
         _ChecklistItemStatus.pass,
       VeniceSecurityStatus.failed => _ChecklistItemStatus.fail,
       _ => _ChecklistItemStatus.pending,
@@ -331,7 +425,9 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
     final check8SigStatus = switch (securityState.signatureStatus) {
       VeniceSignatureStatus.verified => _ChecklistItemStatus.pass,
       VeniceSignatureStatus.failed => _ChecklistItemStatus.fail,
-      VeniceSignatureStatus.error => _ChecklistItemStatus.warn,
+      VeniceSignatureStatus.error ||
+      VeniceSignatureStatus.unverified =>
+        _ChecklistItemStatus.warn,
       VeniceSignatureStatus.none => sig == null
           ? _ChecklistItemStatus.pending
           : (sig.verified
@@ -406,6 +502,34 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
                     isLoading:
                         securityState.status == VeniceSecurityStatus.verifying,
                   ),
+                  if (tofuStatus == VeniceTofuPinStatus.changed &&
+                      tofuObserved != null) ...[
+                    const SizedBox(height: 12),
+                    _TofuChangedAlertCard(
+                      key: const Key('venice-tofu-changed-alert-card'),
+                      pinned: tofuPinned,
+                      observed: tofuObserved,
+                      isAccepting: actions.isAcceptingFingerprint,
+                      onAcceptPressed: () => _confirmAcceptChangedFingerprint(
+                        context,
+                        ref,
+                        modelId: effectiveModelId,
+                        pinned: tofuPinned,
+                        observed: tofuObserved,
+                      ),
+                    ),
+                  ],
+                  if (securityState.hasUnverifiedReasoning) ...[
+                    const SizedBox(height: 12),
+                    const _WarningBannerCard(
+                      key: Key('venice-unverified-reasoning-warning'),
+                      title: 'Reasoning Tokens Not Covered by Signature',
+                      message:
+                          'Model reasoning tokens were decrypted via AES-256-GCM, '
+                          'but Venice\'s /tee/signature verified the answer content '
+                          'only and did not cryptographically cover the reasoning tokens.',
+                    ),
+                  ],
                   if (securityState.hasPlaintextAssistantHistory) ...[
                     const SizedBox(height: 12),
                     const _WarningBannerCard(
@@ -537,12 +661,45 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
                             _ChecklistItemStatus.pending =>
                               'Pending Intel TDX quote inspection',
                             _ChecklistItemStatus.pass =>
-                              'QE report binding & X.509 PCK chain verified to pinned Intel Root CA',
+                              att?.qeIdentityVerified == true
+                                  ? 'QE report binding, Intel TD_QE identity, & X.509 PCK chain verified to pinned Intel Root CA'
+                                  : 'QE report binding & X.509 PCK chain verified to pinned Intel Root CA',
                             _ChecklistItemStatus.fail =>
                               quote?.cryptoVerificationError ??
-                                  'QE report binding or PCK certificate signature verification failed',
+                                  'QE report binding or PCK certificate chain verification failed',
                             _ChecklistItemStatus.warn =>
                               VeniceTeeService.unchainedAttestationScopeNote,
+                          },
+                        ),
+                        const Divider(height: 1),
+                        _ChecklistRow(
+                          status: check4bMeasurementPinStatus,
+                          title:
+                              'Enclave code measurements (MRTD/RTMR) pinned',
+                          subtitle: switch (check4bMeasurementPinStatus) {
+                            _ChecklistItemStatus.pending =>
+                              'Pending Intel TDX quote inspection',
+                            _ChecklistItemStatus.pass =>
+                              'TDX MRTD/RTMR measurements matched configured Venice allowlist',
+                            _ChecklistItemStatus.fail =>
+                              'TDX MRTD/RTMR measurements did not match the configured allowlist',
+                            _ChecklistItemStatus.warn =>
+                              'Not configured — proves genuine Intel TDX hardware only, NOT Venice\'s specific code identity',
+                          },
+                        ),
+                        const Divider(height: 1),
+                        _ChecklistRow(
+                          status: check4cTofuStatus,
+                          title: 'Enclave code fingerprint (TOFU)',
+                          subtitle: switch (tofuStatus) {
+                            VeniceTofuPinStatus.changed =>
+                              'ALERT: Enclave code changed! Remembered ${tofuPinned?.shortFingerprint ?? 'n/a'} -> Observed ${tofuObserved?.shortFingerprint ?? 'n/a'}',
+                            VeniceTofuPinStatus.matched =>
+                              'Matches remembered fingerprint (${tofuObserved?.shortFingerprint ?? tofuPinned?.shortFingerprint ?? ''})',
+                            VeniceTofuPinStatus.firstUsePinned =>
+                              'First-use pinned (${tofuObserved?.shortFingerprint ?? tofuPinned?.shortFingerprint ?? ''}) — future changes will alert and block',
+                            VeniceTofuPinStatus.none =>
+                              'Pending Intel TDX quote inspection',
                           },
                         ),
                         const Divider(height: 1),
@@ -587,17 +744,19 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
                                   : 'Awaiting an E2EE completion')
                               : (sig.verified
                                   ? 'Verified signer ${sig.recoveredAddress ?? ''} for ${sig.requestId}'
+                                      '${securityState.hasUnverifiedReasoning ? ' (answer content verified; reasoning tokens not covered)' : ''}'
                                   : sig.error ??
                                       'Signature verification failed'),
                         ),
                         const Divider(height: 1),
                         _ChecklistRow(
                           status: check9NrasStatus,
-                          title: 'NVIDIA GPU NRAS remote attestation verdict',
+                          title:
+                              'NVIDIA GPU NRAS attestation (optional — unbound)',
                           subtitle: nras == null
-                              ? 'Tap "Verify GPU via NVIDIA NRAS" to run JWKS-verified GPU check'
+                              ? 'Optional manual check via NVIDIA NRAS JWKS (unpinned; not bound to CPU TDX quote or E2EE signing key)'
                               : (nras.verified
-                                  ? 'NVIDIA NRAS JWKS & nonce verified${nras.gpuArch != null ? ' (${nras.gpuArch})' : ''}'
+                                  ? 'Optional NVIDIA NRAS JWKS & nonce check passed${nras.gpuArch != null ? ' (${nras.gpuArch})' : ''} — note: unpinned JWKS and not bound to CPU TDX quote or E2EE key'
                                   : nras.error ??
                                       'NVIDIA NRAS attestation did not pass'),
                         ),
@@ -652,6 +811,35 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
                           _EvidenceRow(
                             label: 'PCK Root CA SHA-256',
                             value: quote!.rootCaFingerprint,
+                          ),
+                        if (quote?.qeMrSigner != null)
+                          _EvidenceRow(
+                            label: 'QE MRSIGNER',
+                            value: quote!.qeMrSigner,
+                          ),
+                        if (quote?.qeIsvProdId != null ||
+                            quote?.qeIsvSvn != null)
+                          _EvidenceRow(
+                            label: 'QE Identity (ISVPRODID / ISVSVN)',
+                            value:
+                                'ISVPRODID=${quote?.qeIsvProdId ?? 'n/a'}, '
+                                'ISVSVN=${quote?.qeIsvSvn ?? 'n/a'} '
+                                '(latest Intel TD_QE: ${VeniceTeeService.intelTdxQeLatestIsvSvn})',
+                          ),
+                        _EvidenceRow(
+                          label: 'TOFU Pin Status',
+                          value: tofuStatus.name,
+                        ),
+                        if (tofuObserved != null)
+                          _EvidenceRow(
+                            label: 'Enclave Fingerprint (SHA-256)',
+                            value: tofuObserved.fingerprint,
+                          ),
+                        if (tofuPinned != null &&
+                            tofuStatus == VeniceTofuPinStatus.changed)
+                          _EvidenceRow(
+                            label: 'Remembered Fingerprint (SHA-256)',
+                            value: tofuPinned.fingerprint,
                           ),
                         _EvidenceRow(
                           label: 'TEE Provider',
@@ -744,12 +932,19 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
                         Text(
                           'Venice AI infrastructure still observes routing metadata '
                           '(account/API key, requested model ID, timestamps, token counts, '
-                          'and encrypted payload lengths). When "Zero-Plaintext History" is '
-                          'enabled, prior assistant turns are folded into encrypted context '
-                          'so 100% of message content on the wire is AES-256-GCM ciphertext. '
+                          'and encrypted payload lengths). Prior assistant turns are '
+                          'always folded into encrypted context so 100% '
+                          'of message content on the wire is AES-256-GCM ciphertext. '
                           'Native tool calling and multimodal attachments are blocked in '
-                          'E2EE mode. Enclave MRTD/RTMR measurement pinning and online Intel '
-                          'TCB/CRL collateral checks are not performed locally.',
+                          'E2EE mode. Enclave code measurements (MRTD/RTMR) are remembered '
+                          'on first use (TOFU) and any change blocks requests with an alert; '
+                          'unless vendor MRTD/RTMR allowlist pins are configured, '
+                          'local TDX verification proves genuine Intel TDX hardware and '
+                          'Intel TD_QE identity — NOT Venice\'s published reference code — '
+                          'and online Intel TCB/CRL collateral is not fetched. '
+                          'NVIDIA GPU NRAS is an optional manual '
+                          'check using an unpinned HTTPS JWKS and is not cryptographically '
+                          'bound to the Intel TDX quote or E2EE signing key.',
                           style: TextStyle(
                             fontSize: 12,
                             color: AppTheme.textSecondary,
@@ -768,10 +963,94 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
     );
   }
 
+  Future<void> _confirmAcceptChangedFingerprint(
+    BuildContext context,
+    WidgetRef ref, {
+    required String modelId,
+    required VeniceEnclaveMeasurements? pinned,
+    required VeniceEnclaveMeasurements observed,
+  }) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.warning_amber_rounded, color: Color(0xFFEF4444)),
+            SizedBox(width: 8),
+            Expanded(child: Text('Accept New Enclave Fingerprint?')),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'The Intel TDX code measurements for "$modelId" changed since first use. '
+              'Only accept this new fingerprint if you verified that Venice rolled out '
+              'a legitimate model or enclave update.',
+              style: const TextStyle(fontSize: 13),
+            ),
+            const SizedBox(height: 12),
+            if (pinned != null)
+              Text(
+                'Remembered: ${pinned.shortFingerprint}',
+                style: const TextStyle(
+                  fontSize: 11,
+                  fontFamily: 'monospace',
+                  color: AppTheme.textSecondary,
+                ),
+              ),
+            const SizedBox(height: 4),
+            Text(
+              'Observed:   ${observed.shortFingerprint}',
+              style: const TextStyle(
+                fontSize: 11,
+                fontFamily: 'monospace',
+                color: Color(0xFFEF4444),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const Key('venice-confirm-accept-tofu-button'),
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFFEF4444),
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Accept New Fingerprint'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      await ref
+          .read(veniceSecurityControllerProvider.notifier)
+          .acceptChangedFingerprint();
+    }
+  }
+
   _BannerInfo _buildBannerInfo(
     VeniceConnectionSecurityState state, {
     required bool isE2eeConfigured,
   }) {
+    final tofuStatus = _effectiveTofuStatus(state);
+
+    if (tofuStatus == VeniceTofuPinStatus.changed) {
+      return _BannerInfo(
+        title: 'Enclave Code Changed',
+        subtitle: state.errorMessage ??
+            'The Venice enclave code fingerprint (MRTD/RTMR) changed since first use. '
+                'Requests are blocked until you review and explicitly accept the new fingerprint.',
+        color: const Color(0xFFEF4444),
+        icon: Icons.gpp_bad,
+      );
+    }
+
     if (state.signatureStatus == VeniceSignatureStatus.failed) {
       return _BannerInfo(
         title: 'Signature Failed',
@@ -783,15 +1062,46 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
       );
     }
 
+    if (state.status == VeniceSecurityStatus.e2eeUnverifiedResponse ||
+        state.signatureStatus == VeniceSignatureStatus.unverified ||
+        (state.lastRequestId != null &&
+            state.signatureStatus != VeniceSignatureStatus.verified &&
+            (state.status == VeniceSecurityStatus.e2eeVerified ||
+                state.status == VeniceSecurityStatus.e2eeActive))) {
+      return _BannerInfo(
+        title: 'Unverified Response',
+        subtitle: state.lastSignatureVerification?.error ??
+            state.errorMessage ??
+            'Response was decrypted, but its EIP-191 enclave signature has not been verified.',
+        color: const Color(0xFFF59E0B),
+        icon: Icons.warning_amber_rounded,
+      );
+    }
+
     switch (state.status) {
       case VeniceSecurityStatus.e2eeVerified:
         if (state.trustLevel ==
             VeniceAttestationTrustLevel.locallyVerifiedChain) {
-          return const _BannerInfo(
-            title: 'E2EE Verified',
-            subtitle: VeniceTeeService.verifiedChainAttestationScopeNote,
-            color: Color(0xFF22C55E),
-            icon: Icons.verified_user,
+          final pinned =
+              state.attestation?.measurementsPinnedAndVerified == true;
+          if (pinned) {
+            return const _BannerInfo(
+              title: 'E2EE Verified',
+              subtitle: VeniceTeeService.pinnedMeasurementsAttestationScopeNote,
+              color: Color(0xFF22C55E),
+              icon: Icons.verified_user,
+            );
+          }
+          final tofuNote = tofuStatus == VeniceTofuPinStatus.firstUsePinned ||
+                  tofuStatus == VeniceTofuPinStatus.matched
+              ? 'Genuine Intel TDX hardware verified locally and enclave code fingerprint remembered via TOFU. '
+                  'Vendor MRTD/RTMR allowlist pins and online Intel TCB/CRL collateral are not configured.'
+              : VeniceTeeService.verifiedChainAttestationScopeNote;
+          return _BannerInfo(
+            title: 'Hardware TDX Attested (Code Unpinned)',
+            subtitle: tofuNote,
+            color: const Color(0xFF38BDF8),
+            icon: Icons.verified_user_outlined,
           );
         }
         return const _BannerInfo(
@@ -806,6 +1116,14 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
           subtitle: VeniceTeeService.unchainedAttestationScopeNote,
           color: Color(0xFF38BDF8),
           icon: Icons.lock,
+        );
+      case VeniceSecurityStatus.e2eeUnverifiedResponse:
+        return const _BannerInfo(
+          title: 'Unverified Response',
+          subtitle:
+              'Response was decrypted, but its EIP-191 enclave signature has not been verified.',
+          color: Color(0xFFF59E0B),
+          icon: Icons.warning_amber_rounded,
         );
       case VeniceSecurityStatus.verifying:
         return const _BannerInfo(
@@ -938,6 +1256,142 @@ class _StatusBanner extends StatelessWidget {
                   ),
                 ),
               ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TofuChangedAlertCard extends StatelessWidget {
+  final VeniceEnclaveMeasurements? pinned;
+  final VeniceEnclaveMeasurements observed;
+  final bool isAccepting;
+  final VoidCallback onAcceptPressed;
+
+  const _TofuChangedAlertCard({
+    super.key,
+    required this.pinned,
+    required this.observed,
+    required this.isAccepting,
+    required this.onAcceptPressed,
+  });
+
+  static String _shortHex(String value) {
+    if (value.length <= 20) return value;
+    return '${value.substring(0, 10)}...${value.substring(value.length - 8)}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const red = Color(0xFFEF4444);
+    final diffRows = <(String, String, String)>[];
+    if (pinned != null) {
+      if (pinned!.mrtd != observed.mrtd) {
+        diffRows.add(('MRTD', pinned!.mrtd, observed.mrtd));
+      }
+      if (pinned!.rtmr0 != observed.rtmr0) {
+        diffRows.add(('RTMR0', pinned!.rtmr0, observed.rtmr0));
+      }
+      if (pinned!.rtmr1 != observed.rtmr1) {
+        diffRows.add(('RTMR1', pinned!.rtmr1, observed.rtmr1));
+      }
+      if (pinned!.rtmr2 != observed.rtmr2) {
+        diffRows.add(('RTMR2', pinned!.rtmr2, observed.rtmr2));
+      }
+      if (pinned!.rtmr3 != observed.rtmr3) {
+        diffRows.add(('RTMR3', pinned!.rtmr3, observed.rtmr3));
+      }
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: red.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: red.withValues(alpha: 0.55)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.gpp_bad, color: red, size: 20),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Enclave Code Fingerprint Changed (Blocked)',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 13,
+                    color: red,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'The hardware measurements (MRTD/RTMR) reported by this enclave differ '
+            'from the fingerprint remembered on first use. Verify whether Venice '
+            'deployed an intentional update before accepting.',
+            style: TextStyle(
+              fontSize: 12,
+              color: AppTheme.textSecondary,
+              height: 1.35,
+            ),
+          ),
+          const SizedBox(height: 8),
+          if (pinned != null)
+            Text(
+              'Remembered: ${pinned!.shortFingerprint}',
+              style: const TextStyle(fontSize: 11, fontFamily: 'monospace'),
+            ),
+          Text(
+            'Observed:   ${observed.shortFingerprint}',
+            style: const TextStyle(
+              fontSize: 11,
+              fontFamily: 'monospace',
+              color: red,
+            ),
+          ),
+          if (diffRows.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            for (final (name, oldVal, newVal) in diffRows)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 3),
+                child: Text(
+                  '$name: ${_shortHex(oldVal)} -> ${_shortHex(newVal)}',
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    fontFamily: 'monospace',
+                    color: AppTheme.textSecondary,
+                  ),
+                ),
+              ),
+          ],
+          const SizedBox(height: 10),
+          OutlinedButton.icon(
+            key: const Key('venice-accept-tofu-fingerprint-button'),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: red,
+              side: BorderSide(color: red.withValues(alpha: 0.7)),
+            ),
+            onPressed: isAccepting ? null : onAcceptPressed,
+            icon: isAccepting
+                ? const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      valueColor: AlwaysStoppedAnimation<Color>(red),
+                    ),
+                  )
+                : const Icon(Icons.fingerprint, size: 16),
+            label: const Text(
+              'Accept New Fingerprint',
+              style: TextStyle(fontSize: 12),
             ),
           ),
         ],

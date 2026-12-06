@@ -1,5 +1,7 @@
-import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/vault_secret_settings_store.dart';
+import 'package:native_tavern/core/services/initialization_service.dart';
+import 'package:native_tavern/data/database/database.dart';
 import 'package:native_tavern/domain/services/translation_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -10,24 +12,49 @@ final translationServiceProvider = Provider<TranslationService>((ref) {
 
 /// Provider for translation settings
 final translationSettingsProvider = StateNotifierProvider<TranslationSettingsNotifier, TranslationSettings>((ref) {
-  return TranslationSettingsNotifier(ref.watch(translationServiceProvider));
+  AppDatabase? db;
+  try {
+    db = ref.watch(databaseProvider);
+  } on UnimplementedError {
+    db = null;
+  }
+  return TranslationSettingsNotifier(ref.watch(translationServiceProvider), db: db);
 });
 
-/// Notifier for translation settings
+/// Notifier for translation settings (stores API keys in encrypted vault DB, R10)
 class TranslationSettingsNotifier extends StateNotifier<TranslationSettings> {
   static const _prefsKey = 'translation_settings';
+  static const _secretFields = <String>{'apiKey'};
   final TranslationService _service;
+  final AppDatabase? _db;
+  final SharedPreferences? _prefs;
+  late final Future<void> ready;
+  Future<void> _pendingWrite = Future<void>.value();
 
-  TranslationSettingsNotifier(this._service) : super(const TranslationSettings()) {
-    _loadSettings();
+  TranslationSettingsNotifier(
+    this._service, {
+    AppDatabase? db,
+    SharedPreferences? prefs,
+  })  : _db = db,
+        _prefs = prefs,
+        super(const TranslationSettings()) {
+    ready = _loadSettings();
+  }
+
+  Future<void> flushPersistence() async {
+    await ready;
+    await _pendingWrite;
   }
 
   Future<void> _loadSettings() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final jsonStr = prefs.getString(_prefsKey);
-      if (jsonStr != null) {
-        final json = jsonDecode(jsonStr) as Map<String, dynamic>;
+      final json = await VaultSecretSettingsStore.loadAndMigrate(
+        storageKey: _prefsKey,
+        secretFields: _secretFields,
+        db: _db,
+        prefs: _prefs,
+      );
+      if (json != null) {
         state = TranslationSettings.fromJson(json);
         _service.updateSettings(state);
       }
@@ -36,15 +63,23 @@ class TranslationSettingsNotifier extends StateNotifier<TranslationSettings> {
     }
   }
 
-  Future<void> _saveSettings() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final jsonStr = jsonEncode(state.toJson());
-      await prefs.setString(_prefsKey, jsonStr);
-      _service.updateSettings(state);
-    } catch (e) {
-      // Ignore save errors
-    }
+  Future<void> _saveSettings() {
+    _service.updateSettings(state);
+    final snapshot = state.toJson();
+    _pendingWrite = _pendingWrite.then((_) async {
+      try {
+        await VaultSecretSettingsStore.save(
+          storageKey: _prefsKey,
+          json: snapshot,
+          secretFields: _secretFields,
+          db: _db,
+          prefs: _prefs,
+        );
+      } catch (e) {
+        // Ignore save errors
+      }
+    });
+    return _pendingWrite;
   }
 
   void setEnabled(bool enabled) {

@@ -36,7 +36,11 @@ void main() {
       expect(find.text('Create Encrypted Vault'), findsOneWidget);
       expect(find.textContaining('local database'), findsOneWidget);
       expect(
-        find.textContaining('outside the SQLite database'),
+        find.textContaining('outside SQLite in the app sandbox'),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('device hardware Keystore'),
         findsOneWidget,
       );
       expect(find.byKey(const Key('vault-legacy-warning-card')), findsNothing);
@@ -120,6 +124,7 @@ void main() {
 
       expect(find.byKey(const Key('vault-legacy-warning-card')), findsOneWidget);
       expect(find.textContaining('database.sqlite'), findsOneWidget);
+      expect(find.textContaining('Will Be Migrated'), findsOneWidget);
     });
 
     testWidgets('toggles passphrase visibility with eye icon buttons', (
@@ -140,11 +145,17 @@ void main() {
       expect(tester.widget<TextField>(passphraseField).obscureText, isTrue);
       expect(tester.widget<TextField>(confirmField).obscureText, isTrue);
 
-      await tester.tap(find.byKey(const Key('vault-passphrase-visibility-toggle')));
+      final passToggle =
+          find.byKey(const Key('vault-passphrase-visibility-toggle'));
+      await tester.ensureVisible(passToggle);
+      await tester.tap(passToggle);
       await tester.pump();
       expect(tester.widget<TextField>(passphraseField).obscureText, isFalse);
 
-      await tester.tap(find.byKey(const Key('vault-confirm-visibility-toggle')));
+      final confirmToggle =
+          find.byKey(const Key('vault-confirm-visibility-toggle'));
+      await tester.ensureVisible(confirmToggle);
+      await tester.tap(confirmToggle);
       await tester.pump();
       expect(tester.widget<TextField>(confirmField).obscureText, isFalse);
     });

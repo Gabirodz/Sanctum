@@ -27,7 +27,10 @@ class ChatSummarizationService {
     if (existingSummaries.isEmpty) {
       // No summaries yet - count all messages
       contextTokens = await _estimateTokenCount(messages, []);
-      debugPrint('📊 No summaries yet, counting all ${messages.length} messages');
+      if (kDebugMode) {
+        debugPrint(
+            '📊 No summaries yet, counting all ${messages.length} messages');
+      }
     } else {
       // Have summaries - only count the latest summary + recent messages
       final latestSummary = existingSummaries.last;
@@ -38,7 +41,10 @@ class ChatSummarizationService {
       
       // Count: 1 summary + recent messages
       contextTokens = await _estimateTokenCount(recentMessages, [latestSummary]);
-      debugPrint('📊 Have ${existingSummaries.length} summaries, counting 1 summary + ${recentMessages.length} recent messages');
+      if (kDebugMode) {
+        debugPrint(
+            '📊 Have ${existingSummaries.length} summaries, counting 1 summary + ${recentMessages.length} recent messages');
+      }
     }
     
     final maxContext = config.contextLength;
@@ -46,8 +52,11 @@ class ChatSummarizationService {
     
     final currentUsage = contextTokens / maxContext;
     
-    debugPrint('📊 Context usage: $contextTokens / $maxContext tokens (${(currentUsage * 100).toStringAsFixed(1)}%)');
-    debugPrint('📊 Threshold: ${(threshold * 100).toStringAsFixed(1)}%');
+    if (kDebugMode) {
+      debugPrint(
+          '📊 Context usage: $contextTokens / $maxContext tokens (${(currentUsage * 100).toStringAsFixed(1)}%)');
+      debugPrint('📊 Threshold: ${(threshold * 100).toStringAsFixed(1)}%');
+    }
     
     return currentUsage >= threshold;
   }
@@ -84,7 +93,9 @@ class ChatSummarizationService {
     String? characterName,
     String? userName,
   }) async {
-    debugPrint('📝 Generating summary for ${messages.length} messages...');
+    if (kDebugMode) {
+      debugPrint('📝 Generating summary for ${messages.length} messages...');
+    }
     
     // Build the prompt for summarization
     final prompt = _buildSummarizationPrompt(
@@ -94,7 +105,9 @@ class ChatSummarizationService {
       userName: userName ?? 'User',
     );
     
-    debugPrint('📝 Summary prompt length: ${prompt.length} chars');
+    if (kDebugMode) {
+      debugPrint('📝 Summary prompt length: ${prompt.length} chars');
+    }
     
     // Generate summary using LLM
     final summaryText = await _generateSummaryText(
@@ -102,7 +115,9 @@ class ChatSummarizationService {
       config: config,
     );
     
-    debugPrint('📝 Generated summary: ${summaryText.substring(0, summaryText.length > 100 ? 100 : summaryText.length)}...');
+    if (kDebugMode) {
+      debugPrint('📝 Generated summary (${summaryText.length} chars)');
+    }
     
     // Create summary record
     final summary = ChatSummary(

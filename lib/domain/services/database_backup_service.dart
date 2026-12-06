@@ -102,15 +102,277 @@ class DatabaseBackupService {
     );
   }
 
+  static const String _defaultVeniceApiUrl = 'https://api.venice.ai/api/v1';
+  static const String _defaultVeniceE2eeModel = 'e2ee-qwen3-6-35b-a3b';
+
   static const Set<String> _protectedLlmGlobalStateFields = <String>{
     'apiKey',
     'apiUrl',
     'customHeaders',
     'openRouterProvider',
+    'provider',
   };
 
+  /// Venice E2EE security flags that must never be weakened or disabled by an
+  /// imported backup (S1).
+  static const Set<String> _pinnedTrueVeniceLlmFields = <String>{
+    'veniceE2eeEnabled',
+    'veniceRequireE2ee',
+    'veniceStrictE2ee',
+    'veniceAutoVerifySignatures',
+    'veniceFoldAssistantHistory',
+  };
+
+  /// Security-critical `global_states` keys that must never be injected or
+  /// overwritten from a backup restore (S1, S2).
+  @visibleForTesting
+  static const Set<String> blockedGlobalStateKeys = <String>{
+    'ai_data_sharing_choice',
+    'venice_tofu_measurement_pins',
+    'mcp_settings',
+    'tool_permissions',
+    'prompt_manager_config',
+    'prompt_manager_custom_presets',
+    'prompt_manager_active_preset_id',
+    'regex_scripts',
+    'global_regex_scripts',
+    'regex_settings',
+  };
+
+  static const List<String> _blockedGlobalStateKeyPrefixes = <String>[
+    'character_regex_scripts_',
+    'mcp_',
+    'tool_permission',
+    'vault_',
+  ];
+
+  /// Explicit allowlist of safe non-security `global_states` keys that may be
+  /// restored directly without custom field sanitization (S2).
+  @visibleForTesting
+  static const Set<String> allowedPassthroughGlobalStateKeys = <String>{
+    'locale',
+    'app_locale',
+    'active_theme_id',
+    'custom_themes',
+    'sprite_settings',
+    'tokenizer_settings',
+    'cfg_scale_settings',
+    'logit_bias_settings',
+    'logprobs_settings',
+    'data_bank_context_settings',
+  };
+
+  /// Safe appearance/UX keys permitted inside `app_settings` on restore (S2).
+  static const Set<String> _allowedAppSettingsKeys = <String>{
+    'theme',
+    'language',
+    'enableNotifications',
+    'enableHaptics',
+    'defaultCharacterSortOrder',
+    'confirmBeforeDelete',
+    'autoSaveChats',
+    'useCharacterAvatarAsBackground',
+    'enableBackgroundBlur',
+    'backgroundOpacity',
+    'backgroundImageFit',
+    'backgroundImageZoom',
+    'backgroundImageAlignmentY',
+    'chatLayoutMode',
+    'memoryContextTokenBudget',
+    'storyEnabled',
+    'storyTurnsPerChapter',
+    'storyHighConfidenceThreshold',
+  };
+
+  /// Privacy/remote-egress toggles inside `app_settings` whose local values
+  /// are always preserved so a backup cannot silently enable logging or remote
+  /// egress features (S2).
+  static const Set<String> _preservedLocalAppSettingsKeys = <String>{
+    'enableDebugLog',
+    'memoryAutoExtractionEnabled',
+    'memoryContextEnabled',
+    'memorySemanticSearchEnabled',
+    'momentsEnabled',
+  };
+
+  /// Safe appearance keys permitted inside `app_settings.chatAppearance` (S2).
+  static const Set<String> _allowedChatAppearanceKeys = <String>{
+    'fontSize',
+    'removeBubbleTransparency',
+    'bubbleOpacity',
+    'userBubbleColor',
+    'assistantBubbleColor',
+    'userTextColor',
+    'assistantTextColor',
+    'actionTextColor',
+    'italicizeActions',
+    'dialogueTextColor',
+    'boldTextColor',
+    'useOpaqueVnPanel',
+  };
+
+  /// Non-LLM service settings rows stored in `global_states` (R10 / S3) whose
+  /// credentials, endpoints, providers, options, and enabled flags must be
+  /// redacted on export and protected on import.
+  static const Map<String, Set<String>> _serviceSecretFieldsByKey =
+      <String, Set<String>>{
+    'tts_settings': <String>{'apiKey'},
+    'stt_settings': <String>{'apiKey'},
+    'image_gen_settings': <String>{'apiKey', 'apiKeys'},
+    'translation_settings': <String>{'apiKey'},
+    'vector_storage_settings': <String>{'embeddingApiKey'},
+  };
+
+  static const Map<String, Set<String>> _serviceProtectedFieldsByKey =
+      <String, Set<String>>{
+    'tts_settings': <String>{
+      'apiKey',
+      'apiEndpoint',
+      'provider',
+      'providerOptions',
+      'enabled',
+    },
+    'stt_settings': <String>{
+      'apiKey',
+      'apiEndpoint',
+      'provider',
+      'providerOptions',
+      'enabled',
+    },
+    'image_gen_settings': <String>{
+      'apiKey',
+      'apiKeys',
+      'apiEndpoint',
+      'apiEndpoints',
+      'provider',
+      'providerOptions',
+      'enabled',
+    },
+    'translation_settings': <String>{
+      'apiKey',
+      'apiEndpoint',
+      'provider',
+      'providerOptions',
+      'enabled',
+    },
+    'vector_storage_settings': <String>{
+      'embeddingApiKey',
+      'embeddingEndpoint',
+      'provider',
+      'providerOptions',
+      'enabled',
+    },
+  };
+
+  /// Returns `true` if [key] is explicitly blocked from backup restore.
+  @visibleForTesting
+  static bool isBlockedGlobalStateKey(String key) {
+    if (blockedGlobalStateKeys.contains(key)) return true;
+    for (final prefix in _blockedGlobalStateKeyPrefixes) {
+      if (key.startsWith(prefix)) return true;
+    }
+    return false;
+  }
+
+  /// Sanitizes an imported `app_settings` JSON map using an explicit allowlist,
+  /// pinning `chatAppearance.blockRemoteImages` to the stricter of local vs
+  /// backup (defaulting to `true` when no local value exists), and preserving
+  /// local `enableDebugLog` and memory/semantic-search/moments toggles (S2).
+  static Map<String, dynamic> sanitizeAppSettingsMap({
+    required Map<String, dynamic> incoming,
+    required Map<String, dynamic>? existing,
+  }) {
+    final sanitized = <String, dynamic>{};
+
+    for (final field in _allowedAppSettingsKeys) {
+      if (incoming.containsKey(field)) {
+        sanitized[field] = incoming[field];
+      } else if (existing != null && existing.containsKey(field)) {
+        sanitized[field] = existing[field];
+      }
+    }
+
+    // Preserve local privacy/debug/egress toggles; never let a backup enable
+    // them on a fresh or existing device.
+    for (final field in _preservedLocalAppSettingsKeys) {
+      if (existing != null && existing.containsKey(field)) {
+        sanitized[field] = existing[field];
+      }
+    }
+
+    // Allowlist chatAppearance fields and pin blockRemoteImages to the stricter
+    // of local vs incoming (defaulting local to true when absent).
+    final existingAppearance = existing?['chatAppearance'];
+    final incomingAppearance = incoming['chatAppearance'];
+    final sanitizedAppearance = <String, dynamic>{};
+    if (existingAppearance is Map) {
+      for (final field in _allowedChatAppearanceKeys) {
+        if (existingAppearance.containsKey(field)) {
+          sanitizedAppearance[field] = existingAppearance[field];
+        }
+      }
+    }
+    if (incomingAppearance is Map) {
+      for (final field in _allowedChatAppearanceKeys) {
+        if (incomingAppearance.containsKey(field)) {
+          sanitizedAppearance[field] = incomingAppearance[field];
+        }
+      }
+    }
+    final bool localBlock = existingAppearance is Map &&
+            existingAppearance['blockRemoteImages'] is bool
+        ? existingAppearance['blockRemoteImages'] as bool
+        : true;
+    final bool incomingBlock = incomingAppearance is Map &&
+            incomingAppearance['blockRemoteImages'] is bool
+        ? incomingAppearance['blockRemoteImages'] as bool
+        : localBlock;
+    sanitizedAppearance['blockRemoteImages'] = localBlock || incomingBlock;
+    sanitized['chatAppearance'] = sanitizedAppearance;
+
+    return sanitized;
+  }
+
+  /// Strips any remote `imageUrl` from a serialized `ChatBackground` JSON
+  /// string (S2 / S21). Returns `null` if the value is malformed or a bare
+  /// remote URL.
+  static String? sanitizeChatBackgroundJson(String rawJson) {
+    final trimmed = rawJson.trim();
+    if (trimmed.isEmpty) return null;
+    if (!trimmed.startsWith('{')) {
+      final lower = trimmed.toLowerCase();
+      if (lower.startsWith('http://') ||
+          lower.startsWith('https://') ||
+          lower.startsWith('data:') ||
+          lower.startsWith('//')) {
+        return null;
+      }
+      return rawJson;
+    }
+    try {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is! Map<String, dynamic>) return null;
+      final sanitized = Map<String, dynamic>.from(decoded);
+      final removedUrl = sanitized.remove('imageUrl');
+      final hasRemoteUrl =
+          removedUrl is String && removedUrl.trim().isNotEmpty;
+      final imagePath = sanitized['imagePath'];
+      final hasLocalPath = imagePath is String && imagePath.trim().isNotEmpty;
+      if (sanitized['type'] == 'image' && (hasRemoteUrl || !hasLocalPath)) {
+        if (!hasLocalPath) {
+          sanitized['type'] = 'none';
+        }
+      }
+      return jsonEncode(sanitized);
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Strips device-local API keys stored in `global_states` (`llm_config`,
-  /// `llm_provider_config_*`, `connection_profiles`) before backup export.
+  /// `llm_provider_config_*`, `connection_profiles`, `tts_settings`,
+  /// `stt_settings`, `image_gen_settings`, `translation_settings`,
+  /// `vector_storage_settings`, `ai_custom_presets`) before backup export.
   Map<String, dynamic> _redactGlobalStateSecrets(Map<String, dynamic> rowJson) {
     final key = rowJson['key']?.toString() ?? '';
     final value = rowJson['value'];
@@ -132,6 +394,59 @@ class DatabaseBackupService {
           return <String, dynamic>{
             ...rowJson,
             'value': jsonEncode(redacted),
+          };
+        }
+      } catch (_) {
+        // Leave malformed JSON unchanged.
+      }
+    } else if (_serviceSecretFieldsByKey.containsKey(key)) {
+      try {
+        final decoded = jsonDecode(value);
+        if (decoded is Map<String, dynamic>) {
+          final redacted = Map<String, dynamic>.from(decoded);
+          for (final field in _serviceSecretFieldsByKey[key]!) {
+            if (!redacted.containsKey(field)) continue;
+            if (redacted[field] is Map) {
+              redacted[field] = <String, dynamic>{};
+            } else {
+              redacted[field] = '';
+            }
+          }
+          redacted.remove('customHeaders');
+          return <String, dynamic>{
+            ...rowJson,
+            'value': jsonEncode(redacted),
+          };
+        }
+      } catch (_) {
+        // Leave malformed JSON unchanged.
+      }
+    } else if (key == 'ai_custom_presets') {
+      try {
+        final decoded = jsonDecode(value);
+        if (decoded is List<dynamic>) {
+          final redactedPresets = decoded.map((dynamic entry) {
+            if (entry is! Map<String, dynamic>) return entry;
+            final copy = Map<String, dynamic>.from(entry);
+            final providerSettings = copy['providerSettings'];
+            if (providerSettings is Map<String, dynamic>) {
+              copy['providerSettings'] = providerSettings.map((pKey, pVal) {
+                if (pVal is Map<String, dynamic>) {
+                  final cleaned = Map<String, dynamic>.from(pVal)
+                    ..remove('apiKey')
+                    ..remove('api_key')
+                    ..remove('customHeaders')
+                    ..remove('custom_headers');
+                  return MapEntry(pKey, cleaned);
+                }
+                return MapEntry(pKey, pVal);
+              });
+            }
+            return copy;
+          }).toList();
+          return <String, dynamic>{
+            ...rowJson,
+            'value': jsonEncode(redactedPresets),
           };
         }
       } catch (_) {
@@ -781,18 +1096,28 @@ class DatabaseBackupService {
           .getSingleOrNull();
       if (!allowEndpointImport) {
         if (existing != null) {
-          // Never allow an untrusted backup to redirect an existing endpoint
-          // or overwrite a device-local API key.
+          final incomingProvider = json['provider']?.toString();
+          final providerDiffers =
+              incomingProvider != null && incomingProvider != existing.provider;
+          // Never allow an untrusted backup to redirect an existing endpoint,
+          // switch provider, or overwrite a device-local API key.
           json = {
             ...json,
             'endpoint': existing.endpoint,
             'apiKey': existing.apiKey,
+            'provider': existing.provider,
+            if (providerDiffers) 'model': existing.model,
           };
         } else {
           json = {...json, 'apiKey': null};
         }
       } else if (existing?.apiKey != null && json['apiKey'] == null) {
-        json = {...json, 'apiKey': existing!.apiKey};
+        final incomingProvider = json['provider']?.toString();
+        final sameProvider =
+            incomingProvider == null || incomingProvider == existing!.provider;
+        if (sameProvider) {
+          json = {...json, 'apiKey': existing!.apiKey};
+        }
       }
 
       if (existing == null) {
@@ -921,25 +1246,448 @@ class DatabaseBackupService {
         added: added, updated: updated, skipped: skipped);
   }
 
-  /// Sanitizes imported `global_states` rows for LLM connection configs so an
-  /// untrusted backup cannot inject `apiUrl`, `apiKey`, `customHeaders`, or
-  /// `openRouterProvider` unless [allowEndpointImport] is explicitly enabled.
+  /// Computes a security summary of what settings/fields in [data] will be
+  /// blocked, pinned, or flagged during restore so the UI can inform the user
+  /// before applying changes (S1, S2, S3).
+  ///
+  /// Accepts either a raw database backup map (`{'globalStates': ...}`) or a
+  /// decrypted cloud backup package (`{'data': {...}, 'preferences': ...}`).
+  Future<BackupImportSecurityPreview> previewImportSecurityDiff(
+    Map<String, dynamic> data, {
+    bool allowEndpointImport = false,
+  }) async {
+    final blockedKeys = <String>[];
+    final preservedSettings = <String>[];
+    final nonVeniceProfiles = <String>[];
+    final blockedPreferenceKeys = <String>[];
+
+    final dbData = data['data'] is Map<String, dynamic>
+        ? data['data'] as Map<String, dynamic>
+        : data;
+
+    final rawGlobalStates = dbData['globalStates'];
+    if (rawGlobalStates is Map) {
+      for (final entry in rawGlobalStates.entries) {
+        if (entry.value is! Map) continue;
+        final row = Map<String, dynamic>.from(entry.value as Map);
+        final key = row['key']?.toString() ?? entry.key.toString();
+        final rawValue = row['value'];
+
+        if (isBlockedGlobalStateKey(key)) {
+          blockedKeys.add(key);
+          continue;
+        }
+
+        final isSingleLlmConfig =
+            key == 'llm_config' || key.startsWith('llm_provider_config_');
+        final isConnectionProfiles = key == 'connection_profiles';
+        final isServiceConfig = _serviceProtectedFieldsByKey.containsKey(key);
+        final isAppSettings = key == 'app_settings';
+        final isAiPresets = key == 'ai_custom_presets';
+        final isBackground = key == 'global_chat_background' ||
+            key.startsWith('character_background_');
+        final isPassthrough = allowedPassthroughGlobalStateKeys.contains(key);
+
+        if (!isSingleLlmConfig &&
+            !isConnectionProfiles &&
+            !isServiceConfig &&
+            !isAppSettings &&
+            !isAiPresets &&
+            !isBackground &&
+            !isPassthrough) {
+          blockedKeys.add(key);
+          continue;
+        }
+
+        if (rawValue is! String || rawValue.isEmpty) continue;
+
+        final existing = await (_db.select(_db.globalStates)
+              ..where((t) => t.key.equals(key)))
+            .getSingleOrNull();
+        Map<String, dynamic>? existingMap;
+        if (existing != null && existing.value.isNotEmpty) {
+          try {
+            final dec = jsonDecode(existing.value);
+            if (dec is Map<String, dynamic>) existingMap = dec;
+          } catch (_) {}
+        }
+
+        if (isSingleLlmConfig) {
+          try {
+            final incoming = jsonDecode(rawValue);
+            if (incoming is Map<String, dynamic>) {
+              final incomingProvider = incoming['provider']?.toString();
+              final existingProvider = existingMap?['provider']?.toString();
+              if (!allowEndpointImport) {
+                if (key == 'llm_config' &&
+                    existingProvider != null &&
+                    incomingProvider != null &&
+                    incomingProvider != existingProvider) {
+                  preservedSettings.add(
+                    'Active LLM provider kept as $existingProvider (backup requested $incomingProvider)',
+                  );
+                } else if (key == 'llm_config' &&
+                    existingMap == null &&
+                    incomingProvider != null &&
+                    incomingProvider != 'venice') {
+                  preservedSettings.add(
+                    'Active LLM provider kept on Venice E2EE instead of $incomingProvider',
+                  );
+                }
+                if (incoming.containsKey('apiUrl') ||
+                    incoming.containsKey('customHeaders') ||
+                    incoming.containsKey('openRouterProvider')) {
+                  preservedSettings.add(
+                    'Local endpoint/credentials preserved for $key',
+                  );
+                }
+              }
+              final weakenedFlags = _pinnedTrueVeniceLlmFields
+                  .where((f) => incoming[f] == false)
+                  .toList();
+              if (weakenedFlags.isNotEmpty) {
+                preservedSettings.add(
+                  'Venice E2EE protections kept enabled (${weakenedFlags.join(', ')})',
+                );
+              }
+            }
+          } catch (_) {}
+        } else if (isConnectionProfiles) {
+          try {
+            final incomingList = jsonDecode(rawValue);
+            final existingById = <String, Map<String, dynamic>>{};
+            if (existing != null && existing.value.isNotEmpty) {
+              final existingList = jsonDecode(existing.value);
+              if (existingList is List) {
+                for (final item in existingList) {
+                  if (item is Map<String, dynamic> &&
+                      item['id'] != null &&
+                      item['config'] is Map<String, dynamic>) {
+                    existingById[item['id'].toString()] =
+                        item['config'] as Map<String, dynamic>;
+                  }
+                }
+              }
+            }
+            if (incomingList is List) {
+              for (final item in incomingList) {
+                if (item is! Map<String, dynamic>) continue;
+                final id = item['id']?.toString() ?? '';
+                final name = item['name']?.toString() ?? id;
+                final cfg = item['config'];
+                if (cfg is! Map<String, dynamic>) continue;
+                final existingCfg = existingById[id];
+                final incomingProvider = cfg['provider']?.toString();
+                if (existingCfg != null) {
+                  final existingProvider = existingCfg['provider']?.toString();
+                  if (!allowEndpointImport &&
+                      incomingProvider != null &&
+                      existingProvider != null &&
+                      incomingProvider != existingProvider) {
+                    preservedSettings.add(
+                      'Profile "$name" kept provider $existingProvider (backup requested $incomingProvider)',
+                    );
+                  }
+                } else if (incomingProvider != null &&
+                    incomingProvider != 'venice') {
+                  nonVeniceProfiles.add('$name ($incomingProvider)');
+                }
+              }
+            }
+          } catch (_) {}
+        } else if (isServiceConfig && !allowEndpointImport) {
+          try {
+            final incoming = jsonDecode(rawValue);
+            if (incoming is Map<String, dynamic>) {
+              final protected = _serviceProtectedFieldsByKey[key]!;
+              final present =
+                  protected.where(incoming.containsKey).toList(growable: false);
+              if (present.isNotEmpty) {
+                preservedSettings.add(
+                  'Local service settings preserved for $key (${present.join(', ')})',
+                );
+              }
+            }
+          } catch (_) {}
+        } else if (isAppSettings) {
+          try {
+            final incoming = jsonDecode(rawValue);
+            if (incoming is Map<String, dynamic>) {
+              _collectAppSettingsNotices(
+                incoming: incoming,
+                existing: existingMap,
+                notices: preservedSettings,
+              );
+            }
+          } catch (_) {}
+        } else if (isBackground) {
+          try {
+            final decoded = jsonDecode(rawValue);
+            if (decoded is Map<String, dynamic> &&
+                decoded['imageUrl'] is String &&
+                (decoded['imageUrl'] as String).trim().isNotEmpty) {
+              preservedSettings.add(
+                'Remote background image URL stripped from $key',
+              );
+            }
+          } catch (_) {}
+        }
+      }
+    }
+
+    final rawPrefs = data['preferences'];
+    if (rawPrefs is Map) {
+      for (final entry in rawPrefs.entries) {
+        final key = entry.key.toString();
+        if (isBlockedGlobalStateKey(key)) {
+          blockedPreferenceKeys.add(key);
+          continue;
+        }
+        if (key == 'app_settings' && entry.value is String) {
+          try {
+            final incoming = jsonDecode(entry.value as String);
+            if (incoming is Map<String, dynamic>) {
+              _collectAppSettingsNotices(
+                incoming: incoming,
+                existing: null,
+                notices: preservedSettings,
+              );
+            }
+          } catch (_) {}
+        } else if ((key == 'global_chat_background' ||
+                key.startsWith('character_background_')) &&
+            entry.value is String) {
+          try {
+            final decoded = jsonDecode(entry.value as String);
+            if (decoded is Map<String, dynamic> &&
+                decoded['imageUrl'] is String &&
+                (decoded['imageUrl'] as String).trim().isNotEmpty) {
+              preservedSettings.add(
+                'Remote background image URL stripped from $key',
+              );
+            }
+          } catch (_) {}
+        }
+      }
+    }
+
+    return BackupImportSecurityPreview(
+      blockedGlobalStateKeys: blockedKeys.toSet().toList(),
+      blockedPreferenceKeys: blockedPreferenceKeys.toSet().toList(),
+      preservedSecuritySettings: preservedSettings.toSet().toList(),
+      newlyImportedNonVeniceProfiles: nonVeniceProfiles.toSet().toList(),
+    );
+  }
+
+  static void _collectAppSettingsNotices({
+    required Map<String, dynamic> incoming,
+    required Map<String, dynamic>? existing,
+    required List<String> notices,
+  }) {
+    final appearance = incoming['chatAppearance'];
+    if (appearance is Map && appearance['blockRemoteImages'] == false) {
+      final existingAppearance = existing?['chatAppearance'];
+      final localBlock = existingAppearance is Map &&
+              existingAppearance['blockRemoteImages'] is bool
+          ? existingAppearance['blockRemoteImages'] as bool
+          : true;
+      if (localBlock) {
+        notices.add(
+          'Remote image blocking kept enabled (backup attempted to disable blockRemoteImages)',
+        );
+      }
+    }
+    if (incoming['enableDebugLog'] == true) {
+      notices.add('Debug logging setting kept at local value');
+    }
+    final egressFields = <String>[
+      if (incoming['memoryAutoExtractionEnabled'] == true)
+        'memoryAutoExtractionEnabled',
+      if (incoming['memorySemanticSearchEnabled'] == true)
+        'memorySemanticSearchEnabled',
+      if (incoming['momentsEnabled'] == true) 'momentsEnabled',
+    ];
+    if (egressFields.isNotEmpty) {
+      notices.add(
+        'Memory/Moments toggles kept at local values (${egressFields.join(', ')})',
+      );
+    }
+  }
+
+  /// Sanitizes imported `global_states` rows using an explicit allowlist and
+  /// strict security protections (M9, S1, S2, S3):
+  /// - Security-critical and unknown keys are blocked (dropped).
+  /// - LLM connection configs protect `provider`, `apiUrl`, `apiKey`,
+  ///   `customHeaders`, `openRouterProvider`, and pin Venice E2EE flags.
+  /// - Service settings protect `provider`, `providerOptions`, `enabled`,
+  ///   endpoints, and API keys.
+  /// - `app_settings` uses an explicit allowlist, pins `blockRemoteImages`,
+  ///   and preserves local debug-log and memory/semantic-search/moments toggles.
   Map<String, dynamic>? _sanitizeImportedGlobalState({
     required String key,
     required Map<String, dynamic> incomingRow,
     required GlobalState? existingRow,
     required bool allowEndpointImport,
   }) {
+    if (isBlockedGlobalStateKey(key)) {
+      return null;
+    }
+
     final isSingleLlmConfig =
         key == 'llm_config' || key.startsWith('llm_provider_config_');
     final isConnectionProfiles = key == 'connection_profiles';
-    if (!isSingleLlmConfig && !isConnectionProfiles) {
+    final isServiceSecretConfig = _serviceProtectedFieldsByKey.containsKey(key);
+    final isAppSettings = key == 'app_settings';
+    final isAiCustomPresets = key == 'ai_custom_presets';
+    final isChatBackground = key == 'global_chat_background' ||
+        key.startsWith('character_background_');
+
+    if (allowedPassthroughGlobalStateKeys.contains(key)) {
       return incomingRow;
+    }
+
+    if (!isSingleLlmConfig &&
+        !isConnectionProfiles &&
+        !isServiceSecretConfig &&
+        !isAppSettings &&
+        !isAiCustomPresets &&
+        !isChatBackground) {
+      // Explicit allowlist: unknown or unreviewed keys are dropped (S2).
+      return null;
     }
 
     final rawValue = incomingRow['value'];
     if (rawValue is! String || rawValue.isEmpty) {
-      return allowEndpointImport ? incomingRow : null;
+      if (isSingleLlmConfig || isConnectionProfiles || isServiceSecretConfig) {
+        return allowEndpointImport ? incomingRow : null;
+      }
+      return null;
+    }
+
+    if (isAppSettings) {
+      final Object? decodedIncoming;
+      try {
+        decodedIncoming = jsonDecode(rawValue);
+      } catch (_) {
+        return null;
+      }
+      if (decodedIncoming is! Map<String, dynamic>) {
+        return null;
+      }
+      Map<String, dynamic>? existingMap;
+      if (existingRow != null && existingRow.value.isNotEmpty) {
+        try {
+          final decodedExisting = jsonDecode(existingRow.value);
+          if (decodedExisting is Map<String, dynamic>) {
+            existingMap = decodedExisting;
+          }
+        } catch (_) {}
+      }
+      final sanitized = sanitizeAppSettingsMap(
+        incoming: decodedIncoming,
+        existing: existingMap,
+      );
+      return <String, dynamic>{
+        ...incomingRow,
+        'value': jsonEncode(sanitized),
+      };
+    }
+
+    if (isChatBackground) {
+      final sanitizedValue = sanitizeChatBackgroundJson(rawValue);
+      if (sanitizedValue == null) return null;
+      return <String, dynamic>{
+        ...incomingRow,
+        'value': sanitizedValue,
+      };
+    }
+
+    if (isAiCustomPresets) {
+      final Object? decodedIncoming;
+      try {
+        decodedIncoming = jsonDecode(rawValue);
+      } catch (_) {
+        return null;
+      }
+      if (decodedIncoming is! List<dynamic>) {
+        return null;
+      }
+      final sanitizedPresets = decodedIncoming.map((dynamic entry) {
+        if (entry is! Map<String, dynamic>) return entry;
+        final copy = Map<String, dynamic>.from(entry);
+        final providerSettings = copy['providerSettings'];
+        if (providerSettings is Map<String, dynamic>) {
+          copy['providerSettings'] = providerSettings.map((pKey, pVal) {
+            if (pVal is Map<String, dynamic>) {
+              final cleaned = Map<String, dynamic>.from(pVal)
+                ..remove('apiKey')
+                ..remove('api_key')
+                ..remove('customHeaders')
+                ..remove('custom_headers');
+              if (!allowEndpointImport) {
+                cleaned
+                  ..remove('apiUrl')
+                  ..remove('api_url');
+              }
+              return MapEntry(pKey, cleaned);
+            }
+            return MapEntry(pKey, pVal);
+          });
+        }
+        return copy;
+      }).toList();
+      return <String, dynamic>{
+        ...incomingRow,
+        'value': jsonEncode(sanitizedPresets),
+      };
+    }
+
+    if (isServiceSecretConfig) {
+      final Object? decodedIncoming;
+      try {
+        decodedIncoming = jsonDecode(rawValue);
+      } catch (_) {
+        return null;
+      }
+      if (decodedIncoming is! Map<String, dynamic>) {
+        return null;
+      }
+      Map<String, dynamic>? existingMap;
+      if (existingRow != null && existingRow.value.isNotEmpty) {
+        try {
+          final decodedExisting = jsonDecode(existingRow.value);
+          if (decodedExisting is Map<String, dynamic>) {
+            existingMap = decodedExisting;
+          }
+        } catch (_) {}
+      }
+      final sanitized = Map<String, dynamic>.from(decodedIncoming);
+      final protectedFields = _serviceProtectedFieldsByKey[key]!;
+      final secretFields = _serviceSecretFieldsByKey[key]!;
+      if (!allowEndpointImport) {
+        for (final field in protectedFields) {
+          sanitized.remove(field);
+          if (existingMap != null && existingMap.containsKey(field)) {
+            sanitized[field] = existingMap[field];
+          }
+        }
+      } else {
+        for (final field in secretFields) {
+          final incomingVal = sanitized[field];
+          final existingVal = existingMap?[field];
+          final isEmptyIncoming = incomingVal == null ||
+              (incomingVal is String && incomingVal.trim().isEmpty) ||
+              (incomingVal is Map && incomingVal.isEmpty);
+          if (isEmptyIncoming && existingVal != null) {
+            sanitized[field] = existingVal;
+          }
+        }
+      }
+      sanitized.remove('customHeaders');
+      return <String, dynamic>{
+        ...incomingRow,
+        'value': jsonEncode(sanitized),
+      };
     }
 
     if (isSingleLlmConfig) {
@@ -969,6 +1717,8 @@ class DatabaseBackupService {
         incoming: decodedIncoming,
         existing: existingMap,
         allowEndpointImport: allowEndpointImport,
+        enforceVeniceDefaultOnFresh: key == 'llm_config',
+        protectProviderField: true,
       );
       return <String, dynamic>{
         ...incomingRow,
@@ -1013,10 +1763,14 @@ class DatabaseBackupService {
       final config = copy['config'];
       if (config is Map<String, dynamic>) {
         final profileId = copy['id']?.toString();
+        final existingProfileConfig =
+            profileId == null ? null : existingById[profileId];
         copy['config'] = _sanitizeLlmConfigMap(
           incoming: config,
-          existing: profileId == null ? null : existingById[profileId],
+          existing: existingProfileConfig,
           allowEndpointImport: allowEndpointImport,
+          enforceVeniceDefaultOnFresh: false,
+          protectProviderField: existingProfileConfig != null,
         );
       }
       return copy;
@@ -1032,28 +1786,107 @@ class DatabaseBackupService {
     required Map<String, dynamic> incoming,
     required Map<String, dynamic>? existing,
     required bool allowEndpointImport,
+    bool enforceVeniceDefaultOnFresh = false,
+    bool protectProviderField = true,
   }) {
     final sanitized = Map<String, dynamic>.from(incoming);
+    final incomingProvider = incoming['provider']?.toString();
+    final existingProvider = existing?['provider']?.toString();
+
     if (!allowEndpointImport) {
       for (final field in _protectedLlmGlobalStateFields) {
+        if (field == 'provider' && !protectProviderField && existing == null) {
+          continue;
+        }
         sanitized.remove(field);
         if (existing != null && existing.containsKey(field)) {
           sanitized[field] = existing[field];
         }
       }
-      return sanitized;
+
+      if (existing != null) {
+        if (incomingProvider != null &&
+            existingProvider != null &&
+            incomingProvider != existingProvider) {
+          if (existing.containsKey('model')) {
+            sanitized['model'] = existing['model'];
+          } else {
+            sanitized.remove('model');
+          }
+        }
+      } else if (enforceVeniceDefaultOnFresh) {
+        sanitized['provider'] = 'venice';
+        sanitized['apiUrl'] = _defaultVeniceApiUrl;
+        if (incomingProvider != 'venice' ||
+            (sanitized['model']?.toString().trim().isEmpty ?? true)) {
+          sanitized['model'] = _defaultVeniceE2eeModel;
+        }
+      }
+    } else {
+      // Even when endpoint import is explicitly approved, never overwrite a
+      // device-local API key with an empty/redacted imported key for the same
+      // provider, and never carry a key across a provider switch.
+      final incomingKey = sanitized['apiKey']?.toString().trim() ?? '';
+      final existingKey = existing?['apiKey']?.toString().trim() ?? '';
+      final sameProvider = existingProvider == null ||
+          incomingProvider == null ||
+          existingProvider == incomingProvider;
+      if (incomingKey.isEmpty && existingKey.isNotEmpty && sameProvider) {
+        sanitized['apiKey'] = existing!['apiKey'];
+      }
+      if (existing != null && existing.containsKey('customHeaders')) {
+        sanitized['customHeaders'] = existing['customHeaders'];
+      } else {
+        sanitized.remove('customHeaders');
+      }
     }
 
-    // Even when endpoint import is explicitly approved, never overwrite a
-    // device-local API key with an empty/redacted imported key, and never
-    // import custom auth headers verbatim.
-    final incomingKey = sanitized['apiKey']?.toString().trim() ?? '';
-    final existingKey = existing?['apiKey']?.toString().trim() ?? '';
-    if (incomingKey.isEmpty && existingKey.isNotEmpty) {
-      sanitized['apiKey'] = existing!['apiKey'];
+    // Pin Venice E2EE security flags to true so backups can never weaken them.
+    final effectiveProvider = sanitized['provider']?.toString();
+    final shouldPinVeniceFlags = effectiveProvider == 'venice' ||
+        _pinnedTrueVeniceLlmFields.any(
+          (f) => sanitized.containsKey(f) || (existing?.containsKey(f) ?? false),
+        );
+    if (shouldPinVeniceFlags) {
+      for (final flag in _pinnedTrueVeniceLlmFields) {
+        sanitized[flag] = true;
+      }
     }
+
     return sanitized;
   }
+}
+
+/// Summary of security-relevant settings that will be skipped, pinned, or
+/// flagged when importing a backup (S1, S2, S3).
+class BackupImportSecurityPreview {
+  final List<String> blockedGlobalStateKeys;
+  final List<String> blockedPreferenceKeys;
+  final List<String> preservedSecuritySettings;
+  final List<String> newlyImportedNonVeniceProfiles;
+
+  const BackupImportSecurityPreview({
+    this.blockedGlobalStateKeys = const <String>[],
+    this.blockedPreferenceKeys = const <String>[],
+    this.preservedSecuritySettings = const <String>[],
+    this.newlyImportedNonVeniceProfiles = const <String>[],
+  });
+
+  bool get hasSecurityNotices =>
+      blockedGlobalStateKeys.isNotEmpty ||
+      blockedPreferenceKeys.isNotEmpty ||
+      preservedSecuritySettings.isNotEmpty ||
+      newlyImportedNonVeniceProfiles.isNotEmpty;
+
+  List<String> get summaryLines => <String>[
+        if (blockedGlobalStateKeys.isNotEmpty)
+          'Skipped protected settings: ${blockedGlobalStateKeys.join(', ')}',
+        if (blockedPreferenceKeys.isNotEmpty)
+          'Skipped protected preferences: ${blockedPreferenceKeys.join(', ')}',
+        ...preservedSecuritySettings,
+        if (newlyImportedNonVeniceProfiles.isNotEmpty)
+          'New non-Venice connection profiles (without endpoints/keys): ${newlyImportedNonVeniceProfiles.join(', ')}',
+      ];
 }
 
 /// Import mode

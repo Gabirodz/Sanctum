@@ -102,6 +102,40 @@ ASN1Sequence _buildCnName(String commonName) {
   );
 }
 
+ASN1Object _asn1Explicit(int tag, ASN1Object inner) {
+  final innerBytes = inner.encode();
+  return ASN1Object(tag: tag)..valueBytes = innerBytes;
+}
+
+ASN1Sequence _buildBasicConstraintsExt({
+  required bool isCa,
+  int? pathLenConstraint,
+}) {
+  final seqElements = <ASN1Object>[
+    if (isCa) ASN1Boolean(true),
+    if (pathLenConstraint != null) ASN1Integer(BigInt.from(pathLenConstraint)),
+  ];
+  return ASN1Sequence(
+    elements: <ASN1Object>[
+      ASN1ObjectIdentifier(<int>[2, 5, 29, 19]), // basicConstraints
+      ASN1Boolean(true),
+      ASN1OctetString(octets: ASN1Sequence(elements: seqElements).encode()),
+    ],
+  );
+}
+
+ASN1Sequence _buildKeyUsageExt(int byte0, {int unusedBits = 0}) {
+  final ku = ASN1BitString(stringValues: <int>[byte0])
+    ..unusedbits = unusedBits;
+  return ASN1Sequence(
+    elements: <ASN1Object>[
+      ASN1ObjectIdentifier(<int>[2, 5, 29, 15]), // keyUsage
+      ASN1Boolean(true),
+      ASN1OctetString(octets: ku.encode()),
+    ],
+  );
+}
+
 Uint8List _buildP256X509CertDer({
   required int serialNumber,
   required String issuerCn,
@@ -111,6 +145,11 @@ Uint8List _buildP256X509CertDer({
   required DateTime notBefore,
   required DateTime notAfter,
   bool tamperSignature = false,
+  bool isCa = false,
+  bool includeBasicConstraints = true,
+  int? pathLenConstraint,
+  bool includeKeyUsage = true,
+  int? keyUsageByte0,
 }) {
   final sigAlg = ASN1Sequence(
     elements: <ASN1Object>[
@@ -134,14 +173,30 @@ Uint8List _buildP256X509CertDer({
       ASN1UtcTime(notAfter.toUtc()),
     ],
   );
+
+  final extensions = <ASN1Object>[
+    if (includeBasicConstraints)
+      _buildBasicConstraintsExt(
+        isCa: isCa,
+        pathLenConstraint: pathLenConstraint,
+      ),
+    if (includeKeyUsage)
+      _buildKeyUsageExt(
+        keyUsageByte0 ?? (isCa ? 0x06 : 0x80), // keyCertSign+cRLSign or digitalSignature
+      ),
+  ];
+
   final tbs = ASN1Sequence(
     elements: <ASN1Object>[
+      _asn1Explicit(0xA0, ASN1Integer(BigInt.from(2))), // X.509 v3
       ASN1Integer(BigInt.from(serialNumber)),
       sigAlg,
       _buildCnName(issuerCn),
       validity,
       _buildCnName(subjectCn),
       spki,
+      if (extensions.isNotEmpty)
+        _asn1Explicit(0xA3, ASN1Sequence(elements: extensions)),
     ],
   );
   final tbsDer = tbs.encode();
@@ -191,6 +246,15 @@ _TestPckChain _buildTestPckChain({
   bool tamperLeafCertSig = false,
   DateTime? notBefore,
   DateTime? notAfter,
+  bool rootIsCa = true,
+  bool interIsCa = true,
+  bool leafIsCa = false,
+  bool interIncludeBasicConstraints = true,
+  int? rootPathLenConstraint,
+  bool interIncludeKeyUsage = true,
+  int? interKeyUsageByte0,
+  bool leafIncludeKeyUsage = true,
+  int? leafKeyUsageByte0,
 }) {
   final nb = notBefore ?? DateTime.utc(2025, 1, 1);
   final na = notAfter ?? DateTime.utc(2030, 1, 1);
@@ -206,6 +270,8 @@ _TestPckChain _buildTestPckChain({
     issuerKey: rootKey,
     notBefore: nb,
     notAfter: na,
+    isCa: rootIsCa,
+    pathLenConstraint: rootPathLenConstraint,
   );
   final interDer = _buildP256X509CertDer(
     serialNumber: 2,
@@ -215,6 +281,10 @@ _TestPckChain _buildTestPckChain({
     issuerKey: rootKey,
     notBefore: nb,
     notAfter: na,
+    isCa: interIsCa,
+    includeBasicConstraints: interIncludeBasicConstraints,
+    includeKeyUsage: interIncludeKeyUsage,
+    keyUsageByte0: interKeyUsageByte0,
   );
   final leafDer = _buildP256X509CertDer(
     serialNumber: 3,
@@ -225,6 +295,9 @@ _TestPckChain _buildTestPckChain({
     notBefore: nb,
     notAfter: na,
     tamperSignature: tamperLeafCertSig,
+    isCa: leafIsCa,
+    includeKeyUsage: leafIncludeKeyUsage,
+    keyUsageByte0: leafKeyUsageByte0,
   );
 
   final rootFp = VeniceE2eeCrypto.bytesToHex(VeniceE2eeCrypto.sha256Bytes(rootDer));
@@ -256,6 +329,12 @@ Uint8List _buildSyntheticTdxQuote({
   bool signWithP256 = false,
   bool tamperQuoteBodyAfterSign = false,
   _TestPckChain? pckChain,
+  String? overridePemPayload,
+  int? overrideQeCertDataType,
+  bool qeDebugMode = false,
+  int qeIsvProdId = 1,
+  int qeIsvSvn = 8,
+  Uint8List? qeMrSigner32,
   bool tamperQeBinding = false,
   bool tamperQeReportSig = false,
   int certDataExtraBytes = 32,
@@ -275,6 +354,18 @@ Uint8List _buildSyntheticTdxQuote({
     certDataType = 6; // QE Report Certification Data
     final qeAuthData = Uint8List.fromList(utf8.encode('venice-qe-auth-data'));
     final qeReport = Uint8List(384);
+    final qeView = ByteData.sublistView(qeReport);
+    if (qeDebugMode) {
+      qeReport[48] = 0x02; // SGX DEBUG bit
+    }
+    if (qeMrSigner32 != null) {
+      qeReport.setRange(128, 160, qeMrSigner32);
+    } else {
+      qeReport.fillRange(128, 160, 0x99);
+    }
+    qeView.setUint16(256, qeIsvProdId, Endian.little);
+    qeView.setUint16(258, qeIsvSvn, Endian.little);
+
     final bindingInput = Uint8List(attKey.rawXY.length + qeAuthData.length)
       ..setRange(0, attKey.rawXY.length, attKey.rawXY)
       ..setRange(
@@ -299,7 +390,9 @@ Uint8List _buildSyntheticTdxQuote({
       qeReportSig[0] ^= 0xff;
     }
 
-    final pemBytes = Uint8List.fromList(utf8.encode(pckChain.pemChain));
+    final pemBytes = Uint8List.fromList(
+      utf8.encode(overridePemPayload ?? pckChain.pemChain),
+    );
     final totalCertLen = 384 + 64 + 2 + qeAuthData.length + 2 + 4 + pemBytes.length;
     certData = Uint8List(totalCertLen);
     final certView = ByteData.sublistView(certData);
@@ -308,7 +401,11 @@ Uint8List _buildSyntheticTdxQuote({
     certView.setUint16(448, qeAuthData.length, Endian.little);
     certData.setRange(450, 450 + qeAuthData.length, qeAuthData);
     final qeCertOffset = 450 + qeAuthData.length;
-    certView.setUint16(qeCertOffset, 5, Endian.little); // PEM PCK Cert Chain
+    certView.setUint16(
+      qeCertOffset,
+      overrideQeCertDataType ?? 5,
+      Endian.little,
+    ); // PEM PCK Cert Chain
     certView.setUint32(qeCertOffset + 2, pemBytes.length, Endian.little);
     certData.setRange(qeCertOffset + 6, qeCertOffset + 6 + pemBytes.length, pemBytes);
   } else {
@@ -701,12 +798,20 @@ void main() {
     late VeniceEphemeralKeyPair enclaveKp;
     late String enclaveAddress;
     late String clientNonceHex;
+    late _TestPckChain validChain;
+    final testNow = DateTime.utc(2026, 6, 1);
 
     setUp(() {
-      enclaveKp = VeniceE2eeCrypto.generateEphemeralKeyPair();
+      enclaveKp = VeniceEphemeralKeyPair(
+        privateKey: Uint8List(32)..[31] = 0x15,
+        publicKeyHex: VeniceE2eeCrypto.bytesToHex(
+          (ECCurve_secp256k1().G * BigInt.from(0x15))!.getEncoded(false),
+        ),
+      );
       enclaveAddress =
           VeniceE2eeCrypto.deriveSigningAddressFromKey(enclaveKp.publicKeyHex)!;
       clientNonceHex = VeniceE2eeCrypto.generateSecureNonceHex(32);
+      validChain = _buildTestPckChain();
     });
 
     tearDown(() {
@@ -721,10 +826,12 @@ void main() {
       String? signingKey,
       String? signingAddress,
       String? intelQuote,
+      bool useFullChain = true,
       NvidiaPayload? nvidiaPayload,
       bool nvidiaPayloadInvalid = false,
       ServerVerification? serverVerification,
       bool omitServerVerification = false,
+      Set<String>? trustedRoots,
     }) {
       final effectiveClientNonce = clientNonce ?? clientNonceHex;
       final quote = intelQuote ??
@@ -733,6 +840,7 @@ void main() {
               signingAddressHex: enclaveAddress,
               reportDataNonce32: VeniceE2eeCrypto.parseHex(effectiveClientNonce),
               signWithP256: true,
+              pckChain: useFullChain ? validChain : null,
             ),
           );
       return VeniceAttestationResult(
@@ -744,7 +852,12 @@ void main() {
         signingKey: signingKey ?? enclaveKp.publicKeyHex,
         signingAddress: signingAddress ?? '0x$enclaveAddress',
         intelQuote: quote,
-        parsedTdxQuote: VeniceTeeService.parseTdxQuote(quote),
+        parsedTdxQuote: VeniceTeeService.parseTdxQuote(
+          quote,
+          trustedRootFingerprints:
+              trustedRoots ?? (useFullChain ? <String>{validChain.rootFingerprint} : null),
+          verificationTime: testNow,
+        ),
         nvidiaPayload: nvidiaPayload,
         nvidiaPayloadInvalid: nvidiaPayloadInvalid,
         serverVerification: omitServerVerification
@@ -757,28 +870,77 @@ void main() {
                   signingAddressBound: true,
                   verifiedAt: '2026-12-04T08:00:00Z',
                 )),
-        fetchedAt: DateTime.now().toUtc(),
+        fetchedAt: testNow,
       );
     }
 
-    test('passes locally with raw 32-byte nonce binding -> locallyBoundUnchained',
+    test('R1: strict policy REJECTS unsigned and unchained quotes (fails closed)',
         () {
-      final eval = VeniceTeeService.evaluateE2eeAttestationPolicy(
-        buildAttestation(),
-        'e2ee-qwen3-6-35b-a3b',
+      // 1. Unsigned (all-zero signature) quote with valid REPORTDATA -> MUST FAIL
+      final unsignedQuote = VeniceE2eeCrypto.bytesToHex(
+        _buildSyntheticTdxQuote(
+          signingAddressHex: enclaveAddress,
+          reportDataNonce32: VeniceE2eeCrypto.parseHex(clientNonceHex),
+          signWithP256: false,
+        ),
       );
-      expect(eval.passed, isTrue);
-      expect(eval.failures, isEmpty);
-      expect(eval.keyBoundLocally, isTrue);
-      expect(eval.nonceBoundLocally, isTrue);
-      expect(eval.nonceBindingMethod, 'raw');
-      expect(eval.tdxQuoteSignatureVerified, isTrue);
-      expect(eval.pckCertChainVerified, isFalse);
-      expect(eval.trustLevel, VeniceAttestationTrustLevel.locallyBoundUnchained);
+      final unsignedEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
+        buildAttestation(intelQuote: unsignedQuote, useFullChain: false),
+        'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{validChain.rootFingerprint},
+        verificationTime: testNow,
+      );
+      expect(unsignedEval.passed, isFalse);
+      expect(unsignedEval.trustLevel, VeniceAttestationTrustLevel.failed);
+      expect(unsignedEval.tdxQuoteSignatureVerified, isFalse);
+
+      // 2. Signed but unchained (certDataType == 0) quote -> MUST FAIL in default strict mode
+      final unchainedEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
+        buildAttestation(useFullChain: false),
+        'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{validChain.rootFingerprint},
+        verificationTime: testNow,
+      );
+      expect(unchainedEval.passed, isFalse);
+      expect(unchainedEval.trustLevel, VeniceAttestationTrustLevel.failed);
+      expect(unchainedEval.pckCertChainVerified, isFalse);
+      expect(
+        unchainedEval.failures.join(' '),
+        contains('certification data type 0'),
+      );
+
+      // 3. Explicit non-strict opt-out still records locallyBoundUnchained
+      final nonStrictEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
+        buildAttestation(useFullChain: false),
+        'e2ee-qwen3-6-35b-a3b',
+        requireVerifiedChain: false,
+        verificationTime: testNow,
+      );
+      expect(nonStrictEval.passed, isTrue);
+      expect(
+        nonStrictEval.trustLevel,
+        VeniceAttestationTrustLevel.locallyBoundUnchained,
+      );
     });
 
-    test('passes locally with SHA-256(clientNonceBytes) and SHA-256(utf8(hex)) bindings',
+    test('R1: passes locally with full verified chain and raw/SHA-256 nonce bindings',
         () {
+      final rawEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
+        buildAttestation(),
+        'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{validChain.rootFingerprint},
+        verificationTime: testNow,
+      );
+      expect(rawEval.passed, isTrue);
+      expect(rawEval.failures, isEmpty);
+      expect(rawEval.keyBoundLocally, isTrue);
+      expect(rawEval.nonceBoundLocally, isTrue);
+      expect(rawEval.nonceBindingMethod, 'raw');
+      expect(rawEval.tdxQuoteSignatureVerified, isTrue);
+      expect(rawEval.qeReportBindingVerified, isTrue);
+      expect(rawEval.pckCertChainVerified, isTrue);
+      expect(rawEval.trustLevel, VeniceAttestationTrustLevel.locallyVerifiedChain);
+
       final shaOfBytes = VeniceE2eeCrypto.sha256Bytes(
         VeniceE2eeCrypto.parseHex(clientNonceHex)!,
       );
@@ -786,12 +948,14 @@ void main() {
         _buildSyntheticTdxQuote(
           signingAddressHex: enclaveAddress,
           reportDataNonce32: shaOfBytes,
-          signWithP256: true,
+          pckChain: validChain,
         ),
       );
       final evalBytes = VeniceTeeService.evaluateE2eeAttestationPolicy(
         buildAttestation(intelQuote: quoteShaBytes),
         'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{validChain.rootFingerprint},
+        verificationTime: testNow,
       );
       expect(evalBytes.passed, isTrue);
       expect(evalBytes.nonceBoundLocally, isTrue);
@@ -804,12 +968,14 @@ void main() {
         _buildSyntheticTdxQuote(
           signingAddressHex: enclaveAddress,
           reportDataNonce32: shaOfUtf8,
-          signWithP256: true,
+          pckChain: validChain,
         ),
       );
       final evalUtf8 = VeniceTeeService.evaluateE2eeAttestationPolicy(
         buildAttestation(intelQuote: quoteShaUtf8),
         'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{validChain.rootFingerprint},
+        verificationTime: testNow,
       );
       expect(evalUtf8.passed, isTrue);
       expect(evalUtf8.nonceBoundLocally, isTrue);
@@ -822,7 +988,7 @@ void main() {
         _buildSyntheticTdxQuote(
           signingAddressHex: enclaveAddress,
           reportDataNonce32: Uint8List(32)..fillRange(0, 32, 0xaa),
-          signWithP256: true,
+          pckChain: validChain,
         ),
       );
       final eval = VeniceTeeService.evaluateE2eeAttestationPolicy(
@@ -837,6 +1003,8 @@ void main() {
           ),
         ),
         'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{validChain.rootFingerprint},
+        verificationTime: testNow,
       );
       expect(eval.passed, isFalse);
       expect(eval.nonceBoundLocally, isFalse);
@@ -845,7 +1013,7 @@ void main() {
       expect(eval.failures.join(' '), contains('REPORTDATA[32..64]'));
     });
 
-    test('treats server_verification as informational only (passes local checks even if server_verification is omitted)',
+    test('treats server_verification as informational only (passes local full-chain checks even if server_verification is omitted)',
         () {
       final eval = VeniceTeeService.evaluateE2eeAttestationPolicy(
         buildAttestation(
@@ -853,52 +1021,286 @@ void main() {
           omitServerVerification: true,
         ),
         'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{validChain.rootFingerprint},
+        verificationTime: testNow,
       );
       expect(eval.passed, isTrue);
       expect(eval.nonceBoundLocally, isTrue);
       expect(eval.keyBoundLocally, isTrue);
-      expect(eval.trustLevel, VeniceAttestationTrustLevel.locallyBoundUnchained);
+      expect(eval.trustLevel, VeniceAttestationTrustLevel.locallyVerifiedChain);
     });
 
-    test('achieves locallyVerifiedChain with full valid QE report & pinned PCK chain; falls back to locallyBoundUnchained when root is unpinned',
+    test('R1: unpinned root, expired cert, corrupt PEM/X.509, and bad basicConstraints/keyUsage all FAIL CLOSED',
         () {
-      final chain = _buildTestPckChain();
+      // 1. Unpinned root fails closed in strict mode
       final quote = base64.encode(
         _buildSyntheticTdxQuote(
           signingAddressHex: enclaveAddress,
           reportDataNonce32: VeniceE2eeCrypto.parseHex(clientNonceHex),
-          pckChain: chain,
+          pckChain: validChain,
         ),
       );
-      final now = DateTime.utc(2026, 6, 1);
-
-      final verifiedEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
-        buildAttestation(intelQuote: quote),
-        'e2ee-qwen3-6-35b-a3b',
-        trustedRootFingerprints: <String>{chain.rootFingerprint},
-        verificationTime: now,
-      );
-      expect(verifiedEval.passed, isTrue);
-      expect(verifiedEval.tdxQuoteSignatureVerified, isTrue);
-      expect(verifiedEval.qeReportBindingVerified, isTrue);
-      expect(verifiedEval.pckCertChainVerified, isTrue);
-      expect(
-        verifiedEval.trustLevel,
-        VeniceAttestationTrustLevel.locallyVerifiedChain,
-      );
-
-      // Without pinning test root (default Intel SGX Root CA pin):
       final unpinnedEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
         buildAttestation(intelQuote: quote),
         'e2ee-qwen3-6-35b-a3b',
-        verificationTime: now,
+        verificationTime: testNow,
       );
-      expect(unpinnedEval.passed, isTrue);
+      expect(unpinnedEval.passed, isFalse);
       expect(unpinnedEval.pckCertChainVerified, isFalse);
-      expect(
-        unpinnedEval.trustLevel,
-        VeniceAttestationTrustLevel.locallyBoundUnchained,
+      expect(unpinnedEval.trustLevel, VeniceAttestationTrustLevel.failed);
+
+      // 2. Expired certificate chain fails closed
+      final expiredEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
+        buildAttestation(intelQuote: quote),
+        'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{validChain.rootFingerprint},
+        verificationTime: DateTime.utc(2035, 1, 1),
       );
+      expect(expiredEval.passed, isFalse);
+      expect(expiredEval.pckCertChainVerified, isFalse);
+
+      // 3. Non-PEM / corrupt PEM fails closed even when requireVerifiedChain=false
+      final badPemQuote = base64.encode(
+        _buildSyntheticTdxQuote(
+          signingAddressHex: enclaveAddress,
+          reportDataNonce32: VeniceE2eeCrypto.parseHex(clientNonceHex),
+          pckChain: validChain,
+          overridePemPayload: 'not-valid-pem-at-all',
+        ),
+      );
+      final badPemEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
+        buildAttestation(intelQuote: badPemQuote),
+        'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{validChain.rootFingerprint},
+        requireVerifiedChain: false,
+        verificationTime: testNow,
+      );
+      expect(badPemEval.passed, isFalse);
+
+      // 4. Corrupt DER inside PEM fails closed
+      final badDerQuote = base64.encode(
+        _buildSyntheticTdxQuote(
+          signingAddressHex: enclaveAddress,
+          reportDataNonce32: VeniceE2eeCrypto.parseHex(clientNonceHex),
+          pckChain: validChain,
+          overridePemPayload:
+              '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n',
+        ),
+      );
+      final badDerEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
+        buildAttestation(intelQuote: badDerQuote),
+        'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{validChain.rootFingerprint},
+        verificationTime: testNow,
+      );
+      expect(badDerEval.passed, isFalse);
+
+      // 5. Intermediate CA missing basicConstraints CA=true -> FAIL (finding B4)
+      final noCaInterChain = _buildTestPckChain(interIsCa: false);
+      final noCaQuote = base64.encode(
+        _buildSyntheticTdxQuote(
+          signingAddressHex: enclaveAddress,
+          reportDataNonce32: VeniceE2eeCrypto.parseHex(clientNonceHex),
+          pckChain: noCaInterChain,
+        ),
+      );
+      final noCaEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
+        buildAttestation(intelQuote: noCaQuote),
+        'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{noCaInterChain.rootFingerprint},
+        verificationTime: testNow,
+      );
+      expect(noCaEval.passed, isFalse);
+      expect(noCaEval.failures.join(' '), contains('basicConstraints'));
+
+      // 6. Intermediate CA missing keyCertSign keyUsage -> FAIL (finding B4)
+      final noCertSignChain = _buildTestPckChain(interKeyUsageByte0: 0x80);
+      final noCertSignQuote = base64.encode(
+        _buildSyntheticTdxQuote(
+          signingAddressHex: enclaveAddress,
+          reportDataNonce32: VeniceE2eeCrypto.parseHex(clientNonceHex),
+          pckChain: noCertSignChain,
+        ),
+      );
+      final noCertSignEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
+        buildAttestation(intelQuote: noCertSignQuote),
+        'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{noCertSignChain.rootFingerprint},
+        verificationTime: testNow,
+      );
+      expect(noCertSignEval.passed, isFalse);
+      expect(noCertSignEval.failures.join(' '), contains('keyCertSign'));
+
+      // 7. Root CA pathLenConstraint=0 violated by intermediate CA -> FAIL
+      final pathLenChain = _buildTestPckChain(rootPathLenConstraint: 0);
+      final pathLenQuote = base64.encode(
+        _buildSyntheticTdxQuote(
+          signingAddressHex: enclaveAddress,
+          reportDataNonce32: VeniceE2eeCrypto.parseHex(clientNonceHex),
+          pckChain: pathLenChain,
+        ),
+      );
+      final pathLenEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
+        buildAttestation(intelQuote: pathLenQuote),
+        'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{pathLenChain.rootFingerprint},
+        verificationTime: testNow,
+      );
+      expect(pathLenEval.passed, isFalse);
+      expect(pathLenEval.failures.join(' '), contains('pathLenConstraint'));
+
+      // 8. Leaf cert with CA=true -> FAIL
+      final caLeafChain = _buildTestPckChain(leafIsCa: true);
+      final caLeafQuote = base64.encode(
+        _buildSyntheticTdxQuote(
+          signingAddressHex: enclaveAddress,
+          reportDataNonce32: VeniceE2eeCrypto.parseHex(clientNonceHex),
+          pckChain: caLeafChain,
+        ),
+      );
+      final caLeafEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
+        buildAttestation(intelQuote: caLeafQuote),
+        'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{caLeafChain.rootFingerprint},
+        verificationTime: testNow,
+      );
+      expect(caLeafEval.passed, isFalse);
+      expect(caLeafEval.failures.join(' '), contains('CA=true'));
+
+      // 9. Leaf cert without digitalSignature keyUsage -> FAIL
+      final noDigSigChain = _buildTestPckChain(leafKeyUsageByte0: 0x20);
+      final noDigSigQuote = base64.encode(
+        _buildSyntheticTdxQuote(
+          signingAddressHex: enclaveAddress,
+          reportDataNonce32: VeniceE2eeCrypto.parseHex(clientNonceHex),
+          pckChain: noDigSigChain,
+        ),
+      );
+      final noDigSigEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
+        buildAttestation(intelQuote: noDigSigQuote),
+        'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{noDigSigChain.rootFingerprint},
+        verificationTime: testNow,
+      );
+      expect(noDigSigEval.passed, isFalse);
+      expect(noDigSigEval.failures.join(' '), contains('digitalSignature'));
+
+      // 10. Quoting Enclave with SGX DEBUG bit set -> FAIL
+      final qeDebugQuote = base64.encode(
+        _buildSyntheticTdxQuote(
+          signingAddressHex: enclaveAddress,
+          reportDataNonce32: VeniceE2eeCrypto.parseHex(clientNonceHex),
+          pckChain: validChain,
+          qeDebugMode: true,
+        ),
+      );
+      final qeDebugEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
+        buildAttestation(intelQuote: qeDebugQuote),
+        'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{validChain.rootFingerprint},
+        verificationTime: testNow,
+      );
+      expect(qeDebugEval.passed, isFalse);
+      expect(qeDebugEval.failures.join(' '), contains('SGX DEBUG'));
+    });
+
+    test('R2: MRTD/RTMR allowlist pinning, QE identity, TCB SVN, and local revocation policy',
+        () {
+      final att = buildAttestation();
+
+      // 1. Matching MRTD + RTMR0 allowlist -> passes with measurementsPinnedAndVerified=true
+      final matchPolicy = VeniceAttestationPinPolicy(
+        measurementPins: <VeniceEnclaveMeasurementPin>[
+          VeniceEnclaveMeasurementPin(
+            modelId: 'e2ee-qwen3-6-35b-a3b',
+            allowedMrtd: <String>{'44' * 48},
+            allowedRtmr0: <String>{'55' * 48},
+          ),
+        ],
+        allowedQeMrSigners: <String>{'99' * 32},
+        expectedQeIsvProdId: 1,
+        minQeIsvSvn: 8,
+        minTeeTcbSvn: Uint8List(16)..fillRange(0, 16, 0x11),
+      );
+      final matchEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
+        att,
+        'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{validChain.rootFingerprint},
+        verificationTime: testNow,
+        pinPolicy: matchPolicy,
+      );
+      expect(matchEval.passed, isTrue);
+      expect(matchEval.measurementsPinnedAndVerified, isTrue);
+      expect(matchEval.qeIdentityVerified, isTrue);
+      expect(matchEval.tcbPolicyVerified, isTrue);
+
+      // 2. Mismatched MRTD -> fails closed
+      final badMrtdEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
+        att,
+        'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{validChain.rootFingerprint},
+        verificationTime: testNow,
+        pinPolicy: VeniceAttestationPinPolicy(
+          measurementPins: <VeniceEnclaveMeasurementPin>[
+            VeniceEnclaveMeasurementPin(
+              modelId: 'e2ee-qwen3-6-35b-a3b',
+              allowedMrtd: <String>{'ff' * 48},
+            ),
+          ],
+        ),
+      );
+      expect(badMrtdEval.passed, isFalse);
+      expect(badMrtdEval.measurementsPinnedAndVerified, isFalse);
+
+      // 3. requireMeasurementPin=true with empty pins -> fails closed
+      final reqPinEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
+        att,
+        'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{validChain.rootFingerprint},
+        verificationTime: testNow,
+        pinPolicy: const VeniceAttestationPinPolicy(
+          requireMeasurementPin: true,
+        ),
+      );
+      expect(reqPinEval.passed, isFalse);
+
+      // 4. QE ISVSVN downgrade -> fails closed
+      final lowSvnEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
+        att,
+        'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{validChain.rootFingerprint},
+        verificationTime: testNow,
+        pinPolicy: const VeniceAttestationPinPolicy(minQeIsvSvn: 9),
+      );
+      expect(lowSvnEval.passed, isFalse);
+
+      // 5. TDX TEE TCB SVN below minimum -> fails closed
+      final lowTcbEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
+        att,
+        'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{validChain.rootFingerprint},
+        verificationTime: testNow,
+        pinPolicy: VeniceAttestationPinPolicy(
+          minTeeTcbSvn: Uint8List(16)..fillRange(0, 16, 0x12),
+        ),
+      );
+      expect(lowTcbEval.passed, isFalse);
+
+      // 6. Revoked leaf cert fingerprint -> fails closed
+      final leafFp = VeniceE2eeCrypto.bytesToHex(
+        VeniceE2eeCrypto.sha256Bytes(validChain.leafDer),
+      );
+      final revokedEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
+        att,
+        'e2ee-qwen3-6-35b-a3b',
+        trustedRootFingerprints: <String>{validChain.rootFingerprint},
+        verificationTime: testNow,
+        pinPolicy: VeniceAttestationPinPolicy(
+          revokedCertFingerprints: <String>{leafFp},
+        ),
+      );
+      expect(revokedEval.passed, isFalse);
+      expect(revokedEval.failures.join(' '), contains('revoked'));
     });
 
     test('hard-fails on invalid quote ECDSA, invalid QE binding, invalid QE sig, or invalid X.509 cert sig',
@@ -1322,10 +1724,15 @@ void main() {
         );
       }
 
+      final validExp =
+          DateTime.now().toUtc().add(const Duration(hours: 1)).millisecondsSinceEpoch ~/
+              1000;
+
       // 1. Valid ES384 JWT passes
       final es384Jwt = _signEcJwt(
         claims: <String, dynamic>{
           'iss': 'https://nras.attestation.nvidia.com',
+          'exp': validExp,
           'eat_nonce': clientNonce.toUpperCase(),
           'x-nvidia-overall-att-result': true,
           'secboot': true,
@@ -1345,6 +1752,8 @@ void main() {
       // 2. Valid ES256 JWT passes
       final es256Jwt = _signEcJwt(
         claims: <String, dynamic>{
+          'iss': 'https://nras.attestation.nvidia.com',
+          'exp': validExp,
           'eat_nonce': clientNonce,
           'x-nvidia-overall-att-result': true,
         },
@@ -1361,6 +1770,8 @@ void main() {
       // 3. Valid RS256 JWT passes
       final rs256Jwt = signRs256Jwt(
         <String, dynamic>{
+          'iss': 'https://nras.attestation.nvidia.com',
+          'exp': validExp,
           'eat_nonce': clientNonce,
           'x-nvidia-overall-att-result': true,
         },
@@ -1371,6 +1782,41 @@ void main() {
       ]);
       expect(rs256Res.verified, isTrue);
       expect(rs256Res.signatureVerified, isTrue);
+
+      // 3b. Missing or wrong iss MUST be rejected (R15)
+      final badIssJwt = _signEcJwt(
+        claims: <String, dynamic>{
+          'iss': 'https://evil.example.com',
+          'exp': validExp,
+          'eat_nonce': clientNonce,
+          'x-nvidia-overall-att-result': true,
+        },
+        alg: 'ES384',
+        kid: 'nras-es384-1',
+        key: es384Key,
+      );
+      final badIssRes = await runNras(<dynamic>[
+        <dynamic>['JWT', badIssJwt],
+      ]);
+      expect(badIssRes.verified, isFalse);
+      expect(badIssRes.error, contains('issuer'));
+
+      // 3c. Missing exp MUST be rejected (R15)
+      final noExpJwt = _signEcJwt(
+        claims: <String, dynamic>{
+          'iss': 'https://nras.attestation.nvidia.com',
+          'eat_nonce': clientNonce,
+          'x-nvidia-overall-att-result': true,
+        },
+        alg: 'ES384',
+        kid: 'nras-es384-1',
+        key: es384Key,
+      );
+      final noExpRes = await runNras(<dynamic>[
+        <dynamic>['JWT', noExpJwt],
+      ]);
+      expect(noExpRes.verified, isFalse);
+      expect(noExpRes.error, contains('exp'));
 
       // 4. Forged JWT signature MUST be rejected
       final forgedParts = es384Jwt.split('.');
@@ -1386,6 +1832,8 @@ void main() {
       // 5. Wrong eat_nonce MUST be rejected even if signature is valid and matches payload.nonce
       final wrongNonceJwt = _signEcJwt(
         claims: <String, dynamic>{
+          'iss': 'https://nras.attestation.nvidia.com',
+          'exp': validExp,
           'eat_nonce': 'deadbeef' * 8,
           'x-nvidia-overall-att-result': true,
         },

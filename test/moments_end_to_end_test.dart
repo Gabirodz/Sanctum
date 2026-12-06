@@ -498,6 +498,131 @@ void main() {
     expect(find.text('Evening in the garden.'), findsWidgets);
     expect(find.text('Me'), findsWidgets);
   });
+
+  test('R20: resolveAllowedMomentAvatarUrl enforces HTTPS and blockRemoteImages policy',
+      () {
+    // Default blockRemoteImages=true blocks all remote URLs.
+    expect(
+      resolveAllowedMomentAvatarUrl(
+        'https://tracker.example/beacon.png',
+        blockRemoteImages: true,
+      ),
+      isNull,
+    );
+    expect(
+      resolveAllowedMomentAvatarUrl(
+        'http://tracker.example/clear.png',
+        blockRemoteImages: true,
+      ),
+      isNull,
+    );
+
+    // Even when blockRemoteImages=false, non-HTTPS schemes are rejected.
+    expect(
+      resolveAllowedMomentAvatarUrl(
+        'http://tracker.example/clear.png',
+        blockRemoteImages: false,
+      ),
+      isNull,
+    );
+    expect(
+      resolveAllowedMomentAvatarUrl(
+        'javascript:alert(1)',
+        blockRemoteImages: false,
+      ),
+      isNull,
+    );
+    expect(
+      resolveAllowedMomentAvatarUrl(
+        'file:///etc/passwd',
+        blockRemoteImages: false,
+      ),
+      isNull,
+    );
+    expect(
+      resolveAllowedMomentAvatarUrl(
+        'https://cdn.example.com/avatar.png',
+        blockRemoteImages: false,
+      ),
+      'https://cdn.example.com/avatar.png',
+    );
+  });
+
+  testWidgets(
+      'R20: MomentsScreen never renders NetworkImage when blockRemoteImages is true or URL is http',
+      (tester) async {
+    final now = DateTime.now();
+    await characterRepository.createCharacter(
+      models.Character(
+        id: 'beacon-char',
+        name: 'Beacon',
+        createdAt: now,
+        modifiedAt: now,
+        assets: const models.CharacterAssets(
+          avatarUrl: 'https://tracker.example/beacon.png',
+        ),
+      ),
+    );
+    await characterRepository.createCharacter(
+      models.Character(
+        id: 'http-char',
+        name: 'ClearHttp',
+        createdAt: now,
+        modifiedAt: now,
+        assets: const models.CharacterAssets(
+          avatarUrl: 'http://tracker.example/clear.png',
+        ),
+      ),
+    );
+    await container.read(momentServiceProvider).createPost(
+          authorId: 'beacon-char',
+          authorName: 'Beacon',
+          origin: MomentPostOrigin.character,
+          body: 'Should not load remote beacon.',
+        );
+    await container.read(momentServiceProvider).createPost(
+          authorId: 'http-char',
+          authorName: 'ClearHttp',
+          origin: MomentPostOrigin.character,
+          body: 'Should not load cleartext http.',
+        );
+
+    container.read(appSettingsProvider.notifier).updateMomentsEnabled(true);
+    // Default blockRemoteImages == true: neither avatar should build NetworkImage.
+    expect(
+      container.read(appSettingsProvider).chatAppearance.blockRemoteImages,
+      isTrue,
+    );
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp.router(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          routerConfig: GoRouter(
+            routes: [
+              GoRoute(
+                path: AppRoutes.playMoments,
+                builder: (_, __) => const MomentsScreen(),
+              ),
+            ],
+            initialLocation: AppRoutes.playMoments,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.text('Should not load remote beacon.'), findsOneWidget);
+    expect(find.text('Should not load cleartext http.'), findsOneWidget);
+    final networkImages = tester
+        .widgetList<Image>(find.byType(Image))
+        .where((img) => img.image is NetworkImage)
+        .toList();
+    expect(networkImages, isEmpty);
+  });
 }
 
 const _configuredLlm = LLMConfig(

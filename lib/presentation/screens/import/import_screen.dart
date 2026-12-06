@@ -6,6 +6,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'package:native_tavern/core/security/bounded_zip.dart';
 import 'package:native_tavern/data/models/character.dart';
 import 'package:native_tavern/data/models/world_info.dart';
 import 'package:native_tavern/data/repositories/world_info_repository.dart';
@@ -201,9 +202,7 @@ class ImportNotifier extends StateNotifier<ImportState> {
             character = await _importService.importFromCharX(path);
             break;
           case 'json':
-            final file = File(path);
-            final json = await file.readAsString();
-            character = await _importService.importFromJson(json);
+            character = await _importService.importFromJsonFile(path);
             break;
           case 'zip':
             character = await _importZip(path);
@@ -366,7 +365,13 @@ class ImportNotifier extends StateNotifier<ImportState> {
     ];
     for (final candidate in candidates) {
       final file = File(p.join(directory, p.basename(candidate)));
-      if (file.existsSync()) return file.readAsBytes();
+      if (file.existsSync()) {
+        return readBoundedFileBytes(
+          file,
+          maxBytes: ImportService.maxPngCardBytes,
+          label: 'Live2D avatar image',
+        );
+      }
     }
     return null;
   }

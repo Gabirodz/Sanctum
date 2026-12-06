@@ -100,6 +100,33 @@ void main() {
     expect(service.state.errorKind, VoiceAdapterErrorKind.unavailable);
   });
 
+  test('system STT refuses to listen without on-device recognition', () async {
+    system.onDevice = false;
+    service.updateSettings(const STTSettings(enabled: true));
+
+    await service.startListening();
+
+    expect(system.onDeviceCheckCount, 1);
+    expect(system.listenCount, 0);
+    expect(service.state.phase, STTSessionPhase.unavailable);
+    expect(service.state.errorKind, VoiceAdapterErrorKind.unavailable);
+    expect(service.state.message, systemSttOnDeviceUnavailableMessage);
+  });
+
+  test('system STT checks on-device support before every session', () async {
+    service.updateSettings(const STTSettings(enabled: true));
+
+    await service.startListening();
+    expect(service.state.phase, STTSessionPhase.listening);
+    await service.cancelListening();
+
+    system.onDevice = false;
+    await service.startListening();
+    expect(system.onDeviceCheckCount, 2);
+    expect(system.listenCount, 1);
+    expect(service.state.phase, STTSessionPhase.unavailable);
+  });
+
   test('unconfigured remote provider does not record or make a request',
       () async {
     service.updateSettings(

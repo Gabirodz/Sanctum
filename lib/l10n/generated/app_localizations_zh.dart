@@ -2470,7 +2470,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get systemStt => '系统语音识别';
 
   @override
-  String get systemSttDescription => '使用设备内置的语音识别。准确度取决于系统设置。';
+  String get systemSttDescription => '仅以设备端模式使用设备内置的语音识别，音频不会离开设备。';
 
   @override
   String get whisper => 'Whisper';
@@ -2495,7 +2495,8 @@ class AppLocalizationsZh extends AppLocalizations {
   String get openSystemSettings => '打开系统设置';
 
   @override
-  String get systemSttOfflineNote => '离线识别能力取决于操作系统和已安装的语言包。';
+  String get systemSttOfflineNote =>
+      '需要 Android 12 及以上并安装所选语言的离线语音模型。若只有云端识别可用，将拒绝使用系统语音识别；请安装离线语言包或使用自托管服务。';
 
   @override
   String get sttConfigurationRequired => '请先完成所选语音服务的配置再进行测试。';
@@ -6317,6 +6318,48 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get aiDataSharingLocalOnlyDescription => '已阻止；本地 AI 端点仍可使用';
+
+  @override
+  String get plaintextChatExportWarning =>
+      'JSON and JSONL exports are not encrypted. Anyone who gets the file, or any app or cloud folder it is shared to, can read the whole conversation. Use Encrypted to protect it with a passphrase.';
+
+  @override
+  String get encryptedExport => 'Encrypted';
+
+  @override
+  String get encryptChatExportTitle => 'Encrypt chat export';
+
+  @override
+  String get encryptChatExportDescription =>
+      'The chat is encrypted with AES-256-GCM. You need this passphrase to import the file again. It cannot be recovered.';
+
+  @override
+  String get exportPassphraseLabel => 'Passphrase';
+
+  @override
+  String get exportPassphraseConfirmLabel => 'Confirm passphrase';
+
+  @override
+  String exportPassphraseHint(int count) {
+    return 'At least $count characters';
+  }
+
+  @override
+  String get exportPassphraseMismatch => 'Passphrases do not match.';
+
+  @override
+  String get exportPassphraseTooWeak =>
+      'Choose a stronger passphrase with mixed character types.';
+
+  @override
+  String get decryptChatImportTitle => 'Encrypted chat file';
+
+  @override
+  String get encryptedChatImportFailed =>
+      'Could not decrypt the chat. The passphrase may be wrong or the file may be damaged.';
+
+  @override
+  String get encryptedChatFormat => 'Encrypted NativeTavern chat (.ntc.enc)';
 }
 
 /// The translations for Chinese, as used in Taiwan (`zh_TW`).
@@ -8779,7 +8822,7 @@ class AppLocalizationsZhTw extends AppLocalizationsZh {
   String get systemStt => '系統語音辨識';
 
   @override
-  String get systemSttDescription => '使用裝置內建的語音辨識。準確度取決於系統設定。';
+  String get systemSttDescription => '僅以裝置端模式使用裝置內建的語音辨識，音訊不會離開裝置。';
 
   @override
   String get whisper => 'Whisper';
@@ -8804,7 +8847,8 @@ class AppLocalizationsZhTw extends AppLocalizationsZh {
   String get openSystemSettings => '開啟設定';
 
   @override
-  String get systemSttOfflineNote => '離線辨識取決於作業系統與已安裝的語言套件。';
+  String get systemSttOfflineNote =>
+      '需要 Android 12 以上並安裝所選語言的離線語音模型。若只有雲端辨識可用，將拒絕使用系統語音辨識；請安裝離線語言套件或使用自架服務。';
 
   @override
   String get sttConfigurationRequired => '測試前請先完成所選服務的設定。';

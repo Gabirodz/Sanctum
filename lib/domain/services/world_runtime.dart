@@ -166,9 +166,11 @@ final class WorldRuntime {
     _timer = Timer.periodic(tickInterval, (_) {
       unawaited(tick());
     });
-    debugPrint(
-      'WorldRuntime started; tick every ${tickInterval.inSeconds}s',
-    );
+    if (kDebugMode) {
+      debugPrint(
+        'WorldRuntime started; tick every ${tickInterval.inSeconds}s',
+      );
+    }
     unawaited(tick());
   }
 
@@ -197,12 +199,16 @@ final class WorldRuntime {
     final momentsOn = _enabled();
     final storyOn = _storyEnabled() && _story != null;
     if (!momentsOn && !storyOn) {
-      debugPrint('WorldRuntime tick skipped: moments and story are off');
+      if (kDebugMode) {
+        debugPrint('WorldRuntime tick skipped: moments and story are off');
+      }
       return const [];
     }
     final config = _config();
     if (!isMemoryLlmConfigured(config)) {
-      debugPrint('WorldRuntime tick skipped: AI connection is not ready');
+      if (kDebugMode) {
+        debugPrint('WorldRuntime tick skipped: AI connection is not ready');
+      }
       _scheduleConfigRetry();
       return const [];
     }
@@ -233,7 +239,9 @@ final class WorldRuntime {
     if (characters.isEmpty) {
       state.lastTickAt = now;
       await _store.save(state);
-      debugPrint('WorldRuntime tick: no characters yet');
+      if (kDebugMode) {
+        debugPrint('WorldRuntime tick: no characters yet');
+      }
       return published;
     }
 
@@ -250,7 +258,9 @@ final class WorldRuntime {
     due.sort((a, b) => a.$2.compareTo(b.$2));
 
     for (final (character, _) in due.take(maxPostsPerTick)) {
-      debugPrint('WorldRuntime wake: ${character.name} (${character.id})');
+      if (kDebugMode) {
+        debugPrint('WorldRuntime wake: characterId=${character.id}');
+      }
       await _befriendGroupMates(character, now);
       final result = await _runLoggedWake(
         character,
@@ -265,28 +275,37 @@ final class WorldRuntime {
       if (result.post != null) {
         published.add(result.post!);
         feedChanged++;
-        final photo = result.post!.hasPhoto ? ' +photo' : '';
-        final body = result.post!.publicBody.isEmpty
-            ? '(photo)'
-            : result.post!.publicBody;
-        debugPrint('WorldRuntime posted: ${character.name}$photo — $body');
+        if (kDebugMode) {
+          final photo = result.post!.hasPhoto ? ' +photo' : '';
+          debugPrint(
+            'WorldRuntime posted: characterId=${character.id}$photo '
+            '(${result.post!.publicBody.length} chars)',
+          );
+        }
       } else if (result.comment != null) {
         feedChanged++;
-        debugPrint(
-          'WorldRuntime commented: ${character.name} — ${result.comment!.body}',
-        );
+        if (kDebugMode) {
+          debugPrint(
+            'WorldRuntime commented: characterId=${character.id} '
+            '(${result.comment!.body.length} chars)',
+          );
+        }
       } else {
         if (result.feedChanged) feedChanged++;
-        debugPrint('WorldRuntime skipped: ${character.name}');
+        if (kDebugMode) {
+          debugPrint('WorldRuntime skipped: characterId=${character.id}');
+        }
       }
     }
 
     state.lastTickAt = now;
     await _store.save(state);
-    debugPrint(
-      'WorldRuntime tick: ${characters.length} characters, '
-      '${due.length} due, ${published.length} posted',
-    );
+    if (kDebugMode) {
+      debugPrint(
+        'WorldRuntime tick: ${characters.length} characters, '
+        '${due.length} due, ${published.length} posted',
+      );
+    }
     if (feedChanged > 0) _onPublished?.call(feedChanged);
     return published;
   }
@@ -325,10 +344,12 @@ final class WorldRuntime {
                 : 'Retry expired after 24 hours.',
             now: now,
           );
-          debugPrint(
-            'WorldRuntime abandoned ${job.kind.wireName} for '
-            '${job.subjectId}: ${job.attempts} attempts',
-          );
+          if (kDebugMode) {
+            debugPrint(
+              'WorldRuntime abandoned ${job.kind.wireName} for '
+              '${job.subjectId}: ${job.attempts} attempts',
+            );
+          }
           continue;
         }
         switch (job.kind) {
@@ -365,16 +386,22 @@ final class WorldRuntime {
             if (result.post != null) {
               published.add(result.post!);
               feedChanged++;
-              debugPrint(
-                'WorldRuntime posted: ${character.name} — '
-                '${result.post!.publicBody}',
-              );
+              if (kDebugMode) {
+                debugPrint(
+                  'WorldRuntime posted: postId=${result.post!.id}, '
+                  'characterId=${character.id} '
+                  '(${result.post!.publicBody.length} chars)',
+                );
+              }
             } else if (result.comment != null) {
               feedChanged++;
-              debugPrint(
-                'WorldRuntime commented: ${character.name} — '
-                '${result.comment!.body}',
-              );
+              if (kDebugMode) {
+                debugPrint(
+                  'WorldRuntime commented: commentId=${result.comment!.id}, '
+                  'characterId=${character.id} '
+                  '(${result.comment!.body.length} chars)',
+                );
+              }
             } else if (result.feedChanged) {
               feedChanged++;
             }
@@ -506,7 +533,9 @@ final class WorldRuntime {
       );
       if (result.chapter != null) {
         if (job != null) await operations?.markCompleted(job, now: now);
-        debugPrint('WorldRuntime wrote story chapter for $chatId');
+        if (kDebugMode) {
+          debugPrint('WorldRuntime wrote story chapter for $chatId');
+        }
         return true;
       }
       if (result.skipped && result.failure == null) {
@@ -581,9 +610,12 @@ final class WorldRuntime {
         dueAt: now.add(_retryDelay(job.attempts)),
         now: now,
       );
-      debugPrint(
-        'WorldRuntime will retry ${character.name} (attempt ${job.attempts})',
-      );
+      if (kDebugMode) {
+        debugPrint(
+          'WorldRuntime will retry characterId=${character.id} '
+          '(attempt ${job.attempts})',
+        );
+      }
       return result;
     }
     await operations.markCompleted(job, now: now);
@@ -614,9 +646,12 @@ final class WorldRuntime {
     for (final link in added) {
       final other = await _characters.getCharacter(link.otherId(character.id));
       if (other == null) continue;
-      debugPrint(
-        'WorldRuntime friends: ${character.name} added ${other.name}',
-      );
+      if (kDebugMode) {
+        debugPrint(
+          'WorldRuntime friends: characterId=${character.id} '
+          'added otherId=${other.id}',
+        );
+      }
       await _moments.rememberFriendship(
         characterId: character.id,
         friendName: other.name,

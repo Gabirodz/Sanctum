@@ -16,7 +16,7 @@ class EmbeddingService {
         const NoopExternalCallAuditRepository(),
     AiDataSharingConsentRepository consentRepository =
         const AllowAllAiDataSharingConsentRepository(),
-  }) : _dio = dio ?? Dio() {
+  }) : _dio = dio ?? Dio(BaseOptions(followRedirects: false)) {
     _dio.interceptors.add(ExternalCallAuditInterceptor(
       repository: auditRepository,
       capabilityId: 'embedding',

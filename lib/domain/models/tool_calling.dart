@@ -183,11 +183,25 @@ final class ToolInvocationContext {
   final int maxDepth;
   final ToolCancellationToken cancellationToken;
 
-  const ToolInvocationContext({
+  /// Active chat identifier scoping read-only built-in tools (R13).
+  final String? currentChatId;
+
+  /// Active character identifier scoping character-bound world info tools (R13).
+  final String? currentCharacterId;
+
+  /// Optional explicit allowlist of world info IDs accessible to this chat.
+  final Set<String>? allowedWorldInfoIds;
+
+  ToolInvocationContext({
     this.depth = 0,
     required this.maxDepth,
     required this.cancellationToken,
-  });
+    this.currentChatId,
+    this.currentCharacterId,
+    Iterable<String>? allowedWorldInfoIds,
+  }) : allowedWorldInfoIds = allowedWorldInfoIds == null
+            ? null
+            : Set<String>.unmodifiable(allowedWorldInfoIds);
 
   ToolInvocationContext next() {
     cancellationToken.throwIfCancelled();
@@ -201,6 +215,9 @@ final class ToolInvocationContext {
       depth: depth + 1,
       maxDepth: maxDepth,
       cancellationToken: cancellationToken,
+      currentChatId: currentChatId,
+      currentCharacterId: currentCharacterId,
+      allowedWorldInfoIds: allowedWorldInfoIds,
     );
   }
 }
@@ -539,19 +556,54 @@ final class _PendingToolCall {
   final StringBuffer arguments = StringBuffer();
 }
 
-Map<String, dynamic> copyToolJsonObject(Map<String, dynamic> value) {
+/// Maximum permitted JSON nesting depth for tool inputs, schemas, and outputs
+/// to prevent stack overflow DoS from malicious MCP servers or providers (S22).
+const int maxToolJsonDepth = 32;
+
+Map<String, dynamic> copyToolJsonObject(
+  Map<String, dynamic> value, {
+  int maxDepth = maxToolJsonDepth,
+}) {
+  if (maxDepth < 0) {
+    throw const ToolProtocolException(
+      'json_depth_exceeded',
+      'Tool JSON payload exceeds maximum nesting depth.',
+    );
+  }
   return Map<String, dynamic>.unmodifiable({
     for (final entry in value.entries)
-      entry.key: copyToolJsonValue(entry.value),
+      entry.key: copyToolJsonValue(
+        entry.value,
+        depth: 1,
+        maxDepth: maxDepth,
+      ),
   });
 }
 
-Object? copyToolJsonValue(Object? value) {
+Object? copyToolJsonValue(
+  Object? value, {
+  int depth = 0,
+  int maxDepth = maxToolJsonDepth,
+}) {
   if (value == null || value is String || value is bool || value is num) {
     return value;
   }
+  if (depth > maxDepth) {
+    throw ToolProtocolException(
+      'json_depth_exceeded',
+      'Tool JSON payload exceeds maximum nesting depth of $maxDepth.',
+    );
+  }
   if (value is List) {
-    return List<Object?>.unmodifiable(value.map(copyToolJsonValue));
+    return List<Object?>.unmodifiable(
+      value.map(
+        (item) => copyToolJsonValue(
+          item,
+          depth: depth + 1,
+          maxDepth: maxDepth,
+        ),
+      ),
+    );
   }
   if (value is Map) {
     final result = <String, dynamic>{};
@@ -563,7 +615,11 @@ Object? copyToolJsonValue(Object? value) {
           'Tool JSON objects require string keys.',
         );
       }
-      result[key] = copyToolJsonValue(entry.value);
+      result[key] = copyToolJsonValue(
+        entry.value,
+        depth: depth + 1,
+        maxDepth: maxDepth,
+      );
     }
     return Map<String, dynamic>.unmodifiable(result);
   }

@@ -1,9 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:native_tavern/core/security/bounded_zip.dart';
+import 'package:native_tavern/core/security/vault_key_derivation.dart';
 import 'package:native_tavern/core/security/vault_service.dart';
+import 'package:native_tavern/domain/services/database_backup_service.dart';
 import 'package:native_tavern/domain/services/encrypted_backup_crypto.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as path;
@@ -181,23 +185,45 @@ extension RestoreModeExtension on RestoreMode {
 
 /// Service for managing cloud backups (Google Drive and iCloud)
 class CloudBackupService {
+  /// Hard caps for media sidecar restore (R4 / R12).
+  static const int defaultMaxMediaArchiveBytes = 256 * 1024 * 1024;
+  static const int defaultMaxMediaEntries = 5000;
+  static const int defaultMaxMediaEntryBytes = 64 * 1024 * 1024;
+  static const int defaultMaxMediaTotalUncompressedBytes = 256 * 1024 * 1024;
+
   /// Singleton instance
   static final CloudBackupService instance = CloudBackupService._();
 
   CloudBackupService._({
     Future<Directory> Function()? documentsDirectoryProvider,
-  }) : _documentsDirectoryProvider =
-            documentsDirectoryProvider ?? getApplicationDocumentsDirectory;
+    int kdfIterations = VaultKeyDerivation.defaultIterations,
+    BoundedZipLimits? mediaZipLimits,
+  })  : _documentsDirectoryProvider =
+            documentsDirectoryProvider ?? getApplicationDocumentsDirectory,
+        _kdfIterations = kdfIterations,
+        _mediaZipLimits = mediaZipLimits ??
+            const BoundedZipLimits(
+              maxCompressedBytes: defaultMaxMediaArchiveBytes,
+              maxEntries: defaultMaxMediaEntries,
+              maxEntryUncompressedBytes: defaultMaxMediaEntryBytes,
+              maxTotalUncompressedBytes: defaultMaxMediaTotalUncompressedBytes,
+            );
 
   factory CloudBackupService.forTesting({
     required Directory documentsDirectory,
+    int kdfIterations = EncryptedBackupCrypto.minIterations,
+    BoundedZipLimits? mediaZipLimits,
   }) {
     return CloudBackupService._(
       documentsDirectoryProvider: () async => documentsDirectory,
+      kdfIterations: kdfIterations,
+      mediaZipLimits: mediaZipLimits,
     );
   }
 
   final Future<Directory> Function() _documentsDirectoryProvider;
+  final int _kdfIterations;
+  final BoundedZipLimits _mediaZipLimits;
   String? lastMediaWarning;
 
   /// Get the cloud backups cache directory
@@ -385,12 +411,12 @@ class CloudBackupService {
     return result;
   }
 
-  /// Create a backup file for cloud upload
+  /// Create an encrypted backup file for cloud upload (R11).
   Future<File> createCloudBackupFile({
     required Map<String, dynamic> data,
     required CloudProvider provider,
-    String? encryptionPassphrase,
-    bool requireEncryption = false,
+    required String encryptionPassphrase,
+    bool requireEncryption = true,
   }) async {
     final artifacts = await createCloudBackupArtifacts(
       data: data,
@@ -401,28 +427,42 @@ class CloudBackupService {
     return artifacts.dataFile;
   }
 
-  /// Creates the canonical JSON backup (wrapped in an AES-256-GCM encrypted
-  /// envelope when [encryptionPassphrase] is provided) and, when selected, an
-  /// independent media sidecar. A sidecar failure never invalidates the data
-  /// backup.
+  /// Creates the canonical AES-256-GCM encrypted JSON backup (`.ntb`) and,
+  /// when media categories are selected, an AES-256-GCM encrypted media
+  /// sidecar (`.ntm`) whose SHA-256 is stored inside the authenticated `.ntb`
+  /// payload (R4 / R11).
   ///
-  /// UI callers should always pass `requireEncryption: true` and a validated
-  /// user passphrase so cloud backups are never uploaded in plaintext.
+  /// Plaintext cloud backup export is refused fail-closed.
   Future<CloudBackupArtifacts> createCloudBackupArtifacts({
     required Map<String, dynamic> data,
     required CloudProvider provider,
     CloudBackupOptions options = const CloudBackupOptions(),
     void Function(CloudBackupArtifactProgress progress)? onProgress,
     String? encryptionPassphrase,
-    bool requireEncryption = false,
+    bool requireEncryption = true,
   }) async {
     final hasPassphrase =
         encryptionPassphrase != null && encryptionPassphrase.isNotEmpty;
-    if (requireEncryption && !hasPassphrase) {
+    if (!requireEncryption) {
       throw ArgumentError.value(
-        encryptionPassphrase,
+        requireEncryption,
+        'requireEncryption',
+        'Unencrypted cloud backups are disabled for security.',
+      );
+    }
+    if (!hasPassphrase) {
+      throw ArgumentError.value(
+        '<redacted>',
         'encryptionPassphrase',
         'A backup encryption passphrase is required for cloud backups.',
+      );
+    }
+    final passErr = VaultKeyDerivation.validatePassphrase(encryptionPassphrase);
+    if (passErr != null) {
+      throw ArgumentError.value(
+        '<redacted>',
+        'encryptionPassphrase',
+        'Backup passphrase does not meet security requirements: $passErr',
       );
     }
 
@@ -436,11 +476,14 @@ class CloudBackupService {
     final nativeData = Directory(path.join(documents.path, 'NativeTavern'));
     File? mediaFile;
     var mediaFileCount = 0;
+    String? mediaSha256;
+    int? mediaEncryptedBytesLength;
 
     try {
       final media = await _createMediaSidecar(
         data: data,
         options: options,
+        encryptionPassphrase: encryptionPassphrase,
         onProgress: onProgress,
         outputFile: File(
           path.join(
@@ -451,9 +494,13 @@ class CloudBackupService {
       );
       mediaFile = media.$1;
       mediaFileCount = media.$2;
+      mediaSha256 = media.$3;
+      mediaEncryptedBytesLength = media.$4;
     } catch (error) {
       // The text backup is canonical and must remain usable by itself.
-      print('CloudBackupService: Optional media backup failed: $error');
+      if (kDebugMode) {
+        debugPrint('CloudBackupService: Optional media backup failed: $error');
+      }
       lastMediaWarning =
           'The data backup succeeded, but media preparation failed.';
     }
@@ -464,34 +511,36 @@ class CloudBackupService {
       ),
     );
 
-    // Create backup package with metadata
+    // Create backup package with metadata (includes authenticated media SHA-256).
     final backupPackage = <String, dynamic>{
       'version': 2,
       'app': 'NativeTavern',
       'createdAt': DateTime.now().toIso8601String(),
       'provider': provider.name,
-      'data': _sanitizeBackupValue(data),
+      'data': _sanitizeBackupData(data),
       'preferences': await _exportPreferences(),
       'textFiles': await _exportTextFiles(nativeData),
       'storageRoots': {
         'documents': documents.path,
         'nativeData': nativeData.path,
       },
-      if (mediaFile != null)
+      if (mediaFile != null && mediaSha256 != null)
         'media': {
           'fileName': path.basename(mediaFile.path),
           'optional': true,
+          'encrypted': true,
+          'sha256': mediaSha256,
+          'size': mediaEncryptedBytesLength,
           'fileCount': mediaFileCount,
           ...options.toJson(),
         },
     };
 
-    final serializedPayload = hasPassphrase
-        ? await EncryptedBackupCrypto.encryptJsonPayload(
-            backupPackage,
-            encryptionPassphrase,
-          )
-        : jsonEncode(backupPackage);
+    final serializedPayload = await EncryptedBackupCrypto.encryptJsonPayload(
+      backupPackage,
+      encryptionPassphrase,
+      iterations: _kdfIterations,
+    );
 
     final file = File(filePath);
     await file.writeAsString(serializedPayload, flush: true);
@@ -537,14 +586,16 @@ class CloudBackupService {
         map['ciphertext'] is String;
   }
 
-  /// Decrypts [rawPackage] when it is an [EncryptedBackupCrypto] envelope, or
-  /// returns it unchanged if it is a legacy plaintext package.
+  /// Decrypts [rawPackage] as an authenticated [EncryptedBackupCrypto]
+  /// envelope. Plaintext (non-envelope) backups are rejected fail-closed (R11).
   Future<Map<String, dynamic>> decryptBackupPackageIfNeeded(
     Map<String, dynamic> rawPackage, {
     String? passphrase,
   }) async {
     if (!isEncryptedBackupMap(rawPackage)) {
-      return rawPackage;
+      throw const FormatException(
+        'Unencrypted plaintext cloud backups are not accepted. Only encrypted NativeTavern backups can be restored.',
+      );
     }
     if (passphrase == null || passphrase.isEmpty) {
       throw const InvalidVaultPassphraseException(
@@ -561,31 +612,30 @@ class CloudBackupService {
     String content, {
     String? decryptionPassphrase,
   }) async {
-    if (EncryptedBackupCrypto.isEncryptedBackupEnvelope(content)) {
-      if (decryptionPassphrase == null || decryptionPassphrase.isEmpty) {
-        throw const InvalidVaultPassphraseException(
-          'This cloud backup is encrypted. Enter the backup passphrase to restore it.',
-        );
-      }
-      return EncryptedBackupCrypto.decryptJsonPayload(
-        content,
-        decryptionPassphrase,
+    if (!EncryptedBackupCrypto.isEncryptedBackupEnvelope(content)) {
+      throw const FormatException(
+        'Unencrypted plaintext cloud backups are not accepted. Only encrypted NativeTavern backups can be restored.',
       );
     }
-    final decoded = jsonDecode(content);
-    if (decoded is! Map<String, dynamic>) {
-      throw const FormatException('Backup content must be a JSON object.');
+    if (decryptionPassphrase == null || decryptionPassphrase.isEmpty) {
+      throw const InvalidVaultPassphraseException(
+        'This cloud backup is encrypted. Enter the backup passphrase to restore it.',
+      );
     }
-    return decoded;
+    return EncryptedBackupCrypto.decryptJsonPayload(
+      content,
+      decryptionPassphrase,
+    );
   }
 
-  Future<(File?, int)> _createMediaSidecar({
+  Future<(File?, int, String?, int?)> _createMediaSidecar({
     required Map<String, dynamic> data,
     required CloudBackupOptions options,
+    required String encryptionPassphrase,
     required File outputFile,
     void Function(CloudBackupArtifactProgress progress)? onProgress,
   }) async {
-    if (options.mediaCategories.isEmpty) return (null, 0);
+    if (options.mediaCategories.isEmpty) return (null, 0, null, null);
 
     onProgress?.call(
       const CloudBackupArtifactProgress(
@@ -675,7 +725,7 @@ class CloudBackupService {
       }
     }
 
-    if (discovered.isEmpty) return (null, 0);
+    if (discovered.isEmpty) return (null, 0, null, null);
 
     final archive = Archive();
     final entries = <Map<String, dynamic>>[];
@@ -710,18 +760,25 @@ class CloudBackupService {
       jsonEncode({
         'version': 1,
         'app': 'NativeTavern',
-        'sourceRoots': {
-          'documents': documents.path,
-          'nativeData': nativeData.path,
-        },
         'files': entries,
       }),
     );
     archive.addFile(ArchiveFile('manifest.json', manifest.length, manifest));
     final encoded = ZipEncoder().encode(archive);
-    if (encoded == null) throw StateError('Failed to encode media backup');
-    await outputFile.writeAsBytes(encoded, flush: true);
-    return (outputFile, entries.length);
+    final encryptedSidecarBytes =
+        await EncryptedBackupCrypto.encryptBytesPayload(
+      Uint8List.fromList(encoded),
+      encryptionPassphrase,
+      iterations: _kdfIterations,
+    );
+    final sidecarSha256 = sha256.convert(encryptedSidecarBytes).toString();
+    await outputFile.writeAsBytes(encryptedSidecarBytes, flush: true);
+    return (
+      outputFile,
+      entries.length,
+      sidecarSha256,
+      encryptedSidecarBytes.length,
+    );
   }
 
   _CloudMediaSource? _sourceForFile(
@@ -787,9 +844,78 @@ class CloudBackupService {
     '.avif',
   };
 
+  static const _live2dMediaExtensions = {
+    '.json',
+    '.moc3',
+    '.skel',
+    '.atlas',
+    '.png',
+    '.jpg',
+    '.jpeg',
+    '.webp',
+    '.bmp',
+    '.wav',
+    '.mp3',
+    '.ogg',
+    '.m4a',
+    '.txt',
+    '.md',
+  };
+
+  static const _nativeImageOnlyDirectories = {
+    'avatars',
+    'attachments',
+    'moments',
+    'backgrounds',
+    'worlds',
+  };
+
+  /// Strict target path + extension allowlist for media sidecar restore (R4).
+  /// Never allows writing root files, `vault.sqlite`, `vault_meta.json`,
+  /// `database.sqlite`, `mcp/settings.json`, `audit/`, or database/pref files.
+  @visibleForTesting
+  static bool isAllowedMediaRestoreTarget({
+    required String storageRoot,
+    required String relativePath,
+  }) {
+    final normalizedSlashes = relativePath.replaceAll('\\', '/').trim();
+    if (normalizedSlashes.isEmpty ||
+        normalizedSlashes.startsWith('/') ||
+        RegExp(r'^[a-zA-Z]:/').hasMatch(normalizedSlashes) ||
+        normalizedSlashes.contains('\u0000')) {
+      return false;
+    }
+    final segments = normalizedSlashes.split('/');
+    if (segments.length < 2 ||
+        segments.any((s) => s.isEmpty || s == '.' || s == '..')) {
+      return false;
+    }
+    final topDir = segments.first;
+    final fileName = segments.last.toLowerCase();
+    if (fileName.startsWith('.')) return false;
+    final ext = path.posix.extension(fileName).toLowerCase();
+    if (ext.isEmpty) return false;
+
+    if (storageRoot == 'documents') {
+      return topDir == 'chat_images' && _mediaExtensions.contains(ext);
+    }
+    if (storageRoot == 'nativeData') {
+      if (_nativeImageOnlyDirectories.contains(topDir)) {
+        return _mediaExtensions.contains(ext);
+      }
+      if (topDir == 'sprites') {
+        return _mediaExtensions.contains(ext) || ext == '.json';
+      }
+      if (topDir == 'live2d_models') {
+        return _live2dMediaExtensions.contains(ext);
+      }
+    }
+    return false;
+  }
+
   /// Explicit allowlist of non-secret preference keys permitted in cloud
-  /// backup export and restore. Unknown keys and provider/credential settings
-  /// are excluded by default.
+  /// backup export and restore (S2). Unknown keys, provider/credential
+  /// settings, prompt-manager configs, and regex scripts are excluded.
   @visibleForTesting
   static const Set<String> allowedPreferenceKeys = <String>{
     'locale',
@@ -800,11 +926,6 @@ class CloudBackupService {
     'global_chat_background',
     'sprite_settings',
     'tokenizer_settings',
-    'regex_settings',
-    'global_regex_scripts',
-    'prompt_manager_config',
-    'prompt_manager_custom_presets',
-    'prompt_manager_active_preset_id',
     'cfg_scale_settings',
     'logit_bias_settings',
     'logprobs_settings',
@@ -812,11 +933,10 @@ class CloudBackupService {
   };
 
   /// Explicit allowlist of non-secret preference key prefixes permitted in
-  /// cloud backup export and restore.
+  /// cloud backup export and restore (S2).
   @visibleForTesting
   static const List<String> allowedPreferenceKeyPrefixes = <String>[
     'character_background_',
-    'character_regex_scripts_',
     'chat_cfg_settings_',
     'rpg.mode.enabled.',
   ];
@@ -879,58 +999,170 @@ class CloudBackupService {
     return result;
   }
 
-  bool _isSensitivePayloadField(String name) {
-    final normalized = name.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
-    return const [
-      'apikey',
-      'accesstoken',
-      'refreshtoken',
-      'authtoken',
-      'authorization',
-      'bearer',
-      'sessionid',
-      'oauth',
-      'password',
-      'secret',
-      'credential',
-      'privatekey',
-      'cookie',
-      'customheaders',
-    ].any(normalized.contains);
+  static const Set<String> _explicitCredentialFields = <String>{
+    'apikey',
+    'accesstoken',
+    'refreshtoken',
+    'authtoken',
+    'authorization',
+    'privatekey',
+    'customheaders',
+  };
+
+  /// Targeted secret scrubbing for backup data maps (R25): redacts credentials
+  /// from `llmConfigs` and provider/API configuration keys without altering
+  /// user character cards, world info, or RPG JSON fields containing ordinary
+  /// words like "secret", "password", or "cookie".
+  Map<String, dynamic> _sanitizeBackupData(Map<String, dynamic> data) {
+    final sanitized = <String, dynamic>{};
+    for (final entry in data.entries) {
+      final key = entry.key;
+      final value = entry.value;
+      if (key == 'llmConfigs' || key == 'globalStates') {
+        sanitized[key] = _stripCredentialFieldsDeep(value);
+      } else {
+        sanitized[key] = value;
+      }
+    }
+    return sanitized;
   }
 
-  Object? _sanitizeBackupValue(Object? value) {
+  Object? _stripCredentialFieldsDeep(Object? value) {
     if (value is Map) {
-      return {
+      return <String, dynamic>{
         for (final entry in value.entries)
-          if (!_isSensitivePayloadField(entry.key.toString()))
-            entry.key.toString(): _sanitizeBackupValue(entry.value),
+          if (!_isExplicitCredentialKey(entry.key.toString()))
+            entry.key.toString(): _stripCredentialFieldsDeep(entry.value),
       };
     }
     if (value is List) {
-      return value.map(_sanitizeBackupValue).toList();
+      return value.map(_stripCredentialFieldsDeep).toList();
     }
-    if (value is String) return _sanitizeEncodedString(value);
+    if (value is String) {
+      final trimmed = value.trimLeft();
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+          return jsonEncode(_stripCredentialFieldsDeep(jsonDecode(value)));
+        } catch (_) {
+          return value;
+        }
+      }
+    }
     return value;
+  }
+
+  bool _isExplicitCredentialKey(String name) {
+    final normalized = name.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+    return _explicitCredentialFields.contains(normalized);
   }
 
   String _sanitizeEncodedString(String value) {
     final trimmed = value.trimLeft();
     if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return value;
     try {
-      return jsonEncode(_sanitizeBackupValue(jsonDecode(value)));
+      return jsonEncode(_stripCredentialFieldsDeep(jsonDecode(value)));
     } catch (_) {
       return value;
     }
   }
 
-  /// Restores non-database text state. Failures are reported on the package
-  /// and do not prevent the database restore callback from running.
+  /// Sanitizes a restored `sprites/<characterId>/sprite_pack.json` payload so
+  /// no sprite entry can reference paths outside [characterSpritesDir], use
+  /// traversal (`..`), or point to non-image / arbitrary absolute paths (S4).
+  @visibleForTesting
+  static String sanitizeSpritePackJson(
+    String rawJson, {
+    required Directory characterSpritesDir,
+  }) {
+    final decoded = jsonDecode(rawJson);
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('Sprite pack JSON must be a JSON object');
+    }
+    final sanitized = Map<String, dynamic>.from(decoded);
+    final normalizedSpritesDir =
+        path.normalize(path.absolute(characterSpritesDir.path));
+    final rawSprites = sanitized['sprites'];
+    if (rawSprites is Map) {
+      final cleanedSprites = <String, dynamic>{};
+      for (final entry in rawSprites.entries) {
+        final spriteKey = entry.key.toString();
+        final spriteVal = entry.value;
+        if (spriteVal is! Map) continue;
+        final imagePath = spriteVal['imagePath'];
+        if (imagePath is! String) continue;
+        final safeImagePath = _sanitizeSpriteImagePath(
+          imagePath,
+          normalizedSpritesDir: normalizedSpritesDir,
+        );
+        if (safeImagePath == null) continue;
+        cleanedSprites[spriteKey] = <String, dynamic>{
+          ...Map<String, dynamic>.from(spriteVal),
+          'imagePath': safeImagePath,
+        };
+      }
+      sanitized['sprites'] = cleanedSprites;
+    }
+    return jsonEncode(sanitized);
+  }
+
+  static String? _sanitizeSpriteImagePath(
+    String rawImagePath, {
+    required String normalizedSpritesDir,
+  }) {
+    final trimmed = rawImagePath.trim();
+    if (trimmed.isEmpty || trimmed.contains('\u0000')) return null;
+    final forwardSlashes = trimmed.replaceAll('\\', '/');
+    final segments = forwardSlashes.split('/');
+    if (segments.any((s) => s == '..')) return null;
+
+    final looksLikeAbsolutePosix = forwardSlashes.startsWith('/');
+    final looksLikeAbsoluteWindows =
+        RegExp(r'^[a-zA-Z]:/').hasMatch(forwardSlashes);
+    final isAbsolute = path.isAbsolute(trimmed) ||
+        looksLikeAbsolutePosix ||
+        looksLikeAbsoluteWindows;
+
+    final String resolved;
+    if (isAbsolute) {
+      resolved = path.normalize(trimmed);
+    } else {
+      if (segments.any((s) => s.isEmpty || s == '.')) return null;
+      resolved = path.normalize(path.join(normalizedSpritesDir, trimmed));
+    }
+
+    if (!path.isWithin(normalizedSpritesDir, resolved)) {
+      return null;
+    }
+    final baseName = path.basename(resolved).toLowerCase();
+    if (baseName.isEmpty ||
+        baseName.startsWith('.') ||
+        baseName == 'sprite_pack.json') {
+      return null;
+    }
+    final ext = path.extension(baseName).toLowerCase();
+    if (!_mediaExtensions.contains(ext)) {
+      return null;
+    }
+    return resolved;
+  }
+
+  /// Restores non-database text state honoring [mode] (S2, S4).
+  ///
+  /// - In [ImportMode.addNewOnly], existing local preferences and text files
+  ///   are never overwritten.
+  /// - In all modes, preferences are filtered through [isAllowedPreferenceKey],
+  ///   `app_settings` is sanitized via [DatabaseBackupService.sanitizeAppSettingsMap],
+  ///   chat background remote URLs are stripped, and `sprite_pack.json` entries
+  ///   escaping the character's sprites directory are dropped.
+  /// - Failures are reported on the package and do not prevent the database
+  ///   restore callback from running.
   Future<Map<String, dynamic>> restoreTextState(
-    Map<String, dynamic> backupPackage,
-  ) async {
+    Map<String, dynamic> backupPackage, {
+    ImportMode mode = ImportMode.merge,
+  }) async {
     final documents = await _documentsDirectoryProvider();
     final nativeData = Directory(path.join(documents.path, 'NativeTavern'));
+    final normalizedNativeData = path.normalize(path.absolute(nativeData.path));
     final replacements = _storageRootReplacements(
       backupPackage,
       documents,
@@ -949,7 +1181,57 @@ class CloudBackupService {
           if (!isAllowedPreferenceKey(key)) {
             continue;
           }
-          final value = entry.value;
+          if (mode == ImportMode.addNewOnly && preferences.containsKey(key)) {
+            continue;
+          }
+
+          Object? value = entry.value;
+          if (key == 'app_settings') {
+            if (value is! String) {
+              failures++;
+              continue;
+            }
+            try {
+              final decoded = jsonDecode(value);
+              if (decoded is! Map<String, dynamic>) {
+                failures++;
+                continue;
+              }
+              Map<String, dynamic>? existingAppSettings;
+              final existingRaw = preferences.getString(key);
+              if (existingRaw != null && existingRaw.isNotEmpty) {
+                try {
+                  final decodedExisting = jsonDecode(existingRaw);
+                  if (decodedExisting is Map<String, dynamic>) {
+                    existingAppSettings = decodedExisting;
+                  }
+                } catch (_) {}
+              }
+              value = jsonEncode(
+                DatabaseBackupService.sanitizeAppSettingsMap(
+                  incoming: decoded,
+                  existing: existingAppSettings,
+                ),
+              );
+            } catch (_) {
+              failures++;
+              continue;
+            }
+          } else if (key == 'global_chat_background' ||
+              key.startsWith('character_background_')) {
+            if (value is! String) {
+              failures++;
+              continue;
+            }
+            final sanitizedBg =
+                DatabaseBackupService.sanitizeChatBackgroundJson(value);
+            if (sanitizedBg == null) {
+              failures++;
+              continue;
+            }
+            value = sanitizedBg;
+          }
+
           final saved = switch (value) {
             String() => await preferences.setString(key, value),
             bool() => await preferences.setBool(key, value),
@@ -974,9 +1256,24 @@ class CloudBackupService {
           if (!_isAllowedTextFile(relative) || entry.value is! String) {
             throw const FormatException('Unsupported text backup path');
           }
-          final file = File(path.join(nativeData.path, relative));
+          final targetPath =
+              path.normalize(path.join(normalizedNativeData, relative));
+          if (!path.isWithin(normalizedNativeData, targetPath)) {
+            throw const FormatException('Text backup path escapes app data');
+          }
+          final file = File(targetPath);
+          if (mode == ImportMode.addNewOnly && await file.exists()) {
+            continue;
+          }
+          var contentToWrite = entry.value as String;
+          if (path.basename(targetPath).toLowerCase() == 'sprite_pack.json') {
+            contentToWrite = sanitizeSpritePackJson(
+              contentToWrite,
+              characterSpritesDir: file.parent,
+            );
+          }
           await file.parent.create(recursive: true);
-          await file.writeAsString(entry.value as String, flush: true);
+          await file.writeAsString(contentToWrite, flush: true);
         } catch (_) {
           failures++;
         }
@@ -990,10 +1287,11 @@ class CloudBackupService {
   }
 
   Future<Map<String, dynamic>> restoreTextStateSafely(
-    Map<String, dynamic> backupPackage,
-  ) async {
+    Map<String, dynamic> backupPackage, {
+    ImportMode mode = ImportMode.merge,
+  }) async {
     try {
-      return await restoreTextState(backupPackage);
+      return await restoreTextState(backupPackage, mode: mode);
     } catch (error) {
       return {
         ...backupPackage,
@@ -1004,10 +1302,16 @@ class CloudBackupService {
 
   bool _isAllowedTextFile(String relative) {
     if (!_isSafeRelativePath(relative)) return false;
-    final normalized = path.normalize(relative);
-    return normalized == 'world_runtime.json' ||
-        (normalized.startsWith('sprites${path.separator}') &&
-            path.basename(normalized) == 'sprite_pack.json');
+    final normalizedSlashes = relative.replaceAll('\\', '/');
+    if (normalizedSlashes == 'world_runtime.json') return true;
+    final segments = normalizedSlashes.split('/');
+    // Only allow sprites/<characterId>/sprite_pack.json (exact depth 3).
+    return segments.length == 3 &&
+        segments[0] == 'sprites' &&
+        segments[1].isNotEmpty &&
+        segments[1] != '.' &&
+        segments[1] != '..' &&
+        segments[2] == 'sprite_pack.json';
   }
 
   Map<String, String> _storageRootReplacements(
@@ -1017,18 +1321,40 @@ class CloudBackupService {
   ) {
     final roots = backupPackage['storageRoots'];
     if (roots is! Map) return {};
-    final replacements = <String, String>{};
-    final oldDocuments = roots['documents'];
-    final oldNativeData = roots['nativeData'];
-    if (oldDocuments is String && path.isAbsolute(oldDocuments)) {
-      replacements[path.normalize(oldDocuments)] =
-          path.normalize(documents.path);
+    final entries = <MapEntry<String, String>>[];
+    void addRoot(Object? rawOld, String target) {
+      if (rawOld is! String || !_isSafeStorageRoot(rawOld)) return;
+      final trimmed = rawOld.trim().replaceAll(RegExp(r'[/\\]+$'), '');
+      final normalizedTarget = path.normalize(target);
+      entries.add(MapEntry<String, String>(trimmed, normalizedTarget));
+      final normalizedOld = path.normalize(trimmed);
+      if (normalizedOld != trimmed) {
+        entries.add(MapEntry<String, String>(normalizedOld, normalizedTarget));
+      }
     }
-    if (oldNativeData is String && path.isAbsolute(oldNativeData)) {
-      replacements[path.normalize(oldNativeData)] =
-          path.normalize(nativeData.path);
-    }
-    return replacements;
+
+    // Add more-specific nativeData before documents, and sort longest-first so
+    // prefix replacements never partially clobber nested paths.
+    addRoot(roots['nativeData'], nativeData.path);
+    addRoot(roots['documents'], documents.path);
+    entries.sort((a, b) => b.key.length.compareTo(a.key.length));
+    return Map<String, String>.fromEntries(entries);
+  }
+
+  static bool _isSafeStorageRoot(String rawPath) {
+    final trimmed = rawPath.trim();
+    if (trimmed.isEmpty || trimmed.contains('\u0000')) return false;
+    final forward = trimmed.replaceAll('\\', '/');
+    final isPosixAbs = forward.startsWith('/');
+    final isWinAbs = RegExp(r'^[a-zA-Z]:/').hasMatch(forward);
+    if (!isPosixAbs && !isWinAbs && !path.isAbsolute(trimmed)) return false;
+    final segments =
+        forward.split('/').where((s) => s.isNotEmpty).toList(growable: false);
+    if (segments.any((s) => s == '..')) return false;
+    // Require at least two path components beyond root/drive so trivial roots
+    // like "/" or "C:/" cannot rewrite arbitrary strings.
+    final effectiveCount = isWinAbs ? segments.length - 1 : segments.length;
+    return effectiveCount >= 2;
   }
 
   /// Upload backup to iCloud
@@ -1142,10 +1468,14 @@ class CloudBackupService {
     return backups;
   }
 
-  /// Download backup from iCloud
+  /// Download and decrypt backup from iCloud without mutating local
+  /// preferences or text state (S2). Callers must invoke
+  /// [restoreTextStateSafely] with the user's chosen [ImportMode] after
+  /// confirmation.
   Future<Map<String, dynamic>> downloadFromICloud({
     required CloudBackupInfo backup,
     String? decryptionPassphrase,
+    bool restoreMedia = true,
     void Function(double progress)? onProgress,
     void Function(CloudBackupTransferPart part)? onPartChanged,
     void Function(int processed, int total)? onMediaProgress,
@@ -1167,32 +1497,57 @@ class CloudBackupService {
       content,
       decryptionPassphrase: decryptionPassphrase,
     );
-    data = await restoreTextStateSafely(data);
     onProgress?.call(0.5);
 
-    final mediaName = _mediaFileName(data);
-    if (mediaName != null) {
-      onPartChanged?.call(CloudBackupTransferPart.media);
-      final mediaFile = File(path.join(file.parent.path, mediaName));
-      if (await mediaFile.exists()) {
-        final outcome = await restoreMediaFile(
-          backupPackage: data,
-          mediaFile: mediaFile,
-          onProgress: onMediaProgress,
-        );
-        data = outcome.backupPackage;
-        data['_mediaRestoredFiles'] = outcome.restoredFiles;
-        data['_mediaSkippedFiles'] = outcome.skippedFiles;
-        if (outcome.warning != null) {
-          data['_mediaRestoreWarning'] = outcome.warning;
-        }
-      } else {
-        data['_mediaRestoreWarning'] = 'Optional media backup was not found.';
-      }
+    if (restoreMedia) {
+      data = await restoreICloudMediaIfPresent(
+        backup: backup,
+        backupPackage: data,
+        decryptionPassphrase: decryptionPassphrase,
+        onPartChanged: onPartChanged,
+        onMediaProgress: onMediaProgress,
+      );
     }
 
     onProgress?.call(1.0);
 
+    return data;
+  }
+
+  /// Restores the companion encrypted `.ntm` media sidecar next to an iCloud
+  /// `.ntb` backup when present.
+  Future<Map<String, dynamic>> restoreICloudMediaIfPresent({
+    required CloudBackupInfo backup,
+    required Map<String, dynamic> backupPackage,
+    String? decryptionPassphrase,
+    void Function(CloudBackupTransferPart part)? onPartChanged,
+    void Function(int processed, int total)? onMediaProgress,
+  }) async {
+    var data = Map<String, dynamic>.from(backupPackage);
+    final remotePath = backup.remotePath;
+    if (remotePath == null) return data;
+    final mediaName = _mediaFileName(data);
+    if (mediaName == null) return data;
+
+    onPartChanged?.call(CloudBackupTransferPart.media);
+    final file = File(remotePath);
+    final mediaFile = File(path.join(file.parent.path, mediaName));
+    if (await mediaFile.exists()) {
+      final outcome = await restoreMediaFile(
+        backupPackage: data,
+        mediaFile: mediaFile,
+        decryptionPassphrase: decryptionPassphrase,
+        onProgress: onMediaProgress,
+      );
+      data = outcome.backupPackage;
+      data['_mediaRestoredFiles'] = outcome.restoredFiles;
+      data['_mediaSkippedFiles'] = outcome.skippedFiles;
+      if (outcome.warning != null) {
+        data['_mediaRestoreWarning'] = outcome.warning;
+      }
+    } else {
+      data['_mediaRestoreWarning'] = 'Optional media backup was not found.';
+    }
     return data;
   }
 
@@ -1204,27 +1559,24 @@ class CloudBackupService {
 
     final file = File(backup.remotePath!);
     if (await file.exists()) {
-      try {
-        final data =
-            jsonDecode(await file.readAsString()) as Map<String, dynamic>;
-        final mediaName = _mediaFileName(data);
-        if (mediaName != null) {
-          final mediaFile = File(path.join(file.parent.path, mediaName));
-          if (await mediaFile.exists()) await mediaFile.delete();
+      final base = path.basename(file.path);
+      if (base.endsWith('.ntb')) {
+        final mediaName = '${base.substring(0, base.length - 4)}.ntm';
+        final mediaFile = File(path.join(file.parent.path, mediaName));
+        if (await mediaFile.exists()) {
+          await mediaFile.delete();
         }
-      } catch (_) {
-        // Deleting the primary backup must not depend on optional metadata.
       }
       await file.delete();
     }
   }
 
-  /// Export backup file for Google Drive (user will use file picker)
+  /// Export encrypted backup file for Google Drive (user will use file picker)
   Future<File> exportForGoogleDrive({
     required Map<String, dynamic> data,
     CloudBackupOptions options = const CloudBackupOptions(),
-    String? encryptionPassphrase,
-    bool requireEncryption = false,
+    required String encryptionPassphrase,
+    bool requireEncryption = true,
   }) async {
     final artifacts = await createCloudBackupArtifacts(
       data: data,
@@ -1236,13 +1588,22 @@ class CloudBackupService {
     return artifacts.dataFile;
   }
 
-  /// Import backup from file (for Google Drive)
+  /// Decrypts an encrypted backup file (for Google Drive / local file import)
+  /// without mutating local preferences or text state (S2). Callers must invoke
+  /// [restoreTextStateSafely] with the user's chosen [ImportMode] after
+  /// confirmation.
   Future<Map<String, dynamic>> importFromFile(
     File file, {
     File? mediaFile,
     String? decryptionPassphrase,
+    bool restoreMedia = true,
   }) async {
-    final content = await file.readAsString();
+    final contentBytes = await BoundedZipReader.readFileWithCap(
+      file,
+      maxBytes: EncryptedBackupCrypto.maxJsonEnvelopeBytes,
+      label: 'backup file',
+    );
+    final content = utf8.decode(contentBytes);
     var data = await _decodeBackupContent(
       content,
       decryptionPassphrase: decryptionPassphrase,
@@ -1253,7 +1614,7 @@ class CloudBackupService {
       throw Exception('Invalid backup file: not a NativeTavern backup');
     }
 
-    data = await restoreTextStateSafely(data);
+    if (!restoreMedia) return data;
     final mediaName = _mediaFileName(data);
     if (mediaName == null) return data;
     final resolvedMediaFile =
@@ -1265,6 +1626,7 @@ class CloudBackupService {
     final outcome = await restoreMediaFile(
       backupPackage: data,
       mediaFile: resolvedMediaFile,
+      decryptionPassphrase: decryptionPassphrase,
     );
     outcome.backupPackage['_mediaRestoredFiles'] = outcome.restoredFiles;
     outcome.backupPackage['_mediaSkippedFiles'] = outcome.skippedFiles;
@@ -1285,12 +1647,19 @@ class CloudBackupService {
   Future<CloudMediaRestoreOutcome> restoreMediaFile({
     required Map<String, dynamic> backupPackage,
     required File mediaFile,
+    String? decryptionPassphrase,
     void Function(int processed, int total)? onProgress,
   }) async {
     try {
-      return restoreMediaBytes(
+      final bytes = await BoundedZipReader.readFileWithCap(
+        mediaFile,
+        maxBytes: EncryptedBackupCrypto.maxMediaEnvelopeBytes,
+        label: 'media backup file',
+      );
+      return await restoreMediaBytes(
         backupPackage: backupPackage,
-        bytes: await mediaFile.readAsBytes(),
+        bytes: bytes,
+        decryptionPassphrase: decryptionPassphrase,
         onProgress: onProgress,
       );
     } catch (error) {
@@ -1304,12 +1673,14 @@ class CloudBackupService {
   Future<CloudMediaRestoreOutcome> restoreMediaBytesSafely({
     required Map<String, dynamic> backupPackage,
     required List<int> bytes,
+    String? decryptionPassphrase,
     void Function(int processed, int total)? onProgress,
   }) async {
     try {
       return await restoreMediaBytes(
         backupPackage: backupPackage,
         bytes: bytes,
+        decryptionPassphrase: decryptionPassphrase,
         onProgress: onProgress,
       );
     } catch (error) {
@@ -1323,41 +1694,69 @@ class CloudBackupService {
   Future<CloudMediaRestoreOutcome> restoreMediaBytes({
     required Map<String, dynamic> backupPackage,
     required List<int> bytes,
+    String? decryptionPassphrase,
     void Function(int processed, int total)? onProgress,
   }) async {
+    final rawBytes =
+        bytes is Uint8List ? bytes : Uint8List.fromList(bytes);
+
+    // 1. Verify authenticated sidecar SHA-256 stored inside the encrypted .ntb (R4).
+    final mediaMeta = backupPackage['media'];
+    final expectedSidecarHash =
+        mediaMeta is Map ? mediaMeta['sha256']?.toString() : null;
+    if (expectedSidecarHash == null || expectedSidecarHash.isEmpty) {
+      throw const FormatException(
+        'Backup metadata is missing the authenticated media sidecar SHA-256 hash.',
+      );
+    }
+    final actualSidecarHash = sha256.convert(rawBytes).toString();
+    if (actualSidecarHash != expectedSidecarHash.toLowerCase()) {
+      throw const FormatException(
+        'Media sidecar SHA-256 does not match the authenticated backup metadata.',
+      );
+    }
+
+    // 2. Decrypt the authenticated media sidecar envelope (reject plaintext ZIPs) (R4).
+    if (decryptionPassphrase == null || decryptionPassphrase.isEmpty) {
+      throw const InvalidVaultPassphraseException(
+        'A backup passphrase is required to decrypt the media sidecar.',
+      );
+    }
+    final decryptedZipBytes = await EncryptedBackupCrypto.decryptBytesPayload(
+      rawBytes,
+      decryptionPassphrase,
+      maxEnvelopeBytes: EncryptedBackupCrypto.maxMediaEnvelopeBytes,
+    );
+
+    // 3. Stream-inflate with hard entry count, per-entry, and total byte caps
+    //    ignoring untrusted ZIP header sizes (R4 / R12).
     final documents = await _documentsDirectoryProvider();
     final nativeData = Directory(path.join(documents.path, 'NativeTavern'));
-    final archive = ZipDecoder().decodeBytes(bytes, verify: true);
-    final archiveFiles = <String, ArchiveFile>{
-      for (final entry in archive.files)
-        if (entry.isFile) entry.name: entry,
+    final decodedEntries = BoundedZipReader.decodeZipBytesBounded(
+      decryptedZipBytes,
+      limits: _mediaZipLimits,
+      verifyCrc: true,
+      rejectSymlinks: true,
+    );
+    final archiveFiles = <String, Uint8List>{
+      for (final entry in decodedEntries) entry.name: entry.bytes,
     };
-    final manifestEntry = archiveFiles['manifest.json'];
-    if (manifestEntry == null) {
+    final manifestBytes = archiveFiles['manifest.json'];
+    if (manifestBytes == null) {
       throw const FormatException('Media manifest is missing');
     }
-    final manifest = jsonDecode(utf8.decode(_archiveBytes(manifestEntry)))
+    final manifest = jsonDecode(utf8.decode(manifestBytes))
         as Map<String, dynamic>;
     if (manifest['app'] != 'NativeTavern' || manifest['version'] != 1) {
       throw const FormatException('Unsupported media backup');
     }
 
-    final sourceRoots = Map<String, dynamic>.from(
-      manifest['sourceRoots'] as Map? ?? const {},
+    // Derive storage root replacements from the authenticated .ntb package.
+    final replacements = _storageRootReplacements(
+      backupPackage,
+      documents,
+      nativeData,
     );
-    final replacements = <String, String>{};
-    final oldDocuments = sourceRoots['documents'];
-    final oldNativeData = sourceRoots['nativeData'];
-    if (oldDocuments is String && path.isAbsolute(oldDocuments)) {
-      replacements[path.normalize(oldDocuments)] = path.normalize(
-        documents.path,
-      );
-    }
-    if (oldNativeData is String && path.isAbsolute(oldNativeData)) {
-      replacements[path.normalize(oldNativeData)] = path.normalize(
-        nativeData.path,
-      );
-    }
 
     var restored = 0;
     var skipped = 0;
@@ -1365,6 +1764,9 @@ class CloudBackupService {
     final restoredJsonFiles = <File>[];
     final files = manifest['files'];
     if (files is! List) throw const FormatException('Invalid media file list');
+    if (files.length > _mediaZipLimits.maxEntries) {
+      throw const FormatException('Media manifest exceeds maximum entry count');
+    }
     onProgress?.call(0, files.length);
     for (final raw in files) {
       try {
@@ -1373,8 +1775,12 @@ class CloudBackupService {
         final storageRoot = item['storageRoot'] as String;
         final relativePath = item['relativePath'] as String;
         if (!_isSafeRelativePath(relativePath) ||
-            !archivePath.startsWith('files/$storageRoot/')) {
-          throw const FormatException('Unsafe media path');
+            !archivePath.startsWith('files/$storageRoot/') ||
+            !isAllowedMediaRestoreTarget(
+              storageRoot: storageRoot,
+              relativePath: relativePath,
+            )) {
+          throw const FormatException('Disallowed or unsafe media target path');
         }
         final root = switch (storageRoot) {
           'documents' => documents.path,
@@ -1385,25 +1791,43 @@ class CloudBackupService {
         if (!path.isWithin(path.normalize(root), destinationPath)) {
           throw const FormatException('Media path escapes its storage root');
         }
-        final archived = archiveFiles[archivePath];
-        if (archived == null) {
+        final fileBytes = archiveFiles[archivePath];
+        if (fileBytes == null) {
           throw const FormatException('Media file is missing');
         }
-        final fileBytes = _archiveBytes(archived);
         if (item['size'] != fileBytes.length ||
             item['sha256'] != sha256.convert(fileBytes).toString()) {
           throw const FormatException('Media checksum mismatch');
         }
         final destination = File(destinationPath);
-        await destination.parent.create(recursive: true);
-        await destination.writeAsBytes(fileBytes, flush: true);
-        if (path.extension(destination.path).toLowerCase() == '.json') {
-          restoredJsonFiles.add(destination);
+        final normalizedRelSlashes = relativePath.replaceAll('\\', '/');
+        final isSpriteJson = storageRoot == 'nativeData' &&
+            normalizedRelSlashes.startsWith('sprites/') &&
+            path.extension(destination.path).toLowerCase() == '.json';
+        if (isSpriteJson) {
+          // Sanitize sprite pack JSON BEFORE writing to disk so arbitrary
+          // paths or path traversal cannot enter sprite metadata (S4).
+          final decodedText = utf8.decode(fileBytes);
+          final rewrittenText = _replacePathsInString(decodedText, replacements);
+          final sanitizedText = sanitizeSpritePackJson(
+            rewrittenText,
+            characterSpritesDir: destination.parent,
+          );
+          await destination.parent.create(recursive: true);
+          await destination.writeAsString(sanitizedText, flush: true);
+        } else {
+          await destination.parent.create(recursive: true);
+          await destination.writeAsBytes(fileBytes, flush: true);
+          if (path.extension(destination.path).toLowerCase() == '.json') {
+            restoredJsonFiles.add(destination);
+          }
         }
         restored++;
       } catch (error) {
         skipped++;
-        print('CloudBackupService: Skipped media entry: $error');
+        if (kDebugMode) {
+          debugPrint('CloudBackupService: Skipped media entry: $error');
+        }
       } finally {
         processed++;
         onProgress?.call(processed, files.length);
@@ -1433,13 +1857,6 @@ class CloudBackupService {
     );
   }
 
-  Uint8List _archiveBytes(ArchiveFile file) {
-    final content = file.content;
-    if (content is Uint8List) return content;
-    if (content is List<int>) return Uint8List.fromList(content);
-    throw const FormatException('Invalid archive entry content');
-  }
-
   Object? _replacePaths(Object? value, Map<String, String> replacements) {
     if (value is Map) {
       return {
@@ -1455,6 +1872,16 @@ class CloudBackupService {
   }
 
   String _replacePathsInString(String value, Map<String, String> replacements) {
+    if (replacements.isEmpty) return value;
+    final trimmed = value.trimLeft();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        final decoded = jsonDecode(value);
+        return jsonEncode(_replacePaths(decoded, replacements));
+      } catch (_) {
+        // Fall through to plain string replacement for non-JSON text.
+      }
+    }
     var result = value;
     for (final entry in replacements.entries) {
       result = result.replaceAll(entry.key, entry.value);

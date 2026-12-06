@@ -1,8 +1,6 @@
 import 'dart:io';
 import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:path/path.dart' as p;
 
 part 'database.g.dart';
 
@@ -659,7 +657,6 @@ class DataBankBindings extends Table {
 class AppDatabase extends _$AppDatabase {
   static final RegExp _rawKeyHexPattern = RegExp(r'^[0-9a-fA-F]{64}$');
 
-  AppDatabase() : super(_openConnection());
   AppDatabase.encrypted(File file, String rawKeyHex)
       : super(_openEncryptedConnection(file, rawKeyHex));
   AppDatabase.forTesting(super.executor);
@@ -1555,32 +1552,5 @@ LazyDatabase _openEncryptedConnection(File file, String rawKeyHex) {
         database.execute('PRAGMA foreign_keys=ON;');
       },
     );
-  });
-}
-
-LazyDatabase _openConnection() {
-  return LazyDatabase(() async {
-    final dbFolder = await getApplicationDocumentsDirectory();
-    final file = File(p.join(dbFolder.path, 'NativeTavern', 'database.sqlite'));
-
-    // Ensure directory exists
-    await file.parent.create(recursive: true);
-
-    // Use foreground database (not background isolate) for reliable writes
-    // Background isolate can be killed by OS when app goes to background,
-    // causing data loss
-    final db = NativeDatabase(
-      file,
-      setup: (database) {
-        // Enable WAL mode for better concurrency
-        database.execute('PRAGMA journal_mode=WAL;');
-        // Set synchronous mode to FULL to ensure data is written to disk
-        database.execute('PRAGMA synchronous=FULL;');
-        // Enable foreign keys
-        database.execute('PRAGMA foreign_keys=ON;');
-      },
-    );
-
-    return db;
   });
 }

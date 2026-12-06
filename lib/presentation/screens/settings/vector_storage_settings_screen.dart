@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/venice_egress_guard.dart';
 import 'package:native_tavern/data/models/vector_storage.dart';
 import 'package:native_tavern/presentation/providers/settings_providers.dart';
 import 'package:native_tavern/presentation/providers/vector_storage_providers.dart';
@@ -34,6 +35,14 @@ class VectorStorageSettingsScreen extends ConsumerWidget {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          if (isVeniceE2eeActive(chatConfig))
+            buildVeniceEgressWarningBanner(
+              featureName:
+                  'Embeddings / RAG (${settings.embeddingProvider.displayName})',
+              destinationLabel: settings.embeddingEndpoint?.isNotEmpty == true
+                  ? settings.embeddingEndpoint
+                  : settings.embeddingProvider.defaultEndpoint,
+            ),
           // Enable toggle
           SwitchListTile(
             title: Text(l10n.enableRag),
@@ -132,11 +141,28 @@ class VectorStorageSettingsScreen extends ConsumerWidget {
             onPressed: settings.enabled &&
                     chatConfig.apiUrl.trim().isNotEmpty &&
                     chatConfig.apiKey.trim().isNotEmpty
-                ? () {
+                ? () async {
+                    final result = await confirmAndValidateApiEndpoint(
+                      context,
+                      chatConfig.apiUrl,
+                      allowEmpty: false,
+                    );
+                    if (!context.mounted) return;
+                    if (!result.allowed) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            result.errorMessage ??
+                                'Only https:// (or loopback/opted-in LAN http://) endpoints are allowed.',
+                          ),
+                        ),
+                      );
+                      return;
+                    }
                     ref
                         .read(vectorStorageSettingsProvider.notifier)
                         .useChatConnection(
-                          endpoint: chatConfig.apiUrl,
+                          endpoint: chatConfig.apiUrl.trim(),
                           apiKey: chatConfig.apiKey,
                         );
                     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
@@ -187,21 +213,19 @@ class VectorStorageSettingsScreen extends ConsumerWidget {
             },
           ),
           const SizedBox(height: 16),
-          TextFormField(
-            key: ValueKey(
-                'embedding-endpoint-${settings.embeddingProvider.name}-${settings.embeddingEndpoint}'),
-            initialValue: settings.embeddingEndpoint ??
-                settings.embeddingProvider.defaultEndpoint,
-            decoration: InputDecoration(
-              labelText: AppLocalizations.of(context).apiEndpoint,
-              border: const OutlineInputBorder(),
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            title: Text(AppLocalizations.of(context).apiEndpoint),
+            subtitle: Text(
+              settings.embeddingEndpoint?.trim().isNotEmpty == true
+                  ? settings.embeddingEndpoint!.trim()
+                  : settings.embeddingProvider.defaultEndpoint,
             ),
+            trailing: const Icon(Icons.edit),
             enabled: settings.enabled,
-            onChanged: (value) {
-              ref
-                  .read(vectorStorageSettingsProvider.notifier)
-                  .setEmbeddingEndpoint(value);
-            },
+            onTap: settings.enabled
+                ? () => _showEmbeddingEndpointDialog(context, ref, settings)
+                : null,
           ),
           const SizedBox(height: 16),
           TextFormField(
@@ -291,6 +315,67 @@ class VectorStorageSettingsScreen extends ConsumerWidget {
             fontWeight: FontWeight.bold,
           ),
     );
+  }
+
+  Future<void> _showEmbeddingEndpointDialog(
+    BuildContext context,
+    WidgetRef ref,
+    VectorStorageSettings settings,
+  ) async {
+    final controller = TextEditingController(
+      text: settings.embeddingEndpoint ?? '',
+    );
+    String? validationError;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: Text(AppLocalizations.of(dialogContext).apiEndpoint),
+          content: TextField(
+            controller: controller,
+            keyboardType: TextInputType.url,
+            decoration: InputDecoration(
+              labelText: AppLocalizations.of(dialogContext).apiEndpoint,
+              hintText: settings.embeddingProvider.defaultEndpoint,
+              errorText: validationError,
+              errorMaxLines: 3,
+            ),
+            onChanged: (_) => setDialogState(() {
+              validationError = null;
+            }),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: Text(AppLocalizations.of(dialogContext).cancel),
+            ),
+            FilledButton(
+              onPressed: () async {
+                final result = await confirmAndValidateApiEndpoint(
+                  dialogContext,
+                  controller.text,
+                  allowEmpty: true,
+                );
+                if (!dialogContext.mounted) return;
+                if (!result.allowed) {
+                  setDialogState(() {
+                    validationError = result.errorMessage ??
+                        'Only https:// (or loopback/opted-in LAN http://) endpoints are allowed.';
+                  });
+                  return;
+                }
+                ref
+                    .read(vectorStorageSettingsProvider.notifier)
+                    .setEmbeddingEndpoint(controller.text.trim());
+                Navigator.pop(dialogContext);
+              },
+              child: Text(AppLocalizations.of(dialogContext).save),
+            ),
+          ],
+        ),
+      ),
+    );
+    controller.dispose();
   }
 
   void _showHelpDialog(BuildContext context) {

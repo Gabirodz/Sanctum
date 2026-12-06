@@ -1,7 +1,9 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/vault_secret_settings_store.dart';
+import 'package:native_tavern/core/services/initialization_service.dart';
+import 'package:native_tavern/data/database/database.dart';
 import 'package:native_tavern/domain/services/stt_service.dart';
 import 'package:native_tavern/presentation/providers/ai_data_sharing_consent_providers.dart';
 import 'package:native_tavern/presentation/providers/external_call_audit_providers.dart';
@@ -18,39 +20,72 @@ final sttServiceProvider = Provider<STTService>((ref) {
 
 final sttSettingsProvider =
     StateNotifierProvider<STTSettingsNotifier, STTSettings>((ref) {
-  return STTSettingsNotifier(ref.watch(sttServiceProvider));
+  AppDatabase? db;
+  try {
+    db = ref.watch(databaseProvider);
+  } on UnimplementedError {
+    db = null;
+  }
+  return STTSettingsNotifier(ref.watch(sttServiceProvider), db: db);
 });
 
 class STTSettingsNotifier extends StateNotifier<STTSettings> {
-  STTSettingsNotifier(this._service) : super(const STTSettings()) {
-    unawaited(_loadSettings());
+  STTSettingsNotifier(
+    this._service, {
+    AppDatabase? db,
+    SharedPreferences? prefs,
+  })  : _db = db,
+        _prefs = prefs,
+        super(const STTSettings()) {
+    ready = _loadSettings();
   }
 
   static const _prefsKey = 'stt_settings';
+  static const _secretFields = <String>{'apiKey'};
   final STTService _service;
+  final AppDatabase? _db;
+  final SharedPreferences? _prefs;
+  late final Future<void> ready;
+  Future<void> _pendingWrite = Future<void>.value();
+
+  Future<void> flushPersistence() async {
+    await ready;
+    await _pendingWrite;
+  }
 
   Future<void> _loadSettings() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final jsonString = prefs.getString(_prefsKey);
-      if (jsonString == null) return;
-      state = STTSettings.fromJson(
-        jsonDecode(jsonString) as Map<String, dynamic>,
+      final json = await VaultSecretSettingsStore.loadAndMigrate(
+        storageKey: _prefsKey,
+        secretFields: _secretFields,
+        db: _db,
+        prefs: _prefs,
       );
+      if (json == null) return;
+      state = STTSettings.fromJson(json);
       _service.updateSettings(state);
     } catch (_) {
       // Corrupt or unavailable preferences fall back to local defaults.
     }
   }
 
-  Future<void> _saveSettings() async {
+  Future<void> _saveSettings() {
     _service.updateSettings(state);
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_prefsKey, jsonEncode(state.toJson()));
-    } catch (_) {
-      // The active in-memory configuration remains usable.
-    }
+    final snapshot = state.toJson();
+    _pendingWrite = _pendingWrite.then((_) async {
+      try {
+        await VaultSecretSettingsStore.save(
+          storageKey: _prefsKey,
+          json: snapshot,
+          secretFields: _secretFields,
+          db: _db,
+          prefs: _prefs,
+        );
+      } catch (_) {
+        // The active in-memory configuration remains usable.
+      }
+    });
+    return _pendingWrite;
   }
 
   void setEnabled(bool enabled) {

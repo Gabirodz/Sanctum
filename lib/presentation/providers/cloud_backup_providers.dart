@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:convert';
 import 'package:native_tavern/domain/services/cloud_backup_service.dart';
+import 'package:native_tavern/domain/services/database_backup_service.dart';
 import 'package:native_tavern/domain/services/google_drive_service.dart';
 
 /// Provider for cloud backup service
@@ -189,7 +190,9 @@ class CloudBackupSettingsNotifier extends StateNotifier<CloudBackupSettings> {
         }
       }
     } catch (e) {
-      print('Error loading cloud backup settings: $e');
+      if (kDebugMode) {
+        debugPrint('Error loading cloud backup settings: $e');
+      }
     }
   }
 
@@ -198,7 +201,9 @@ class CloudBackupSettingsNotifier extends StateNotifier<CloudBackupSettings> {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_storageKey, jsonEncode(state.toJson()));
     } catch (e) {
-      print('Error saving cloud backup settings: $e');
+      if (kDebugMode) {
+        debugPrint('Error saving cloud backup settings: $e');
+      }
     }
   }
 
@@ -369,8 +374,9 @@ class CloudBackupOperationNotifier
 
   /// Upload backup to iCloud
   Future<CloudBackupInfo?> uploadToICloud(
-    Future<Map<String, dynamic>> Function() loadData,
-  ) async {
+    Future<Map<String, dynamic>> Function() loadData, {
+    required String encryptionPassphrase,
+  }) async {
     state = const CloudBackupOperationState(
       isLoading: true,
       stage: CloudBackupOperationStage.preparingData,
@@ -378,14 +384,17 @@ class CloudBackupOperationNotifier
       status: CloudBackupStatus.uploading,
     );
 
+    CloudBackupArtifacts? artifacts;
     try {
       final data = await loadData();
-      // Create backup file
+      // Create encrypted backup files (.ntb + optional encrypted .ntm sidecar)
       final settings = _ref.read(cloudBackupSettingsProvider);
-      final artifacts = await _service.createCloudBackupArtifacts(
+      artifacts = await _service.createCloudBackupArtifacts(
         data: data,
         provider: CloudProvider.iCloud,
         options: settings.backupOptions,
+        encryptionPassphrase: encryptionPassphrase,
+        requireEncryption: true,
         onProgress: _handleArtifactProgress,
       );
 
@@ -431,8 +440,10 @@ class CloudBackupOperationNotifier
 
       return backup;
     } catch (e, stackTrace) {
-      debugPrint('[CloudBackup] uploadToICloud error: $e');
-      debugPrint('[CloudBackup] Stack trace: $stackTrace');
+      if (kDebugMode) {
+        debugPrint('[CloudBackup] uploadToICloud error: $e');
+        debugPrint('[CloudBackup] Stack trace: $stackTrace');
+      }
       state = state.copyWith(
         isLoading: false,
         currentOperation: null,
@@ -444,16 +455,27 @@ class CloudBackupOperationNotifier
         status: CloudBackupStatus.error,
       );
       return null;
+    } finally {
+      if (artifacts != null) {
+        await _service.cleanupArtifacts(artifacts);
+      }
     }
   }
 
-  /// Download and restore from iCloud
+  /// Download and restore from iCloud.
+  ///
+  /// When [confirmBeforeRestore] is provided, it runs after decryption and
+  /// before any local preferences, text files, media files, or database rows
+  /// are modified (S2).
   Future<MergeResult?> downloadFromICloud({
     required CloudBackupInfo backup,
     required RestoreMode mode,
     required Map<String, dynamic> localData,
+    required String decryptionPassphrase,
     required Future<void> Function(Map<String, dynamic> data, RestoreMode mode)
         restoreCallback,
+    Future<bool> Function(Map<String, dynamic> backupData)?
+        confirmBeforeRestore,
   }) async {
     state = const CloudBackupOperationState(
       isLoading: true,
@@ -463,9 +485,11 @@ class CloudBackupOperationNotifier
     );
 
     try {
-      // Download backup
-      final backupData = await _service.downloadFromICloud(
+      // Download and decrypt backup without mutating local state yet (S2).
+      var backupData = await _service.downloadFromICloud(
         backup: backup,
+        decryptionPassphrase: decryptionPassphrase,
+        restoreMedia: false,
         onPartChanged: (part) {
           state = state.copyWith(
             stage: part == CloudBackupTransferPart.data
@@ -474,7 +498,35 @@ class CloudBackupOperationNotifier
           );
         },
         onProgress: (progress) {
-          state = state.copyWith(progress: progress * 0.6);
+          state = state.copyWith(progress: progress * 0.5);
+        },
+      );
+
+      if (confirmBeforeRestore != null) {
+        final approved = await confirmBeforeRestore(backupData);
+        if (!approved) {
+          state = const CloudBackupOperationState(
+            isLoading: false,
+            status: CloudBackupStatus.idle,
+          );
+          return null;
+        }
+      }
+
+      backupData = await _service.restoreTextStateSafely(
+        backupData,
+        mode: _toImportMode(mode),
+      );
+      backupData = await _service.restoreICloudMediaIfPresent(
+        backup: backup,
+        backupPackage: backupData,
+        decryptionPassphrase: decryptionPassphrase,
+        onPartChanged: (part) {
+          state = state.copyWith(
+            stage: part == CloudBackupTransferPart.data
+                ? CloudBackupOperationStage.downloadingData
+                : CloudBackupOperationStage.downloadingMedia,
+          );
         },
         onMediaProgress: (processed, total) {
           final fraction = total == 0 ? 1.0 : processed / total;
@@ -521,8 +573,10 @@ class CloudBackupOperationNotifier
 
       return mergeResult;
     } catch (e, stackTrace) {
-      debugPrint('[CloudBackup] downloadFromICloud error: $e');
-      debugPrint('[CloudBackup] Stack trace: $stackTrace');
+      if (kDebugMode) {
+        debugPrint('[CloudBackup] downloadFromICloud error: $e');
+        debugPrint('[CloudBackup] Stack trace: $stackTrace');
+      }
       state = state.copyWith(
         isLoading: false,
         currentOperation: null,
@@ -571,27 +625,35 @@ class CloudBackupOperationNotifier
     }
   }
 
-  /// Export backup to file (for Google Drive)
-  Future<File?> exportToFile(Map<String, dynamic> data) async {
+  /// Export encrypted backup to file
+  Future<File?> exportToFile(
+    Map<String, dynamic> data, {
+    required String encryptionPassphrase,
+  }) async {
     state = state.copyWith(
       isLoading: true,
-      currentOperation: 'Creating backup file...',
+      currentOperation: 'Creating encrypted backup file...',
       status: CloudBackupStatus.uploading,
       error: null,
     );
 
+    File? tempFile;
     try {
-      final file = await _service.exportForGoogleDrive(data: data);
+      tempFile = await _service.exportForGoogleDrive(
+        data: data,
+        encryptionPassphrase: encryptionPassphrase,
+        requireEncryption: true,
+      );
 
       // Let user pick destination
       final result = await FilePicker.platform.saveFile(
-        dialogTitle: 'Save backup to Google Drive or other location',
-        fileName: file.uri.pathSegments.last,
+        dialogTitle: 'Save encrypted backup to Google Drive or other location',
+        fileName: tempFile.uri.pathSegments.last,
         type: FileType.any,
       );
 
       if (result != null) {
-        final destFile = await file.copy(result);
+        final destFile = await tempFile.copy(result);
 
         state = state.copyWith(
           isLoading: false,
@@ -614,8 +676,10 @@ class CloudBackupOperationNotifier
 
       return null;
     } catch (e, stackTrace) {
-      debugPrint('[CloudBackup] exportToFile error: $e');
-      debugPrint('[CloudBackup] Stack trace: $stackTrace');
+      if (kDebugMode) {
+        debugPrint('[CloudBackup] exportToFile error: $e');
+        debugPrint('[CloudBackup] Stack trace: $stackTrace');
+      }
       state = state.copyWith(
         isLoading: false,
         currentOperation: null,
@@ -623,15 +687,28 @@ class CloudBackupOperationNotifier
         status: CloudBackupStatus.error,
       );
       return null;
+    } finally {
+      if (tempFile != null && await tempFile.exists()) {
+        try {
+          await tempFile.delete();
+        } catch (_) {}
+      }
     }
   }
 
-  /// Import backup from file (for Google Drive)
+  /// Import encrypted backup from file.
+  ///
+  /// When [confirmBeforeRestore] is provided, it runs after decryption and
+  /// before any local preferences, text files, media files, or database rows
+  /// are modified (S2).
   Future<MergeResult?> importFromFile({
     required RestoreMode mode,
     required Map<String, dynamic> localData,
+    required String decryptionPassphrase,
     required Future<void> Function(Map<String, dynamic> data, RestoreMode mode)
         restoreCallback,
+    Future<bool> Function(Map<String, dynamic> backupData)?
+        confirmBeforeRestore,
   }) async {
     state = state.copyWith(
       isLoading: true,
@@ -679,16 +756,60 @@ class CloudBackupOperationNotifier
           mediaSelection?.path == null ? null : File(mediaSelection!.path!);
 
       state = state.copyWith(
-        currentOperation: selectedMediaFile == null
-            ? 'Reading data backup...'
-            : 'Reading data and restoring media...',
+        currentOperation: 'Decrypting data backup...',
         progress: 0.3,
       );
 
-      final backupData = await _service.importFromFile(
+      var backupData = await _service.importFromFile(
         file,
         mediaFile: selectedMediaFile,
+        decryptionPassphrase: decryptionPassphrase,
+        restoreMedia: false,
       );
+
+      if (confirmBeforeRestore != null) {
+        final approved = await confirmBeforeRestore(backupData);
+        if (!approved) {
+          state = const CloudBackupOperationState(
+            isLoading: false,
+            status: CloudBackupStatus.idle,
+          );
+          return null;
+        }
+      }
+
+      backupData = await _service.restoreTextStateSafely(
+        backupData,
+        mode: _toImportMode(mode),
+      );
+
+      final mediaMeta = backupData['media'];
+      final mediaName =
+          mediaMeta is Map ? mediaMeta['fileName'] as String? : null;
+      if (mediaName != null && mediaName.endsWith('.ntm')) {
+        final resolvedMediaFile = selectedMediaFile ??
+            File('${file.parent.path}${Platform.pathSeparator}$mediaName');
+        if (await resolvedMediaFile.exists()) {
+          state = state.copyWith(
+            currentOperation: 'Restoring media...',
+            progress: 0.5,
+          );
+          final outcome = await _service.restoreMediaFile(
+            backupPackage: backupData,
+            mediaFile: resolvedMediaFile,
+            decryptionPassphrase: decryptionPassphrase,
+          );
+          backupData = outcome.backupPackage;
+          backupData['_mediaRestoredFiles'] = outcome.restoredFiles;
+          backupData['_mediaSkippedFiles'] = outcome.skippedFiles;
+          if (outcome.warning != null) {
+            backupData['_mediaRestoreWarning'] = outcome.warning;
+          }
+        } else {
+          backupData['_mediaRestoreWarning'] =
+              'Optional media backup was not found.';
+        }
+      }
 
       state = state.copyWith(
         currentOperation: 'Restoring data...',
@@ -719,8 +840,10 @@ class CloudBackupOperationNotifier
 
       return mergeResult;
     } catch (e, stackTrace) {
-      debugPrint('[CloudBackup] importFromFile error: $e');
-      debugPrint('[CloudBackup] Stack trace: $stackTrace');
+      if (kDebugMode) {
+        debugPrint('[CloudBackup] importFromFile error: $e');
+        debugPrint('[CloudBackup] Stack trace: $stackTrace');
+      }
       state = state.copyWith(
         isLoading: false,
         currentOperation: null,
@@ -786,10 +909,11 @@ class CloudBackupOperationNotifier
     _ref.invalidate(googleDriveBackupsProvider);
   }
 
-  /// Upload backup to Google Drive
+  /// Upload encrypted backup to Google Drive
   Future<GoogleDriveBackupInfo?> uploadToGoogleDrive(
-    Future<Map<String, dynamic>> Function() loadData,
-  ) async {
+    Future<Map<String, dynamic>> Function() loadData, {
+    required String encryptionPassphrase,
+  }) async {
     state = const CloudBackupOperationState(
       isLoading: true,
       stage: CloudBackupOperationStage.preparingData,
@@ -797,13 +921,16 @@ class CloudBackupOperationNotifier
       status: CloudBackupStatus.uploading,
     );
 
+    CloudBackupArtifacts? artifacts;
     try {
       final data = await loadData();
       final settings = _ref.read(cloudBackupSettingsProvider);
-      final artifacts = await _service.createCloudBackupArtifacts(
+      artifacts = await _service.createCloudBackupArtifacts(
         data: data,
         provider: CloudProvider.googleDrive,
         options: settings.backupOptions,
+        encryptionPassphrase: encryptionPassphrase,
+        requireEncryption: true,
         onProgress: _handleArtifactProgress,
       );
       state = state.copyWith(
@@ -851,8 +978,10 @@ class CloudBackupOperationNotifier
 
       return backup;
     } catch (e, stackTrace) {
-      debugPrint('[CloudBackup] uploadToGoogleDrive error: $e');
-      debugPrint('[CloudBackup] Stack trace: $stackTrace');
+      if (kDebugMode) {
+        debugPrint('[CloudBackup] uploadToGoogleDrive error: $e');
+        debugPrint('[CloudBackup] Stack trace: $stackTrace');
+      }
       state = state.copyWith(
         isLoading: false,
         currentOperation: null,
@@ -864,6 +993,10 @@ class CloudBackupOperationNotifier
         status: CloudBackupStatus.error,
       );
       return null;
+    } finally {
+      if (artifacts != null) {
+        await _service.cleanupArtifacts(artifacts);
+      }
     }
   }
 
@@ -898,13 +1031,20 @@ class CloudBackupOperationNotifier
     }
   }
 
-  /// Download and restore from Google Drive
+  /// Download and restore encrypted backup from Google Drive.
+  ///
+  /// When [confirmBeforeRestore] is provided, it runs after decryption and
+  /// before any local preferences, text files, media files, or database rows
+  /// are modified (S2).
   Future<MergeResult?> downloadFromGoogleDrive({
     required String fileId,
     required RestoreMode mode,
     required Map<String, dynamic> localData,
+    required String decryptionPassphrase,
     required Future<void> Function(Map<String, dynamic> data, RestoreMode mode)
         restoreCallback,
+    Future<bool> Function(Map<String, dynamic> backupData)?
+        confirmBeforeRestore,
   }) async {
     state = const CloudBackupOperationState(
       isLoading: true,
@@ -914,18 +1054,37 @@ class CloudBackupOperationNotifier
     );
 
     try {
-      // Download backup
-      var backupData = await _googleDriveService.downloadBackup(
+      // Download and decrypt backup without mutating local state yet (S2).
+      final rawPackage = await _googleDriveService.downloadBackup(
         fileId: fileId,
         onProgress: (progress) {
           state = state.copyWith(progress: progress * 0.5);
         },
       );
 
-      if (backupData == null) {
+      if (rawPackage == null) {
         throw Exception('Failed to download backup');
       }
-      backupData = await _service.restoreTextStateSafely(backupData);
+      var backupData = await _service.decryptBackupPackageIfNeeded(
+        rawPackage,
+        passphrase: decryptionPassphrase,
+      );
+
+      if (confirmBeforeRestore != null) {
+        final approved = await confirmBeforeRestore(backupData);
+        if (!approved) {
+          state = const CloudBackupOperationState(
+            isLoading: false,
+            status: CloudBackupStatus.idle,
+          );
+          return null;
+        }
+      }
+
+      backupData = await _service.restoreTextStateSafely(
+        backupData,
+        mode: _toImportMode(mode),
+      );
 
       final media = backupData['media'];
       if (media is Map && media['fileName'] is String) {
@@ -950,6 +1109,7 @@ class CloudBackupOperationNotifier
           final outcome = await _service.restoreMediaBytesSafely(
             backupPackage: backupData,
             bytes: mediaBytes,
+            decryptionPassphrase: decryptionPassphrase,
             onProgress: (processed, total) {
               final fraction = total == 0 ? 1.0 : processed / total;
               state = state.copyWith(
@@ -1003,8 +1163,10 @@ class CloudBackupOperationNotifier
 
       return mergeResult;
     } catch (e, stackTrace) {
-      debugPrint('[CloudBackup] downloadFromGoogleDrive error: $e');
-      debugPrint('[CloudBackup] Stack trace: $stackTrace');
+      if (kDebugMode) {
+        debugPrint('[CloudBackup] downloadFromGoogleDrive error: $e');
+        debugPrint('[CloudBackup] Stack trace: $stackTrace');
+      }
       state = state.copyWith(
         isLoading: false,
         currentOperation: null,
@@ -1053,6 +1215,17 @@ class CloudBackupOperationNotifier
       );
       return false;
     }
+  }
+}
+
+ImportMode _toImportMode(RestoreMode mode) {
+  switch (mode) {
+    case RestoreMode.replace:
+      return ImportMode.replace;
+    case RestoreMode.merge:
+      return ImportMode.merge;
+    case RestoreMode.addNewOnly:
+      return ImportMode.addNewOnly;
   }
 }
 

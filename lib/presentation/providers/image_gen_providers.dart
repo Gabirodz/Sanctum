@@ -1,6 +1,8 @@
-import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/vault_secret_settings_store.dart';
+import 'package:native_tavern/core/services/initialization_service.dart';
+import 'package:native_tavern/data/database/database.dart';
 import 'package:native_tavern/domain/services/image_generation_service.dart';
 import 'package:native_tavern/presentation/providers/ai_data_sharing_consent_providers.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -19,24 +21,49 @@ final imageGenServiceProvider = Provider<ImageGenerationService>((ref) {
 /// Provider for image generation settings
 final imageGenSettingsProvider =
     StateNotifierProvider<ImageGenSettingsNotifier, ImageGenSettings>((ref) {
-  return ImageGenSettingsNotifier(ref.watch(imageGenServiceProvider));
+  AppDatabase? db;
+  try {
+    db = ref.watch(databaseProvider);
+  } on UnimplementedError {
+    db = null;
+  }
+  return ImageGenSettingsNotifier(ref.watch(imageGenServiceProvider), db: db);
 });
 
-/// Notifier for image generation settings
+/// Notifier for image generation settings (stores API keys in encrypted vault DB, R10)
 class ImageGenSettingsNotifier extends StateNotifier<ImageGenSettings> {
   static const _prefsKey = 'image_gen_settings';
+  static const _secretFields = <String>{'apiKey', 'apiKeys'};
   final ImageGenerationService _service;
+  final AppDatabase? _db;
+  final SharedPreferences? _prefs;
+  late final Future<void> ready;
+  Future<void> _pendingWrite = Future<void>.value();
 
-  ImageGenSettingsNotifier(this._service) : super(const ImageGenSettings()) {
-    _loadSettings();
+  ImageGenSettingsNotifier(
+    this._service, {
+    AppDatabase? db,
+    SharedPreferences? prefs,
+  })  : _db = db,
+        _prefs = prefs,
+        super(const ImageGenSettings()) {
+    ready = _loadSettings();
+  }
+
+  Future<void> flushPersistence() async {
+    await ready;
+    await _pendingWrite;
   }
 
   Future<void> _loadSettings() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final jsonStr = prefs.getString(_prefsKey);
-      if (jsonStr != null) {
-        final json = jsonDecode(jsonStr) as Map<String, dynamic>;
+      final json = await VaultSecretSettingsStore.loadAndMigrate(
+        storageKey: _prefsKey,
+        secretFields: _secretFields,
+        db: _db,
+        prefs: _prefs,
+      );
+      if (json != null) {
         state = ImageGenSettings.fromJson(json);
         _service.updateSettings(state);
       }
@@ -45,15 +72,23 @@ class ImageGenSettingsNotifier extends StateNotifier<ImageGenSettings> {
     }
   }
 
-  Future<void> _saveSettings() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final jsonStr = jsonEncode(state.toJson());
-      await prefs.setString(_prefsKey, jsonStr);
-      _service.updateSettings(state);
-    } catch (e) {
-      // Ignore save errors
-    }
+  Future<void> _saveSettings() {
+    _service.updateSettings(state);
+    final snapshot = state.toJson();
+    _pendingWrite = _pendingWrite.then((_) async {
+      try {
+        await VaultSecretSettingsStore.save(
+          storageKey: _prefsKey,
+          json: snapshot,
+          secretFields: _secretFields,
+          db: _db,
+          prefs: _prefs,
+        );
+      } catch (e) {
+        // Ignore save errors
+      }
+    });
+    return _pendingWrite;
   }
 
   void setEnabled(bool enabled) {

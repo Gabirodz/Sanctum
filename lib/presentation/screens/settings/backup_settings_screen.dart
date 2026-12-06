@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
+import 'package:native_tavern/core/security/bounded_zip.dart';
 import 'package:native_tavern/core/security/vault_key_derivation.dart';
 import 'package:native_tavern/core/services/initialization_service.dart';
 import 'package:native_tavern/domain/services/backup_service.dart';
@@ -1111,6 +1112,74 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
     }
   }
 
+  Future<bool> _confirmRestoreSecurityPreview(
+    BuildContext context,
+    DatabaseBackupService dbBackupService,
+    Map<String, dynamic> backupData,
+  ) async {
+    final preview = await dbBackupService.previewImportSecurityDiff(
+      backupData,
+      allowEndpointImport: false,
+    );
+    if (!preview.hasSecurityNotices || !context.mounted) return true;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.shield_outlined, color: AppTheme.accentColor),
+            SizedBox(width: 8),
+            Expanded(child: Text('Restore Security Summary')),
+          ],
+        ),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'To protect your device and Venice E2EE settings, the following '
+                'items in this backup will be kept at local/safe values or skipped:',
+                style: TextStyle(fontSize: 13),
+              ),
+              const SizedBox(height: 12),
+              ...preview.summaryLines.map(
+                (line) => Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('• ', style: TextStyle(fontWeight: FontWeight.bold)),
+                      Expanded(
+                        child: Text(
+                          line,
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: Text(AppLocalizations.of(dialogContext).cancel),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Continue Restore'),
+          ),
+        ],
+      ),
+    );
+    return confirmed ?? false;
+  }
+
   Future<void> _importEncryptedLocalBackup(
     BuildContext context,
     WidgetRef ref,
@@ -1125,12 +1194,28 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
 
     final selected = picked.files.single;
     final String? content;
-    if (selected.path != null) {
-      content = await File(selected.path!).readAsString();
-    } else if (selected.bytes != null) {
-      content = utf8.decode(selected.bytes!);
-    } else {
-      content = null;
+    try {
+      if (selected.path != null) {
+        final rawBytes = await BoundedZipReader.readFileWithCap(
+          File(selected.path!),
+          maxBytes: EncryptedBackupCrypto.maxJsonEnvelopeBytes,
+          label: 'encrypted backup',
+        );
+        content = utf8.decode(rawBytes);
+      } else if (selected.bytes != null) {
+        if (selected.bytes!.length >
+            EncryptedBackupCrypto.maxJsonEnvelopeBytes) {
+          throw const FormatException('Backup file exceeds maximum size.');
+        }
+        content = utf8.decode(selected.bytes!);
+      } else {
+        content = null;
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _encryptedOperationError = e.toString());
+      }
+      return;
     }
 
     if (content == null || !mounted) return;
@@ -1162,9 +1247,19 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
           try {
             final db = ref.read(databaseProvider);
             final dbBackupService = DatabaseBackupService(db);
-            final result = await dbBackupService.importEncryptedBackup(
-              encryptedEnvelope: content!,
-              passphrase: passphrase,
+            final decryptedData = await EncryptedBackupCrypto.decryptJsonPayload(
+              content!,
+              passphrase,
+            );
+            if (!context.mounted) return;
+            final approved = await _confirmRestoreSecurityPreview(
+              context,
+              dbBackupService,
+              decryptedData,
+            );
+            if (!approved) return;
+            final result = await dbBackupService.importData(
+              data: decryptedData,
               mode: _convertToImportMode(mode),
             );
             if (mounted) {
@@ -1267,6 +1362,7 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
       builder: (dialogContext) => _RestoreDialog(
         backupName: backup.name,
         defaultMode: settings.defaultRestoreMode,
+        requirePassphrase: true,
         onRestore: (mode, passphrase) async {
           Navigator.pop(dialogContext);
 
@@ -1280,15 +1376,33 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
             final db = ref.read(databaseProvider);
             final dbBackupService = DatabaseBackupService(db);
             final cloudService = ref.read(cloudBackupServiceProvider);
-            final backupData = await cloudService.downloadFromICloud(
+            final importMode = _convertToImportMode(mode);
+            var backupData = await cloudService.downloadFromICloud(
               backup: backup,
-              decryptionPassphrase: passphrase.isEmpty ? null : passphrase,
+              decryptionPassphrase: passphrase,
+              restoreMedia: false,
+            );
+            if (!context.mounted) return;
+            final approved = await _confirmRestoreSecurityPreview(
+              context,
+              dbBackupService,
+              backupData,
+            );
+            if (!approved) return;
+            backupData = await cloudService.restoreTextStateSafely(
+              backupData,
+              mode: importMode,
+            );
+            backupData = await cloudService.restoreICloudMediaIfPresent(
+              backup: backup,
+              backupPackage: backupData,
+              decryptionPassphrase: passphrase,
             );
             final actualData =
                 backupData['data'] as Map<String, dynamic>? ?? backupData;
             final result = await dbBackupService.importData(
               data: actualData,
-              mode: _convertToImportMode(mode),
+              mode: importMode,
             );
 
             if (mounted) {
@@ -1441,6 +1555,7 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
       builder: (dialogContext) => _RestoreDialog(
         backupName: backup.name,
         defaultMode: settings.defaultRestoreMode,
+        requirePassphrase: true,
         onRestore: (mode, passphrase) async {
           Navigator.pop(dialogContext);
 
@@ -1465,9 +1580,20 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
             }
             var backupData = await cloudService.decryptBackupPackageIfNeeded(
               rawPackage,
-              passphrase: passphrase.isEmpty ? null : passphrase,
+              passphrase: passphrase,
             );
-            backupData = await cloudService.restoreTextStateSafely(backupData);
+            if (!context.mounted) return;
+            final approved = await _confirmRestoreSecurityPreview(
+              context,
+              dbBackupService,
+              backupData,
+            );
+            if (!approved) return;
+            final importMode = _convertToImportMode(mode);
+            backupData = await cloudService.restoreTextStateSafely(
+              backupData,
+              mode: importMode,
+            );
 
             final media = backupData['media'];
             if (media is Map && media['fileName'] is String) {
@@ -1480,6 +1606,7 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
                 final outcome = await cloudService.restoreMediaBytesSafely(
                   backupPackage: backupData,
                   bytes: mediaBytes,
+                  decryptionPassphrase: passphrase,
                 );
                 backupData = outcome.backupPackage;
               }
@@ -1489,7 +1616,7 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
                 backupData['data'] as Map<String, dynamic>? ?? backupData;
             final result = await dbBackupService.importData(
               data: actualData,
-              mode: _convertToImportMode(mode),
+              mode: importMode,
             );
 
             if (mounted) {
@@ -1876,7 +2003,7 @@ class _RestoreDialog extends ConsumerStatefulWidget {
   const _RestoreDialog({
     required this.backupName,
     required this.defaultMode,
-    this.requirePassphrase = false,
+    this.requirePassphrase = true,
     required this.onRestore,
   });
 
@@ -1923,9 +2050,7 @@ class _RestoreDialogState extends ConsumerState<_RestoreDialog> {
               onChanged: (_) => setState(() {}),
               decoration: InputDecoration(
                 labelText: 'Backup Passphrase',
-                helperText: widget.requirePassphrase
-                    ? 'Required to decrypt this backup'
-                    : 'Required for encrypted backups (leave blank for legacy)',
+                helperText: 'Required to decrypt this backup (plaintext backups are rejected)',
                 prefixIcon: const Icon(Icons.lock_open_rounded),
                 suffixIcon: IconButton(
                   icon: Icon(
@@ -1953,6 +2078,37 @@ class _RestoreDialogState extends ConsumerState<_RestoreDialog> {
                   },
                 )),
             const SizedBox(height: 16),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.blueGrey.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: AppTheme.accentColor.withValues(alpha: 0.45),
+                ),
+              ),
+              child: const Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(
+                    Icons.shield_outlined,
+                    color: AppTheme.accentColor,
+                    size: 18,
+                  ),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Protected on restore: API keys, custom endpoints, active '
+                      'provider & Venice E2EE protections, TOFU pins, consent '
+                      'choices, remote image blocking, and prompt/MCP rules are '
+                      'preserved locally.',
+                      style: TextStyle(fontSize: 11),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
             Container(
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(

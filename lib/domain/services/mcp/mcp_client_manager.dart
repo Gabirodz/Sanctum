@@ -1,10 +1,13 @@
 import 'dart:async';
 
+import 'package:native_tavern/core/security/endpoint_security_policy.dart';
 import 'package:native_tavern/domain/models/built_in_tool.dart';
 import 'package:native_tavern/domain/models/mcp.dart';
 import 'package:native_tavern/domain/models/tool_calling.dart';
 import 'package:native_tavern/domain/repositories/mcp_repository.dart';
+import 'package:native_tavern/domain/services/ai_data_sharing_consent_service.dart';
 import 'package:native_tavern/domain/services/capability_registry.dart';
+import 'package:native_tavern/domain/services/external_call_audit_service.dart';
 import 'package:native_tavern/domain/services/mcp/mcp_protocol_client.dart';
 import 'package:native_tavern/domain/services/tool_calling/tool_execution_audit_service.dart';
 
@@ -12,28 +15,66 @@ typedef McpApprovalHandler = Future<McpApprovalDecision> Function(
   ToolExecutionPreview preview,
 );
 
+final class _FailClosedMcpConsentRepository
+    implements AiDataSharingConsentRepository {
+  const _FailClosedMcpConsentRepository();
+
+  @override
+  AiDataSharingConsent get current => const AiDataSharingConsent(
+        choice: AiDataSharingChoice.undecided,
+        disclosureVersion: AiDataSharingConsent.currentDisclosureVersion,
+      );
+
+  @override
+  Future<void> setChoice(AiDataSharingChoice choice) async {}
+}
+
 final class McpClientManager {
   McpClientManager({
     required McpSettingsRepository settingsRepository,
     required McpCredentialRepository credentialRepository,
     required McpActivityRepository activityRepository,
     required ToolExecutionAuditRepository toolAuditRepository,
-    McpProtocolClientFactory protocolClientFactory =
-        const McpDartProtocolClientFactory(),
+    ExternalCallAuditRepository externalCallAuditRepository =
+        const NoopExternalCallAuditRepository(),
+    AiDataSharingConsentRepository consentRepository =
+        const _FailClosedMcpConsentRepository(),
+    Set<String>? allowedLanHttpHosts,
+    McpProtocolClientFactory? protocolClientFactory,
     DateTime Function()? clock,
+    int maxToolResultBytes = maxMcpToolResultBytes,
+    int maxToolResultDepth = maxMcpToolResultDepth,
   })  : _settingsRepository = settingsRepository,
         _credentialRepository = credentialRepository,
         _activityRepository = activityRepository,
         _toolAuditRepository = toolAuditRepository,
-        _protocolClientFactory = protocolClientFactory,
-        _clock = clock ?? DateTime.now;
+        _externalCallAuditRepository = externalCallAuditRepository,
+        _consentRepository = consentRepository,
+        _allowedLanHttpHosts = allowedLanHttpHosts,
+        _protocolClientFactory = protocolClientFactory ??
+            McpDartProtocolClientFactory(
+              auditRepository: externalCallAuditRepository,
+              consentRepository: consentRepository,
+              allowedLanHttpHosts: allowedLanHttpHosts,
+              clock: clock,
+              maxToolResultBytes: maxToolResultBytes,
+              maxToolResultDepth: maxToolResultDepth,
+            ),
+        _clock = clock ?? DateTime.now,
+        _maxToolResultBytes = maxToolResultBytes,
+        _maxToolResultDepth = maxToolResultDepth;
 
   final McpSettingsRepository _settingsRepository;
   final McpCredentialRepository _credentialRepository;
   final McpActivityRepository _activityRepository;
   final ToolExecutionAuditRepository _toolAuditRepository;
+  final ExternalCallAuditRepository _externalCallAuditRepository;
+  final AiDataSharingConsentRepository _consentRepository;
+  final Set<String>? _allowedLanHttpHosts;
   final McpProtocolClientFactory _protocolClientFactory;
   final DateTime Function() _clock;
+  final int _maxToolResultBytes;
+  final int _maxToolResultDepth;
   final StreamController<void> _changes = StreamController.broadcast();
   final Map<String, McpProtocolSession> _sessions = {};
   final Map<String, ToolCancellationController> _operations = {};
@@ -119,15 +160,45 @@ final class McpClientManager {
     'iri-reference',
   };
 
-  /// Returns `false` when [tool] accepts free-form URLs, filesystem paths, or
-  /// shell commands (based on its name or input schema). High-risk tools must
-  /// never be persistently auto-approved and must always prompt per call with
-  /// full arguments displayed.
+  /// Returns `true` only when [tool] satisfies the strict S22 persistent
+  /// always-allow policy: explicitly annotated read-only, non-destructive,
+  /// closed-world (`openWorldHint == false`), and free of high-risk URL,
+  /// filesystem path, or command/shell identifiers or schema formats.
+  ///
+  /// Unannotated tools default to `externalSideEffect`, `destructiveHint: true`,
+  /// `openWorldHint: true` and are therefore denied persistent always-allow by
+  /// default.
   bool canAlwaysAllowTool(McpToolDescriptor tool) =>
       isAlwaysAllowPermitted(tool);
 
+  /// Looks up a discovered tool on [serverId] and checks whether it is eligible
+  /// for persistent always-allow. Undiscovered tools default-deny (`false`).
+  bool canAlwaysAllowToolById(String serverId, String toolName) {
+    final tool = _discoveredTool(serverId, toolName);
+    if (tool == null) return false;
+    return canAlwaysAllowTool(tool);
+  }
+
+  /// Exposes identifier risk check for UI approval prompts (S22).
+  static bool isHighRiskIdentifier(String identifier) =>
+      _hasHighRiskIdentifier(identifier);
+
+  /// Returns `true` if any top-level parameter name looks high-risk (URL, path,
+  /// shell command).
+  static bool hasHighRiskArgumentName(Map<String, dynamic> arguments) {
+    for (final key in arguments.keys) {
+      if (_hasHighRiskIdentifier(key)) return true;
+    }
+    return false;
+  }
+
   /// Static variant of [canAlwaysAllowTool].
   static bool isAlwaysAllowPermitted(McpToolDescriptor tool) {
+    if (tool.accessLevel != ToolAccessLevel.readOnly ||
+        tool.destructiveHint ||
+        tool.openWorldHint) {
+      return false;
+    }
     if (_hasHighRiskIdentifier(tool.name)) {
       return false;
     }
@@ -255,11 +326,7 @@ final class McpClientManager {
       if (permission.key == scopeKey) {
         if (permission.permission == McpToolPermission.alwaysAllow) {
           final tool = _discoveredTool(serverId, toolName);
-          if (tool != null) {
-            if (!canAlwaysAllowTool(tool)) {
-              return McpToolPermission.askEveryTime;
-            }
-          } else if (_hasHighRiskIdentifier(toolName)) {
+          if (tool == null || !canAlwaysAllowTool(tool)) {
             return McpToolPermission.askEveryTime;
           }
         }
@@ -308,9 +375,10 @@ final class McpClientManager {
     await initialize();
     final existing =
         _settings.servers.where((server) => server.id == config.id).firstOrNull;
-    if (existing != null &&
+    final endpointOrTransportChanged = existing != null &&
         (existing.endpoint != config.endpoint ||
-            existing.transport != config.transport)) {
+            existing.transport != config.transport);
+    if (endpointOrTransportChanged) {
       await disconnect(config.id);
     }
     final servers = [..._settings.servers];
@@ -321,12 +389,27 @@ final class McpClientManager {
       servers[index] = config;
     }
     servers.sort((left, right) => left.name.compareTo(right.name));
+    // S22: Changing a server's endpoint or transport invalidates all stored
+    // per-tool permissions/grants for that server so grants cannot carry over
+    // to a different host or service.
+    final permissions = endpointOrTransportChanged
+        ? _settings.permissions
+            .where((permission) => permission.serverId != config.id)
+            .toList()
+        : _settings.permissions;
     _settings = McpStoredSettings(
       enabled: _settings.enabled,
       servers: servers,
-      permissions: _settings.permissions,
+      permissions: permissions,
     );
+    final trimmedToken = bearerToken?.trim();
     if (clearCredential) {
+      await _credentialRepository.deleteToken(config.id);
+    } else if (trimmedToken != null && trimmedToken.isNotEmpty) {
+      await _credentialRepository.writeToken(config.id, bearerToken!);
+    } else if (endpointOrTransportChanged) {
+      // S22: Never carry an existing bearer token over to a different endpoint
+      // or transport; delete it unless a fresh non-empty token was provided.
       await _credentialRepository.deleteToken(config.id);
     } else if (bearerToken != null) {
       await _credentialRepository.writeToken(config.id, bearerToken);
@@ -337,14 +420,23 @@ final class McpClientManager {
       config: config,
       status: !_settings.enabled || !config.enabled
           ? McpConnectionStatus.disabled
-          : current?.status ?? McpConnectionStatus.disconnected,
+          : endpointOrTransportChanged
+              ? McpConnectionStatus.disconnected
+              : current?.status ?? McpConnectionStatus.disconnected,
+      clearTools: endpointOrTransportChanged,
+      clearConnectedAt: endpointOrTransportChanged,
       clearError: true,
     );
     await _save();
     await _record(
       config.id,
       McpActivityKind.configured,
-      existing == null ? 'Server added.' : 'Server configuration updated.',
+      existing == null
+          ? 'Server added.'
+          : endpointOrTransportChanged
+              ? 'Server endpoint/transport changed; cleared previous tool grants'
+                  '${trimmedToken != null && trimmedToken.isNotEmpty ? '.' : ' and stored bearer token.'}'
+              : 'Server configuration updated.',
     );
     if (!config.enabled) await disconnect(config.id);
     _notify();
@@ -403,7 +495,12 @@ final class McpClientManager {
       clearConnectedAt: true,
     );
     _notify();
+    final connectStarted = Stopwatch()..start();
     try {
+      // S12: Enforce endpoint HTTPS/LAN policy and remote AI consent before
+      // establishing any MCP connection (covers both real and injected factories).
+      _enforceEndpointAndConsent(config.endpoint);
+
       final token = await _credentialRepository.readToken(serverId);
       final session = await _protocolClientFactory.connect(
         config: config,
@@ -419,6 +516,14 @@ final class McpClientManager {
         timeout: config.requestTimeout,
       );
       operation.token.throwIfCancelled();
+      if (_protocolClientFactory is! McpDartProtocolClientFactory) {
+        _recordExternalCall(
+          endpoint: config.endpoint,
+          dataTypes: const {ExternalDataType.metadata},
+          outcome: ExternalCallOutcome.succeeded,
+          durationMilliseconds: connectStarted.elapsedMilliseconds,
+        );
+      }
       _snapshots[serverId] = _snapshotFor(config).copyWith(
         status: McpConnectionStatus.connected,
         tools: tools,
@@ -436,6 +541,18 @@ final class McpClientManager {
     } catch (error) {
       await _sessions.remove(serverId)?.close();
       final mapped = _mapError(error);
+      if (_protocolClientFactory is! McpDartProtocolClientFactory &&
+          error is! CleartextHttpBlockedException &&
+          error is! AiDataSharingConsentRequiredException) {
+        _recordExternalCall(
+          endpoint: config.endpoint,
+          dataTypes: const {ExternalDataType.metadata},
+          outcome: mapped.code == 'cancelled'
+              ? ExternalCallOutcome.cancelled
+              : ExternalCallOutcome.failed,
+          durationMilliseconds: connectStarted.elapsedMilliseconds,
+        );
+      }
       _snapshots[serverId] = _snapshotFor(config).copyWith(
         status: mapped.code == 'cancelled'
             ? McpConnectionStatus.disconnected
@@ -570,14 +687,13 @@ final class McpClientManager {
     _server(serverId);
     if (permission == McpToolPermission.alwaysAllow) {
       final tool = _discoveredTool(serverId, toolName);
-      final allowed = tool != null
-          ? canAlwaysAllowTool(tool)
-          : !_hasHighRiskIdentifier(toolName);
+      final allowed = tool != null && canAlwaysAllowTool(tool);
       if (!allowed) {
         throw const McpException(
           'always_allow_not_permitted',
-          'Persistent "Always Allow" is not permitted for tools that accept '
-              'URLs, filesystem paths, or shell commands.',
+          'Persistent "Always Allow" is only permitted for explicitly '
+              'read-only, non-destructive, closed-world tools without '
+              'URL, filesystem path, or command parameters.',
         );
       }
     }
@@ -733,14 +849,34 @@ final class McpClientManager {
 
     try {
       invocationContext.cancellationToken.throwIfCancelled();
-      final output = await _sessions[serverId]!.callTool(
+      final rawOutput = await _sessions[serverId]!.callTool(
         name: tool.name,
         arguments: call.arguments,
         cancellationToken: invocationContext.cancellationToken,
         timeout: snapshot.config.requestTimeout,
       );
+      // S22: Enforce hard MCP tool result byte size & JSON depth limits
+      // across both real protocol sessions and custom/test sessions.
+      final output = validateMcpToolResultPayload(
+        rawOutput,
+        maxBytes: _maxToolResultBytes,
+        maxDepth: _maxToolResultDepth,
+      );
       final isError = output['isError'] == true;
-      return _finishTool(
+      if (_protocolClientFactory is! McpDartProtocolClientFactory) {
+        _recordExternalCall(
+          endpoint: snapshot.config.endpoint,
+          dataTypes: const {
+            ExternalDataType.metadata,
+            ExternalDataType.toolArguments,
+          },
+          outcome: isError
+              ? ExternalCallOutcome.failed
+              : ExternalCallOutcome.succeeded,
+          durationMilliseconds: started.elapsedMilliseconds,
+        );
+      }
+      return await _finishTool(
         call: call,
         tool: tool,
         serverId: serverId,
@@ -757,6 +893,19 @@ final class McpClientManager {
       final mapped = _mapError(error);
       final cancelled = mapped.code == 'cancelled' ||
           invocationContext.cancellationToken.isCancelled;
+      if (_protocolClientFactory is! McpDartProtocolClientFactory) {
+        _recordExternalCall(
+          endpoint: snapshot.config.endpoint,
+          dataTypes: const {
+            ExternalDataType.metadata,
+            ExternalDataType.toolArguments,
+          },
+          outcome: cancelled
+              ? ExternalCallOutcome.cancelled
+              : ExternalCallOutcome.failed,
+          durationMilliseconds: started.elapsedMilliseconds,
+        );
+      }
       return _finishTool(
         call: call,
         tool: tool,
@@ -887,6 +1036,58 @@ final class McpClientManager {
     if (!_closed) _changes.add(null);
   }
 
+  void _enforceEndpointAndConsent(Uri endpoint) {
+    final validation = EndpointSecurityPolicy.validateApiEndpoint(
+      endpoint,
+      allowedLanHttpHosts: _allowedLanHttpHosts,
+    );
+    if (!validation.allowed) {
+      _recordExternalCall(
+        endpoint: endpoint,
+        dataTypes: const {ExternalDataType.metadata},
+        outcome: ExternalCallOutcome.cancelled,
+      );
+      throw CleartextHttpBlockedException(
+        uri: endpoint,
+        decision: validation.decision,
+        message: validation.errorMessage ??
+            'MCP endpoint "${endpoint.host}" is blocked by endpoint security policy.',
+      );
+    }
+
+    if (!isLocalMcpEndpoint(endpoint) &&
+        !_consentRepository.current.allowsRemoteAi) {
+      _recordExternalCall(
+        endpoint: endpoint,
+        dataTypes: const {ExternalDataType.metadata},
+        outcome: ExternalCallOutcome.cancelled,
+      );
+      throw const AiDataSharingConsentRequiredException();
+    }
+  }
+
+  void _recordExternalCall({
+    required Uri endpoint,
+    required Set<ExternalDataType> dataTypes,
+    required ExternalCallOutcome outcome,
+    int? statusCode,
+    int durationMilliseconds = 0,
+  }) {
+    final record = ExternalCallAuditRecord.forRequest(
+      requestUri: endpoint,
+      capabilityId: 'mcp',
+      dataTypes: dataTypes,
+      outcome: outcome,
+      costAttribution: isLocalMcpEndpoint(endpoint)
+          ? ExternalCostAttribution.noExternalCharge
+          : ExternalCostAttribution.userServiceAccount,
+      statusCode: statusCode,
+      durationMilliseconds: durationMilliseconds,
+      timestamp: _clock().toUtc(),
+    );
+    unawaited(_externalCallAuditRepository.record(record).catchError((_) {}));
+  }
+
   void _requireOpen() {
     if (_closed) {
       throw const McpException('manager_closed', 'MCP manager is closed.');
@@ -909,8 +1110,17 @@ extension<T> on Iterable<T> {
 
 McpException _mapError(Object error) {
   if (error is McpException) return error;
+  if (error is CleartextHttpBlockedException) {
+    return McpException('insecure_endpoint', error.message);
+  }
+  if (error is AiDataSharingConsentRequiredException) {
+    return McpException('consent_required', error.toString());
+  }
   if (error is ToolProtocolException && error.code == 'cancelled') {
     return const McpException('cancelled', 'Operation cancelled.');
+  }
+  if (error is ToolProtocolException && error.code == 'json_depth_exceeded') {
+    return McpException('result_too_deep', error.message);
   }
   if (error is TimeoutException) {
     return const McpException('timeout', 'The MCP operation timed out.');

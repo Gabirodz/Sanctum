@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/venice_egress_guard.dart';
 import 'package:native_tavern/domain/services/tts_service.dart';
+import 'package:native_tavern/presentation/providers/settings_providers.dart';
 import 'package:native_tavern/presentation/providers/tts_providers.dart';
 import 'package:native_tavern/presentation/theme/app_theme.dart';
 import 'package:native_tavern/l10n/generated/app_localizations.dart';
@@ -12,9 +14,12 @@ class TTSSettingsScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final settings = ref.watch(ttsSettingsProvider);
+    final llmConfig = ref.watch(llmConfigProvider);
     final isSpeaking = ref.watch(ttsSpeakingProvider);
     final voicesAsync = ref.watch(availableVoicesProvider);
     final l10n = AppLocalizations.of(context);
+    final showVeniceEgressWarning =
+        isVeniceE2eeActive(llmConfig) && settings.provider != TTSProvider.system;
 
     return Scaffold(
       appBar: AppBar(
@@ -37,6 +42,12 @@ class TTSSettingsScreen extends ConsumerWidget {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          if (showVeniceEgressWarning)
+            buildVeniceEgressWarningBanner(
+              featureName:
+                  'Remote Text-to-Speech (${settings.provider.displayName})',
+              destinationLabel: _remoteEndpointSummary(settings),
+            ),
           // Enable/Disable toggle
           _buildSection(
             context,
@@ -409,35 +420,56 @@ class TTSSettingsScreen extends ConsumerWidget {
     TTSSettings settings,
   ) async {
     final controller = TextEditingController(text: settings.apiEndpoint);
+    String? validationError;
     await showDialog<void>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text(
-          '${settings.provider.displayName} ${AppLocalizations.of(context).apiEndpoint}',
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: Text(
+            '${settings.provider.displayName} ${AppLocalizations.of(dialogContext).apiEndpoint}',
+          ),
+          content: TextField(
+            controller: controller,
+            keyboardType: TextInputType.url,
+            decoration: InputDecoration(
+              labelText: AppLocalizations.of(dialogContext).apiEndpoint,
+              hintText: _remoteEndpointSummary(settings),
+              errorText: validationError,
+              errorMaxLines: 3,
+            ),
+            onChanged: (_) => setDialogState(() {
+              validationError = null;
+            }),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: Text(AppLocalizations.of(dialogContext).cancel),
+            ),
+            ElevatedButton(
+              onPressed: () async {
+                final result = await confirmAndValidateApiEndpoint(
+                  dialogContext,
+                  controller.text,
+                  allowEmpty: true,
+                );
+                if (!dialogContext.mounted) return;
+                if (!result.allowed) {
+                  setDialogState(() {
+                    validationError = result.errorMessage ??
+                        'Only https:// (or loopback/opted-in LAN http://) endpoints are allowed.';
+                  });
+                  return;
+                }
+                ref
+                    .read(ttsSettingsProvider.notifier)
+                    .setApiEndpoint(controller.text.trim());
+                Navigator.pop(dialogContext);
+              },
+              child: Text(AppLocalizations.of(dialogContext).save),
+            ),
+          ],
         ),
-        content: TextField(
-          controller: controller,
-          keyboardType: TextInputType.url,
-          decoration: InputDecoration(
-            labelText: AppLocalizations.of(context).apiEndpoint,
-            hintText: _remoteEndpointSummary(settings),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: Text(AppLocalizations.of(context).cancel),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              ref
-                  .read(ttsSettingsProvider.notifier)
-                  .setApiEndpoint(controller.text.trim());
-              Navigator.pop(dialogContext);
-            },
-            child: Text(AppLocalizations.of(context).save),
-          ),
-        ],
       ),
     );
     controller.dispose();

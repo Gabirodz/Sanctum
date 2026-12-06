@@ -23,8 +23,22 @@ class VaultLockScreen extends StatefulWidget {
   final VaultLockMode mode;
 
   /// When `true` in [VaultLockMode.create], warns the user that an existing
-  /// legacy unencrypted `database.sqlite` file will be deleted to start fresh.
+  /// legacy unencrypted `database.sqlite` file will be migrated into the vault.
   final bool hasLegacyUnencryptedDb;
+
+  /// When `true` in [VaultLockMode.orphanedRecovery], informs the user that
+  /// their original legacy plaintext `database.sqlite` is still intact and
+  /// offers a non-destructive "Retry Vault Setup" action (S9).
+  final bool canRetryLegacyMigration;
+
+  /// Called in [VaultLockMode.orphanedRecovery] when the user taps
+  /// "Retry Vault Setup" to migrate their intact legacy `database.sqlite`
+  /// without wiping (S9).
+  final VoidCallback? onRetryLegacyMigration;
+
+  /// Optional callback in [VaultLockMode.create] to return to orphaned recovery
+  /// options when entered via [onRetryLegacyMigration].
+  final VoidCallback? onBackToOrphanedRecovery;
 
   /// Called when the user submits a valid passphrase to create or unlock the
   /// vault. Throwing any exception displays a clean inline error message.
@@ -49,6 +63,9 @@ class VaultLockScreen extends StatefulWidget {
     super.key,
     required this.mode,
     this.hasLegacyUnencryptedDb = false,
+    this.canRetryLegacyMigration = false,
+    this.onRetryLegacyMigration,
+    this.onBackToOrphanedRecovery,
     this.onSubmit,
     this.onWipeVault,
     this.getRemainingBackoff,
@@ -323,22 +340,60 @@ class _VaultLockScreenState extends State<VaultLockScreen> {
                           const SizedBox(height: 16),
                           _buildErrorBanner(theme, colorScheme, _errorMessage!),
                         ],
-                        if (widget.onWipeVault != null) ...<Widget>[
+                        if (widget.canRetryLegacyMigration &&
+                            widget.onRetryLegacyMigration != null) ...<Widget>[
                           const SizedBox(height: 24),
                           SizedBox(
                             height: 50,
                             child: FilledButton(
-                              key: const Key('vault-wipe-button'),
-                              onPressed:
-                                  _isBusy ? null : _showWipeConfirmationDialog,
-                              style: FilledButton.styleFrom(
-                                backgroundColor: colorScheme.error,
-                                foregroundColor: colorScheme.onError,
-                              ),
-                              child: _isWiping
-                                  ? const Text('Wiping Vault...')
-                                  : const Text('Wipe & Reset Vault'),
+                              key: const Key('vault-retry-setup-button'),
+                              onPressed: _isBusy
+                                  ? null
+                                  : widget.onRetryLegacyMigration,
+                              child: const Text('Retry Vault Setup'),
                             ),
+                          ),
+                        ],
+                        if (widget.onWipeVault != null) ...<Widget>[
+                          SizedBox(
+                            height: widget.canRetryLegacyMigration &&
+                                    widget.onRetryLegacyMigration != null
+                                ? 12
+                                : 24,
+                          ),
+                          SizedBox(
+                            height: 50,
+                            child: widget.canRetryLegacyMigration &&
+                                    widget.onRetryLegacyMigration != null
+                                ? OutlinedButton(
+                                    key: const Key('vault-wipe-button'),
+                                    onPressed: _isBusy
+                                        ? null
+                                        : _showWipeConfirmationDialog,
+                                    style: OutlinedButton.styleFrom(
+                                      foregroundColor: colorScheme.error,
+                                      side: BorderSide(
+                                        color: colorScheme.error
+                                            .withValues(alpha: 0.6),
+                                      ),
+                                    ),
+                                    child: _isWiping
+                                        ? const Text('Wiping Vault...')
+                                        : const Text('Wipe & Reset Vault'),
+                                  )
+                                : FilledButton(
+                                    key: const Key('vault-wipe-button'),
+                                    onPressed: _isBusy
+                                        ? null
+                                        : _showWipeConfirmationDialog,
+                                    style: FilledButton.styleFrom(
+                                      backgroundColor: colorScheme.error,
+                                      foregroundColor: colorScheme.onError,
+                                    ),
+                                    child: _isWiping
+                                        ? const Text('Wiping Vault...')
+                                        : const Text('Wipe & Reset Vault'),
+                                  ),
                           ),
                         ],
                       ] else ...<Widget>[
@@ -367,6 +422,17 @@ class _VaultLockScreenState extends State<VaultLockScreen> {
                         ],
                         const SizedBox(height: 24),
                         _buildSubmitButton(colorScheme),
+                        if (_isCreateMode &&
+                            widget.onBackToOrphanedRecovery != null) ...<Widget>[
+                          const SizedBox(height: 12),
+                          TextButton(
+                            key: const Key('vault-cancel-retry-button'),
+                            onPressed: _isBusy
+                                ? null
+                                : widget.onBackToOrphanedRecovery,
+                            child: const Text('Back to Recovery Options'),
+                          ),
+                        ],
                         if (!_isCreateMode &&
                             widget.onWipeVault != null) ...<Widget>[
                           const SizedBox(height: 12),
@@ -404,10 +470,12 @@ class _VaultLockScreenState extends State<VaultLockScreen> {
       case VaultLockMode.create:
         title = 'Create Encrypted Vault';
         subtitle =
-            'Encrypt your local database (chats, character metadata, personas, '
-            'world info, API keys, and settings) with a passphrase only you '
-            'know. Exported files and cached media assets on disk are stored '
-            'outside the SQLite database.';
+            'SQLCipher encrypts your local database (chats, messages, '
+            'character cards, personas, world info, memory records, presets, '
+            'and all API keys). Media files (avatars, chat images, backgrounds, '
+            'Live2D assets) and the rotated domain audit log stay outside '
+            'SQLite in the app sandbox. On Android, the vault is also bound to '
+            'the device hardware Keystore.';
         icon = Icons.lock_outline_rounded;
         accentColor = colorScheme.primary;
         break;
@@ -420,11 +488,16 @@ class _VaultLockScreenState extends State<VaultLockScreen> {
         break;
       case VaultLockMode.orphanedRecovery:
         title = 'Vault Metadata Missing';
-        subtitle =
-            'An encrypted vault database (vault.sqlite) exists without its '
-            'metadata file (vault_meta.json).';
+        subtitle = widget.canRetryLegacyMigration
+            ? 'An incomplete vault database (vault.sqlite) exists without its '
+                'metadata file (vault_meta.json), while your original '
+                'database.sqlite is still intact.'
+            : 'An encrypted vault database (vault.sqlite) exists without its '
+                'metadata file (vault_meta.json).';
         icon = Icons.warning_amber_rounded;
-        accentColor = colorScheme.error;
+        accentColor = widget.canRetryLegacyMigration
+            ? const Color(0xFFF59E0B)
+            : colorScheme.error;
         break;
     }
 
@@ -468,22 +541,31 @@ class _VaultLockScreenState extends State<VaultLockScreen> {
   }
 
   Widget _buildOrphanedWarningCard(ThemeData theme, ColorScheme colorScheme) {
+    final canRetry = widget.canRetryLegacyMigration;
+    final cardBorderColor = canRetry
+        ? const Color(0xFFF59E0B).withValues(alpha: 0.6)
+        : colorScheme.error.withValues(alpha: 0.5);
+    final cardBgColor = canRetry
+        ? const Color(0xFFF59E0B).withValues(alpha: 0.12)
+        : colorScheme.errorContainer.withValues(alpha: 0.35);
+    final accentColor = canRetry ? const Color(0xFFF59E0B) : colorScheme.error;
+
     return Container(
       key: const Key('vault-orphaned-warning-card'),
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: colorScheme.errorContainer.withValues(alpha: 0.35),
+        color: cardBgColor,
         borderRadius: BorderRadius.circular(12),
         border: Border.all(
-          color: colorScheme.error.withValues(alpha: 0.5),
+          color: cardBorderColor,
         ),
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           Icon(
-            Icons.shield_outlined,
-            color: colorScheme.error,
+            canRetry ? Icons.restore_rounded : Icons.shield_outlined,
+            color: accentColor,
             size: 22,
           ),
           const SizedBox(width: 12),
@@ -492,19 +574,28 @@ class _VaultLockScreenState extends State<VaultLockScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
                 Text(
-                  'Automatic Deletion Blocked',
+                  canRetry
+                      ? 'Original Database Still Intact'
+                      : 'Automatic Deletion Blocked',
                   style: theme.textTheme.titleSmall?.copyWith(
-                    color: colorScheme.error,
+                    color: accentColor,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  'NativeTavern will not automatically delete your existing '
-                  'vault.sqlite file. Without vault_meta.json, the encrypted '
-                  'database cannot be opened. Restore a backup containing both '
-                  'files, or explicitly wipe and reset below to create a fresh '
-                  'vault.',
+                  canRetry
+                      ? 'Your original unencrypted database (database.sqlite) '
+                          'is still intact. You do not need to wipe your data: '
+                          'tap "Retry Vault Setup" below to choose a passphrase '
+                          'and migrate your existing chats, characters, and '
+                          'settings into a new encrypted vault, or explicitly '
+                          'wipe and reset below to start fresh.'
+                      : 'NativeTavern will not automatically delete your existing '
+                          'vault.sqlite file. Without vault_meta.json, the '
+                          'encrypted database cannot be opened. Restore a backup '
+                          'containing both files, or explicitly wipe and reset '
+                          'below to create a fresh vault.',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: colorScheme.onSurface,
                   ),
@@ -577,17 +668,20 @@ class _VaultLockScreenState extends State<VaultLockScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
                 Text(
-                  'Existing Unencrypted Database Detected',
+                  'Existing Unencrypted Database Will Be Migrated',
                   style: theme.textTheme.titleSmall?.copyWith(
-                    color: colorScheme.error,
+                    color: colorScheme.primary,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  'Creating an encrypted vault will permanently delete the '
-                  'legacy unencrypted database.sqlite file so NativeTavern '
-                  'can start fresh with an encrypted local database.',
+                  'An unencrypted database.sqlite file was detected. Creating '
+                  'your vault will encrypt and migrate your existing chats, '
+                  'characters, and settings into the SQLCipher vault, verify '
+                  'all table row counts, and then securely delete the legacy '
+                  'unencrypted file. If migration fails, your existing '
+                  'database is kept intact.',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: colorScheme.onSurface,
                   ),
@@ -802,7 +896,9 @@ class _VaultLockScreenState extends State<VaultLockScreen> {
                 padding: const EdgeInsets.only(top: 10),
                 child: Text(
                   'I understand there is no recovery. If I forget this '
-                  'passphrase, my local data cannot be decrypted.',
+                  'passphrase, or lose this device\'s Android Keystore '
+                  '(e.g. reinstall or factory reset without an encrypted '
+                  'backup), my local vault cannot be decrypted.',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: colorScheme.onSurface,
                   ),
@@ -969,9 +1065,11 @@ class _WipeVaultConfirmationDialogState
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           Text(
-            'This will permanently delete your encrypted local database, '
-            'chats, characters, personas, and settings. This action cannot '
-            'be undone.',
+            'This will permanently delete the encrypted local database, chats, '
+            'characters, personas, worlds, imported media & Live2D assets, '
+            'local audit logs, caches, device keystore secret, and app '
+            'preferences. External backups stored in cloud drives or other '
+            'folders are not affected. This action cannot be undone.',
             style: theme.textTheme.bodyMedium,
           ),
           if (!_countdownDone) ...<Widget>[

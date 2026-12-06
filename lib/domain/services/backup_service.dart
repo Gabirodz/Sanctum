@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as path;
 import 'package:intl/intl.dart';
+import 'package:native_tavern/core/security/bounded_zip.dart';
 
 /// Service for managing chat and data backups
 class BackupService {
@@ -41,59 +43,12 @@ class BackupService {
     return fullBackupsDir;
   }
 
-  // ==================== Chat Backups ====================
+  // ==================== Legacy Chat Backups (Read / Cleanup Only) ====================
 
-  /// Create a backup of a single chat
-  Future<BackupInfo> backupChat({
-    required String chatId,
-    required String characterName,
-    required List<Map<String, dynamic>> messages,
-    Map<String, dynamic>? metadata,
-  }) async {
-    final backupsDir = await getChatBackupsDirectory();
-    final timestamp = DateFormat('yyyy-MM-dd_HH-mm-ss').format(DateTime.now());
-    final safeName = characterName.replaceAll(RegExp(r'[^\w\s-]'), '_');
-    final fileName = '${safeName}_${chatId}_$timestamp.jsonl';
-    final filePath = path.join(backupsDir.path, fileName);
+  /// Maximum size allowed when viewing a legacy plaintext backup file.
+  static const int maxLegacyBackupReadBytes = 50 * 1024 * 1024;
 
-    final file = File(filePath);
-    final sink = file.openWrite();
-
-    try {
-      // Write metadata as first line if provided
-      if (metadata != null) {
-        sink.writeln(jsonEncode({
-          'type': 'metadata',
-          'chatId': chatId,
-          'characterName': characterName,
-          'backupDate': DateTime.now().toIso8601String(),
-          ...metadata,
-        }));
-      }
-
-      // Write each message as a line
-      for (final message in messages) {
-        sink.writeln(jsonEncode(message));
-      }
-
-      await sink.flush();
-    } finally {
-      await sink.close();
-    }
-
-    final stat = await file.stat();
-    return BackupInfo(
-      name: fileName,
-      path: filePath,
-      size: stat.size,
-      createdAt: DateTime.now(),
-      type: BackupType.chat,
-      characterName: characterName,
-      chatId: chatId,
-    );
-  }
-
-  /// List all chat backups
+  /// List all legacy chat backups
   Future<List<BackupInfo>> listChatBackups() async {
     final backupsDir = await getChatBackupsDirectory();
     final backups = <BackupInfo>[];
@@ -130,14 +85,22 @@ class BackupService {
     return backups;
   }
 
-  /// Read a chat backup
-  Future<ChatBackupData> readChatBackup(String filePath) async {
+  /// Read a chat backup with pre-read file length enforcement (S24).
+  Future<ChatBackupData> readChatBackup(
+    String filePath, {
+    int maxBytes = maxLegacyBackupReadBytes,
+  }) async {
     final file = File(filePath);
     if (!await file.exists()) {
       throw FileSystemException('Backup file not found', filePath);
     }
 
-    final lines = await file.readAsLines();
+    final rawBytes = await readBoundedFileBytes(
+      file,
+      maxBytes: maxBytes,
+      label: 'legacy chat backup',
+    );
+    final lines = const LineSplitter().convert(utf8.decode(rawBytes));
     final messages = <Map<String, dynamic>>[];
     Map<String, dynamic>? metadata;
 
@@ -152,7 +115,9 @@ class BackupService {
           messages.add(data);
         }
       } catch (e) {
-        print('BackupService: Failed to parse line: $e');
+        if (kDebugMode) {
+          debugPrint('BackupService: Failed to parse legacy backup line');
+        }
       }
     }
 
@@ -170,46 +135,9 @@ class BackupService {
     }
   }
 
-  // ==================== Full Backups ====================
+  // ==================== Legacy Full Backups (Read / Cleanup Only) ====================
 
-  /// Create a full backup of all data
-  Future<BackupInfo> createFullBackup({
-    required Map<String, dynamic> characters,
-    required Map<String, dynamic> chats,
-    required Map<String, dynamic> settings,
-    required Map<String, dynamic> worldInfo,
-    Map<String, dynamic>? additionalData,
-  }) async {
-    final backupsDir = await getFullBackupsDirectory();
-    final timestamp = DateFormat('yyyy-MM-dd_HH-mm-ss').format(DateTime.now());
-    final fileName = 'NativeTavern_backup_$timestamp.json';
-    final filePath = path.join(backupsDir.path, fileName);
-
-    final backupData = {
-      'version': 1,
-      'createdAt': DateTime.now().toIso8601String(),
-      'app': 'NativeTavern',
-      'characters': characters,
-      'chats': chats,
-      'settings': settings,
-      'worldInfo': worldInfo,
-      if (additionalData != null) ...additionalData,
-    };
-
-    final file = File(filePath);
-    await file.writeAsString(jsonEncode(backupData));
-
-    final stat = await file.stat();
-    return BackupInfo(
-      name: fileName,
-      path: filePath,
-      size: stat.size,
-      createdAt: DateTime.now(),
-      type: BackupType.full,
-    );
-  }
-
-  /// List all full backups
+  /// List all legacy full backups
   Future<List<BackupInfo>> listFullBackups() async {
     final backupsDir = await getFullBackupsDirectory();
     final backups = <BackupInfo>[];
@@ -234,15 +162,22 @@ class BackupService {
     return backups;
   }
 
-  /// Read a full backup
-  Future<Map<String, dynamic>> readFullBackup(String filePath) async {
+  /// Read a full backup with pre-read file length enforcement (S24).
+  Future<Map<String, dynamic>> readFullBackup(
+    String filePath, {
+    int maxBytes = maxLegacyBackupReadBytes,
+  }) async {
     final file = File(filePath);
     if (!await file.exists()) {
       throw FileSystemException('Backup file not found', filePath);
     }
 
-    final content = await file.readAsString();
-    return jsonDecode(content) as Map<String, dynamic>;
+    final rawBytes = await readBoundedFileBytes(
+      file,
+      maxBytes: maxBytes,
+      label: 'legacy full backup',
+    );
+    return jsonDecode(utf8.decode(rawBytes)) as Map<String, dynamic>;
   }
 
   /// Delete a full backup
@@ -304,46 +239,13 @@ class BackupService {
         }
         deleted++;
       } catch (e) {
-        print('BackupService: Failed to delete old backup: $e');
+        if (kDebugMode) {
+          debugPrint('BackupService: Failed to delete old backup: $e');
+        }
       }
     }
 
     return deleted;
-  }
-
-  // ==================== Export/Import ====================
-
-  /// Export a backup to a shareable format
-  Future<String> exportBackup(String filePath) async {
-    final file = File(filePath);
-    if (!await file.exists()) {
-      throw FileSystemException('Backup file not found', filePath);
-    }
-    return await file.readAsString();
-  }
-
-  /// Import a backup from string content
-  Future<BackupInfo> importBackup({
-    required String content,
-    required String fileName,
-    required BackupType type,
-  }) async {
-    final backupsDir = type == BackupType.chat
-        ? await getChatBackupsDirectory()
-        : await getFullBackupsDirectory();
-
-    final filePath = path.join(backupsDir.path, fileName);
-    final file = File(filePath);
-    await file.writeAsString(content);
-
-    final stat = await file.stat();
-    return BackupInfo(
-      name: fileName,
-      path: filePath,
-      size: stat.size,
-      createdAt: DateTime.now(),
-      type: type,
-    );
   }
 
   /// Get total backup size

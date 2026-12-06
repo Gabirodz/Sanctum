@@ -111,22 +111,28 @@ class VeniceSecurityActionsState {
   final bool isVerifyingEnclave;
   final bool isVerifyingSignature;
   final bool isVerifyingNras;
+  final bool isAcceptingFingerprint;
   final String? lastActionError;
 
   const VeniceSecurityActionsState({
     this.isVerifyingEnclave = false,
     this.isVerifyingSignature = false,
     this.isVerifyingNras = false,
+    this.isAcceptingFingerprint = false,
     this.lastActionError,
   });
 
   bool get isBusy =>
-      isVerifyingEnclave || isVerifyingSignature || isVerifyingNras;
+      isVerifyingEnclave ||
+      isVerifyingSignature ||
+      isVerifyingNras ||
+      isAcceptingFingerprint;
 
   VeniceSecurityActionsState copyWith({
     bool? isVerifyingEnclave,
     bool? isVerifyingSignature,
     bool? isVerifyingNras,
+    bool? isAcceptingFingerprint,
     String? lastActionError,
     bool clearError = false,
   }) {
@@ -134,6 +140,8 @@ class VeniceSecurityActionsState {
       isVerifyingEnclave: isVerifyingEnclave ?? this.isVerifyingEnclave,
       isVerifyingSignature: isVerifyingSignature ?? this.isVerifyingSignature,
       isVerifyingNras: isVerifyingNras ?? this.isVerifyingNras,
+      isAcceptingFingerprint:
+          isAcceptingFingerprint ?? this.isAcceptingFingerprint,
       lastActionError:
           clearError ? null : (lastActionError ?? this.lastActionError),
     );
@@ -219,6 +227,28 @@ class VeniceSecurityController
         );
       }
       return null;
+    }
+  }
+
+  /// Explicitly accepts the newly observed Venice enclave code fingerprint
+  /// after the user reviews a TOFU-change alert (S6).
+  Future<void> acceptChangedFingerprint() async {
+    if (state.isAcceptingFingerprint) return;
+    state = state.copyWith(isAcceptingFingerprint: true, clearError: true);
+    try {
+      final config = _ref.read(veniceActiveLlmConfigProvider);
+      final llmService = _ref.read(llmServiceProvider);
+      await llmService.acceptChangedVeniceEnclaveFingerprint(config);
+      if (mounted) {
+        state = state.copyWith(isAcceptingFingerprint: false);
+      }
+    } catch (e) {
+      if (mounted) {
+        state = state.copyWith(
+          isAcceptingFingerprint: false,
+          lastActionError: e.toString(),
+        );
+      }
     }
   }
 }

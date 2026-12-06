@@ -1,7 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:archive/archive.dart';
+import 'package:flutter/foundation.dart';
+import 'package:native_tavern/core/security/bounded_zip.dart';
 import 'package:native_tavern/data/models/character.dart';
 import 'package:native_tavern/data/models/live2d.dart';
 import 'package:native_tavern/core/utils/path_utils.dart';
@@ -10,6 +11,15 @@ import 'package:path/path.dart' as p;
 
 /// Service for importing and exporting character cards
 class ImportService {
+  static const int maxPngCardBytes = 50 * 1024 * 1024;
+  static const int maxJsonCardBytes = 16 * 1024 * 1024;
+  static const BoundedZipLimits defaultCharXLimits = BoundedZipLimits(
+    maxCompressedBytes: 50 * 1024 * 1024,
+    maxEntries: 500,
+    maxEntryUncompressedBytes: 20 * 1024 * 1024,
+    maxTotalUncompressedBytes: 50 * 1024 * 1024,
+  );
+
   final String _dataPath;
 
   ImportService(this._dataPath);
@@ -17,14 +27,25 @@ class ImportService {
   String get dataPath => _dataPath;
 
   /// Import character from PNG file (extracts embedded JSON from tEXt chunk)
-  Future<Character> importFromPng(String filePath) async {
+  Future<Character> importFromPng(
+    String filePath, {
+    int maxBytes = maxPngCardBytes,
+  }) async {
     final file = File(filePath);
-    final bytes = await file.readAsBytes();
+    final bytes = await BoundedZipReader.readFileWithCap(
+      file,
+      maxBytes: maxBytes,
+      label: 'PNG character card',
+    );
     return importFromPngBytes(bytes);
   }
 
   /// Import character from PNG bytes (extracts embedded JSON from tEXt chunk)
-  Future<Character> importFromPngBytes(Uint8List bytes) async {
+  Future<Character> importFromPngBytes(
+    Uint8List bytes, {
+    int maxBytes = maxPngCardBytes,
+  }) async {
+    checkBoundedBytes(bytes, maxBytes: maxBytes, label: 'PNG character card');
     // Extract character data from PNG tEXt chunk
     final payload = extractPngTextChunk(bytes, 'ccv3') ??
         extractPngTextChunk(bytes, 'chara');
@@ -45,32 +66,63 @@ class ImportService {
     );
   }
 
-  /// Import character from CharX archive
-  Future<Character> importFromCharX(String filePath) async {
+  /// Import character from CharX archive with strict pre-read and streaming
+  /// decompression caps (R12 / S24).
+  Future<Character> importFromCharX(
+    String filePath, {
+    BoundedZipLimits limits = defaultCharXLimits,
+  }) async {
     final file = File(filePath);
-    final bytes = await file.readAsBytes();
+    BoundedZipEntry? cardEntry;
+    BoundedZipEntry? avatarEntry;
 
-    // Extract archive
-    final archive = ZipDecoder().decodeBytes(bytes);
+    await BoundedZipReader.extractZipFileBounded(
+      file,
+      limits: limits,
+      verifyCrc: true,
+      rejectSymlinks: true,
+      entryFilter: (rawName) {
+        final normalized = rawName.replaceAll('\\', '/').trim();
+        if (normalized.isEmpty ||
+            normalized.startsWith('/') ||
+            normalized.contains('\u0000') ||
+            normalized.split('/').any((seg) => seg == '..' || seg == '.')) {
+          return false;
+        }
+        final lower = normalized.toLowerCase();
+        if (normalized == 'card.json') {
+          return cardEntry == null;
+        }
+        if (avatarEntry == null &&
+            (lower.endsWith('.png') ||
+                lower.endsWith('.jpg') ||
+                lower.endsWith('.jpeg') ||
+                lower.endsWith('.webp'))) {
+          return true;
+        }
+        return false;
+      },
+      onEntry: (entry) {
+        final normalized = entry.name.replaceAll('\\', '/').trim();
+        if (normalized == 'card.json') {
+          cardEntry = entry;
+        } else {
+          avatarEntry ??= entry;
+        }
+      },
+    );
 
-    // Find card.json
-    ArchiveFile? cardFile;
-    ArchiveFile? avatarFile;
-
-    for (final file in archive) {
-      if (file.name == 'card.json') {
-        cardFile = file;
-      } else if (file.name.endsWith('.png') || file.name.endsWith('.jpg')) {
-        avatarFile = file;
-      }
-    }
-
-    if (cardFile == null) {
+    if (cardEntry == null) {
       throw Exception('No card.json found in CharX archive');
     }
+    checkBoundedBytes(
+      cardEntry!.bytes,
+      maxBytes: maxJsonCardBytes,
+      label: 'CharX card.json',
+    );
 
     // Parse JSON
-    final json = utf8.decode(cardFile.content as List<int>);
+    final json = utf8.decode(cardEntry!.bytes);
     final data = jsonDecode(json) as Map<String, dynamic>;
 
     // Parse character
@@ -78,9 +130,8 @@ class ImportService {
 
     // Save avatar if found
     String? avatarPath;
-    if (avatarFile != null) {
-      avatarPath = await _saveAvatar(
-          character.id, Uint8List.fromList(avatarFile.content as List<int>));
+    if (avatarEntry != null) {
+      avatarPath = await _saveAvatar(character.id, avatarEntry!.bytes);
     }
 
     return character.copyWith(
@@ -89,8 +140,30 @@ class ImportService {
     );
   }
 
-  /// Import character from JSON string
-  Future<Character> importFromJson(String json) async {
+  /// Import character from a JSON file, checking file length BEFORE reading
+  /// from disk (S24).
+  Future<Character> importFromJsonFile(
+    String filePath, {
+    int maxBytes = maxJsonCardBytes,
+  }) async {
+    final json = await readBoundedFileString(
+      File(filePath),
+      maxBytes: maxBytes,
+      label: 'JSON character card',
+    );
+    return importFromJson(json, maxBytes: maxBytes);
+  }
+
+  /// Import character from JSON string with an upper byte bound (S24).
+  Future<Character> importFromJson(
+    String json, {
+    int maxBytes = maxJsonCardBytes,
+  }) async {
+    if (json.length > maxBytes || utf8.encode(json).length > maxBytes) {
+      throw BoundedZipException(
+        'The JSON character card exceeds the maximum allowed size of $maxBytes bytes.',
+      );
+    }
     final data = jsonDecode(json) as Map<String, dynamic>;
     return _parseCharacterJson(data);
   }
@@ -219,14 +292,12 @@ class ImportService {
 
       // Parse character book (embedded lorebook)
       if (data['character_book'] != null) {
-        print('[ImportService] Found character_book in data, parsing...');
         characterBook =
             _parseCharacterBook(data['character_book'] as Map<String, dynamic>);
-        print(
-            '[ImportService] Parsed character_book with ${characterBook.entries.length} entries');
-      } else {
-        print(
-            '[ImportService] No character_book found in data. Data keys: ${data.keys.toList()}');
+        if (kDebugMode) {
+          debugPrint(
+              '[ImportService] Parsed character_book with ${characterBook.entries.length} entries');
+        }
       }
     }
     // Check for V2 format

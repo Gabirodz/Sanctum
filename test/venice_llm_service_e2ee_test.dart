@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart' as dart_crypto;
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -89,12 +90,17 @@ ASN1Sequence _cnName(String cn) => ASN1Sequence(
       ],
     );
 
+ASN1Object _asn1Explicit(int tag, ASN1Object inner) {
+  return ASN1Object(tag: tag)..valueBytes = inner.encode();
+}
+
 Uint8List _buildP256CertDer({
   required int serial,
   required String issuerCn,
   required String subjectCn,
   required _TestEcKey subjectKey,
   required _TestEcKey issuerKey,
+  required bool isCa,
 }) {
   final sigAlg = ASN1Sequence(
     elements: <ASN1Object>[
@@ -112,8 +118,31 @@ Uint8List _buildP256CertDer({
       ASN1BitString(stringValues: subjectKey.uncompressedPub),
     ],
   );
+  final basicConstraints = ASN1Sequence(
+    elements: <ASN1Object>[
+      ASN1ObjectIdentifier(<int>[2, 5, 29, 19]),
+      ASN1Boolean(true),
+      ASN1OctetString(
+        octets: ASN1Sequence(
+          elements: <ASN1Object>[if (isCa) ASN1Boolean(true)],
+        ).encode(),
+      ),
+    ],
+  );
+  final keyUsage = ASN1Sequence(
+    elements: <ASN1Object>[
+      ASN1ObjectIdentifier(<int>[2, 5, 29, 15]),
+      ASN1Boolean(true),
+      ASN1OctetString(
+        octets: (ASN1BitString(stringValues: <int>[isCa ? 0x06 : 0x80])
+              ..unusedbits = 0)
+            .encode(),
+      ),
+    ],
+  );
   final tbs = ASN1Sequence(
     elements: <ASN1Object>[
+      _asn1Explicit(0xA0, ASN1Integer(BigInt.from(2))),
       ASN1Integer(BigInt.from(serial)),
       sigAlg,
       _cnName(issuerCn),
@@ -125,6 +154,10 @@ Uint8List _buildP256CertDer({
       ),
       _cnName(subjectCn),
       spki,
+      _asn1Explicit(
+        0xA3,
+        ASN1Sequence(elements: <ASN1Object>[basicConstraints, keyUsage]),
+      ),
     ],
   );
   final sigDer = _signEcdsaP256Der(tbs.encode(), issuerKey);
@@ -165,6 +198,7 @@ String _b64UrlNoPad(Uint8List bytes) =>
       subjectCn: 'Test Intel Root CA',
       subjectKey: rootKey,
       issuerKey: rootKey,
+      isCa: true,
     );
     final leafDer = _buildP256CertDer(
       serial: 2,
@@ -172,6 +206,7 @@ String _b64UrlNoPad(Uint8List bytes) =>
       subjectCn: 'Test Intel PCK Leaf',
       subjectKey: leafKey,
       issuerKey: rootKey,
+      isCa: false,
     );
     rootFingerprint =
         VeniceE2eeCrypto.bytesToHex(VeniceE2eeCrypto.sha256Bytes(rootDer));
@@ -300,28 +335,40 @@ String _signEip191(String message, Uint8List privateKeyBytes) {
 
 enum _ChunkCorruptionMode { none, unencryptedPlaintext, tamperedAuthTag }
 
-enum _SignatureBehavior { valid, rogueSigner, http404 }
+enum _SignatureBehavior { valid, rogueSigner, http404, timeout, replayWrongRequest }
 
 /// Realistic mock Venice enclave HTTP adapter with real secp256k1 encryption,
-/// P-256 signed Intel TDX v4 attestation, EIP-191 response signing, and
-/// ES384 JWKS-signed NRAS v3 responses.
+/// P-256 signed Intel TDX v4 attestation, full X.509 v3 PCK chain, request-bound
+/// EIP-191 response signing (`sha256(req):sha256(resp)`), and ES384 JWKS-signed
+/// NRAS v3 responses.
 class _MockVeniceEnclaveAdapter implements HttpClientAdapter {
   final VeniceEphemeralKeyPair enclaveKeyPair;
   final VeniceEphemeralKeyPair rogueKeyPair;
   final _TestEcKey nrasKey = _p384Key(8);
   late final String enclaveAddress;
   late final String rogueAddress;
+  late final String testRootFingerprint;
 
   bool debugModeAttestation = false;
   bool badNonceAttestation = false;
-  bool includeFullPckChain = false;
+  bool includeFullPckChain = true;
   bool modelsEndpointFails = false;
   bool dropSupportsE2ee = false;
+  bool omitCompletionId = false;
   _ChunkCorruptionMode corruptionMode = _ChunkCorruptionMode.none;
   _SignatureBehavior signatureBehavior = _SignatureBehavior.valid;
   List<String> reasoningChunks = <String>['Thinking about secret.'];
   List<String> contentChunks = <String>['Hello ', 'from ', 'TDX enclave!'];
   String completionId = 'chatcmpl-venice-e2ee-42';
+  int _completionCounter = 0;
+  bool autoIncrementCompletionId = false;
+
+  /// Optional per-requestId overrides for concurrent request tests.
+  final Map<String, _SignatureBehavior> signatureBehaviorByRequestId =
+      <String, _SignatureBehavior>{};
+  final Map<String, String> _wireBodyByRequestId = <String, String>{};
+  final Map<String, String> _contentByRequestId = <String, String>{};
+  Future<void> Function(String requestId)? onBeforeSignatureResponse;
 
   final List<RequestOptions> requests = <RequestOptions>[];
   String? lastCompletionWireBody;
@@ -345,6 +392,11 @@ class _MockVeniceEnclaveAdapter implements HttpClientAdapter {
     rogueAddress = VeniceE2eeCrypto.deriveSigningAddressFromKey(
       rogueKeyPair.publicKeyHex,
     )!;
+    testRootFingerprint = _buildTdxQuote(
+      signingAddressHex: enclaveAddress,
+      clientNonceHex: 'aa' * 32,
+      includeFullPckChain: true,
+    ).rootFingerprint!;
   }
 
   void dispose() {
@@ -431,6 +483,8 @@ class _MockVeniceEnclaveAdapter implements HttpClientAdapter {
       nrasRequestsCount++;
       final body = jsonDecode(rawBody ?? '{}') as Map<String, dynamic>;
       final jwt = _signNrasJwt(<String, dynamic>{
+        'iss': 'https://nras.attestation.nvidia.com',
+        'exp': DateTime.utc(2026, 6, 2).millisecondsSinceEpoch ~/ 1000,
         'x-nvidia-overall-att-result': true,
         'eat_nonce': body['nonce'] ?? _lastAttestationNonce ?? '',
         'hwmodel': 'HOPPER',
@@ -546,22 +600,39 @@ class _MockVeniceEnclaveAdapter implements HttpClientAdapter {
     // GET /tee/signature
     if (path.endsWith('/tee/signature') && options.method == 'GET') {
       signatureRequestsCount++;
-      if (signatureBehavior == _SignatureBehavior.http404) {
+      final reqId = options.queryParameters['request_id']?.toString() ?? '';
+      if (onBeforeSignatureResponse != null) {
+        await onBeforeSignatureResponse!(reqId);
+      }
+      final behavior = signatureBehaviorByRequestId[reqId] ?? signatureBehavior;
+      if (behavior == _SignatureBehavior.http404) {
         return _jsonResponse(<String, dynamic>{'error': 'not found'},
             statusCode: 404);
       }
-      final fullText = contentChunks.join();
-      if (signatureBehavior == _SignatureBehavior.rogueSigner) {
-        final sigHex = _signEip191(fullText, rogueKeyPair.privateKey);
+      if (behavior == _SignatureBehavior.timeout) {
+        throw DioException.receiveTimeout(
+          timeout: const Duration(seconds: 10),
+          requestOptions: options,
+        );
+      }
+      final fullText = _contentByRequestId[reqId] ?? contentChunks.join();
+      final reqWire = _wireBodyByRequestId[reqId] ?? lastCompletionWireBody ?? '';
+      final signedHashPair = behavior == _SignatureBehavior.replayWrongRequest
+          ? '${dart_crypto.sha256.convert(utf8.encode('{"different":"request"}'))}:'
+              '${dart_crypto.sha256.convert(utf8.encode(fullText))}'
+          : '${dart_crypto.sha256.convert(utf8.encode(reqWire))}:'
+              '${dart_crypto.sha256.convert(utf8.encode(fullText))}';
+      if (behavior == _SignatureBehavior.rogueSigner) {
+        final sigHex = _signEip191(signedHashPair, rogueKeyPair.privateKey);
         return _jsonResponse(<String, dynamic>{
-          'text': fullText,
+          'text': signedHashPair,
           'signature': sigHex,
           'signing_address': '0x$rogueAddress',
         });
       }
-      final sigHex = _signEip191(fullText, enclaveKeyPair.privateKey);
+      final sigHex = _signEip191(signedHashPair, enclaveKeyPair.privateKey);
       return _jsonResponse(<String, dynamic>{
-        'text': fullText,
+        'text': signedHashPair,
         'signature': sigHex,
         'signing_address': '0x$enclaveAddress',
       });
@@ -640,10 +711,21 @@ class _MockVeniceEnclaveAdapter implements HttpClientAdapter {
         }
       }
 
+      final currentId = omitCompletionId
+          ? null
+          : (autoIncrementCompletionId
+              ? 'chatcmpl-venice-e2ee-${++_completionCounter}'
+              : completionId);
+      final currentContentChunks = List<String>.from(contentChunks);
+      if (currentId != null) {
+        _wireBodyByRequestId[currentId] = rawBody ?? '';
+        _contentByRequestId[currentId] = currentContentChunks.join();
+      }
+
       final sse = StringBuffer();
       sse.writeln(
         'data: ${jsonEncode(<String, dynamic>{
-          'id': completionId,
+          if (currentId != null) 'id': currentId,
           'choices': <Map<String, dynamic>>[
             <String, dynamic>{
               'delta': <String, dynamic>{'role': 'assistant', 'content': ''},
@@ -656,7 +738,7 @@ class _MockVeniceEnclaveAdapter implements HttpClientAdapter {
         final enc = VeniceE2eeCrypto.encryptMessage(rChunk, clientPubKey);
         sse.writeln(
           'data: ${jsonEncode(<String, dynamic>{
-            'id': completionId,
+            if (currentId != null) 'id': currentId,
             'choices': <Map<String, dynamic>>[
               <String, dynamic>{
                 'delta': <String, dynamic>{'reasoning_content': enc},
@@ -666,8 +748,8 @@ class _MockVeniceEnclaveAdapter implements HttpClientAdapter {
         );
       }
 
-      for (var i = 0; i < contentChunks.length; i++) {
-        final cChunk = contentChunks[i];
+      for (var i = 0; i < currentContentChunks.length; i++) {
+        final cChunk = currentContentChunks[i];
         String payload;
         if (corruptionMode == _ChunkCorruptionMode.unencryptedPlaintext &&
             i == 0) {
@@ -683,7 +765,7 @@ class _MockVeniceEnclaveAdapter implements HttpClientAdapter {
         }
         sse.writeln(
           'data: ${jsonEncode(<String, dynamic>{
-            'id': completionId,
+            if (currentId != null) 'id': currentId,
             'choices': <Map<String, dynamic>>[
               <String, dynamic>{
                 'delta': <String, dynamic>{'content': payload},
@@ -695,7 +777,7 @@ class _MockVeniceEnclaveAdapter implements HttpClientAdapter {
 
       sse.writeln(
         'data: ${jsonEncode(<String, dynamic>{
-          'id': completionId,
+          if (currentId != null) 'id': currentId,
           'choices': <Map<String, dynamic>>[
             <String, dynamic>{
               'delta': <String, dynamic>{},
@@ -726,11 +808,6 @@ class _MockVeniceEnclaveAdapter implements HttpClientAdapter {
 LLMConfig _veniceConfig({
   String model = 'e2ee-qwen3-6-35b-a3b',
   String apiUrl = 'https://api.venice.ai/api/v1',
-  bool e2eeEnabled = true,
-  bool strictE2ee = true,
-  bool requireE2ee = true,
-  bool foldAssistantHistory = true,
-  bool autoVerifySignatures = true,
   List<String> stopSequences = const <String>['USER:', 'STOP'],
   String reasoningEffort = ReasoningEffort.high,
 }) {
@@ -741,11 +818,6 @@ LLMConfig _veniceConfig({
     apiUrl: apiUrl,
     stopSequences: stopSequences,
     reasoningEffort: reasoningEffort,
-    veniceE2eeEnabled: e2eeEnabled,
-    veniceStrictE2ee: strictE2ee,
-    veniceRequireE2ee: requireE2ee,
-    veniceFoldAssistantHistory: foldAssistantHistory,
-    veniceAutoVerifySignatures: autoVerifySignatures,
   );
 }
 
@@ -757,7 +829,11 @@ void main() {
     setUp(() {
       adapter = _MockVeniceEnclaveAdapter();
       final dio = Dio()..httpClientAdapter = adapter;
-      service = LLMService(dio: dio);
+      service = LLMService(
+        dio: dio,
+        veniceTrustedRootFingerprints: <String>{adapter.testRootFingerprint},
+        veniceVerificationClock: () => DateTime.utc(2026, 6, 1),
+      );
     });
 
     tearDown(() {
@@ -783,7 +859,7 @@ void main() {
         };
 
         try {
-          final config = _veniceConfig(foldAssistantHistory: true);
+          final config = _veniceConfig();
           final chunks = await service
               .generateStreamWithReasoning(
                 const <Map<String, dynamic>>[
@@ -842,21 +918,21 @@ void main() {
           );
           expect(adapter.enclaveDecryptedMessages[2]['content'], secretUser);
 
-          // Unchained quote -> honest e2eeActive status (NOT e2eeVerified!),
-          // hasPlaintextAssistantHistory == false, signature verified.
+          // Full PCK chain verified + request-bound signature verified.
           final sec = service.veniceSecurityState.value;
-          expect(sec.status, VeniceSecurityStatus.e2eeActive);
+          expect(sec.status, VeniceSecurityStatus.e2eeVerified);
           expect(
             sec.trustLevel,
-            VeniceAttestationTrustLevel.locallyBoundUnchained,
+            VeniceAttestationTrustLevel.locallyVerifiedChain,
           );
           expect(sec.hasPlaintextAssistantHistory, isFalse);
           expect(sec.signatureStatus, VeniceSignatureStatus.verified);
           expect(sec.lastSignatureVerification?.verified, isTrue);
 
-          // Zero plaintext in debug logs.
+          // Zero plaintext in debug logs (R8: aggregate metadata only).
           final allLogs = capturedLogs.join('\n');
-          expect(allLogs, contains('[E2EE encrypted:'));
+          expect(allLogs, contains('[E2EE]'));
+          expect(allLogs, contains('Messages: count=3'));
           expect(allLogs, isNot(contains(secretSystem)));
           expect(allLogs, isNot(contains(secretAssistant)));
           expect(allLogs, isNot(contains(secretUser)));
@@ -867,9 +943,39 @@ void main() {
     );
 
     test(
-      'H2: opt-out veniceFoldAssistantHistory=false records hasPlaintextAssistantHistory=true while still stripping extra keys',
+      'R9: assistant-history folding is always on and stored opt-outs from older builds are ignored',
       () async {
-        const assistantMsg = 'Prior plaintext assistant reply';
+        const assistantMsg = 'Prior confidential assistant reply 7741';
+
+        // A config saved (or restored from a backup) with every Venice
+        // protection switched off must still load as strict E2EE.
+        final restored = LLMConfig.fromJson(<String, dynamic>{
+          ..._veniceConfig().toJson(),
+          'apiKey': 'venice-secret-test-key-1234',
+          'apiUrl': 'https://api.venice.ai/api/v1',
+          'veniceE2eeEnabled': false,
+          'veniceStrictE2ee': false,
+          'veniceRequireE2ee': false,
+          'veniceFoldAssistantHistory': false,
+          'veniceAutoVerifySignatures': false,
+        });
+        expect(restored.provider, LLMProvider.venice);
+        expect(restored.veniceE2eeEnabled, isTrue);
+        expect(restored.veniceStrictE2ee, isTrue);
+        expect(restored.veniceRequireE2ee, isTrue);
+        expect(restored.veniceFoldAssistantHistory, isTrue);
+        expect(restored.veniceAutoVerifySignatures, isTrue);
+        final rewritten = restored.toJson();
+        for (final key in const <String>[
+          'veniceE2eeEnabled',
+          'veniceStrictE2ee',
+          'veniceRequireE2ee',
+          'veniceFoldAssistantHistory',
+          'veniceAutoVerifySignatures',
+        ]) {
+          expect(rewritten[key], isTrue, reason: key);
+        }
+
         await service
             .generateStreamWithReasoning(
               const <Map<String, dynamic>>[
@@ -880,25 +986,19 @@ void main() {
                 },
                 <String, dynamic>{'role': 'user', 'content': 'Next question'},
               ],
-              _veniceConfig(foldAssistantHistory: false),
+              restored,
             )
             .toList();
 
         expect(
           service.veniceSecurityState.value.hasPlaintextAssistantHistory,
-          isTrue,
+          isFalse,
         );
+        expect(adapter.lastCompletionWireBody, isNot(contains(assistantMsg)));
         expect(
           adapter.lastCompletionWireBody,
           isNot(contains('should-never-appear')),
         );
-        final wireMsgs =
-            (adapter.lastCompletionJson!['messages'] as List<dynamic>)
-                .cast<Map<String, dynamic>>();
-        expect(wireMsgs[0], equals(<String, dynamic>{
-          'role': 'assistant',
-          'content': assistantMsg,
-        }));
       },
     );
 
@@ -925,29 +1025,41 @@ void main() {
     });
 
     test(
-      'H1: full verified PCK chain transitions session status to e2eeVerified (locallyVerifiedChain)',
+      'R1: strict mode REJECTS unchained quotes before sending; full verified PCK chain passes as locallyVerifiedChain',
       () async {
-        adapter.includeFullPckChain = true;
-        // Precompute root fingerprint used by _MockVeniceEnclaveAdapter
-        final rootProbe = _buildTdxQuote(
-          signingAddressHex: adapter.enclaveAddress,
-          clientNonceHex: 'aa' * 32,
-          includeFullPckChain: true,
+        // 1. Unchained quote MUST fail closed in strict mode (zero completions sent)
+        adapter.includeFullPckChain = false;
+        service.clearVeniceAttestationCache(resetSecurityState: true);
+        await expectLater(
+          service
+              .generateStreamWithReasoning(
+                const <Map<String, dynamic>>[
+                  <String, dynamic>{'role': 'user', 'content': 'Must not send'},
+                ],
+                _veniceConfig(),
+              )
+              .toList(),
+          throwsA(
+            isA<VeniceE2eeSecurityException>().having(
+              (e) => e.code,
+              'code',
+              'attestation_failed',
+            ),
+          ),
         );
-        final verifiedService = LLMService(
-          dio: Dio()..httpClientAdapter = adapter,
-          veniceTrustedRootFingerprints: <String>{rootProbe.rootFingerprint!},
-          veniceVerificationClock: () => DateTime.utc(2026, 6, 1),
-        );
+        expect(adapter.chatCompletionsCount, 0);
 
-        await verifiedService.generateWithReasoning(
+        // 2. Full PCK chain passes
+        adapter.includeFullPckChain = true;
+        service.clearVeniceAttestationCache(resetSecurityState: true);
+        await service.generateWithReasoning(
           const <Map<String, dynamic>>[
             <String, dynamic>{'role': 'user', 'content': 'Full chain check'},
           ],
           _veniceConfig(),
         );
 
-        final sec = verifiedService.veniceSecurityState.value;
+        final sec = service.veniceSecurityState.value;
         expect(sec.status, VeniceSecurityStatus.e2eeVerified);
         expect(
           sec.trustLevel,
@@ -958,16 +1070,16 @@ void main() {
     );
 
     test(
-      'M2: veniceRequireE2ee=true refuses silent plaintext fallback for non-E2EE models and when /models drops supportsE2EE or fails',
+      'M2: Venice refuses silent plaintext fallback for non-E2EE models and when /models drops supportsE2EE or fails',
       () async {
-        // 1. Non-E2EE model ID (does not contain "e2ee") MUST fail closed when requireE2ee=true
+        // 1. Non-E2EE model ID (does not contain "e2ee") MUST fail closed
         await expectLater(
           service
               .generateStreamWithReasoning(
                 const <Map<String, dynamic>>[
                   <String, dynamic>{'role': 'user', 'content': 'Must not downgrade'},
                 ],
-                _veniceConfig(model: 'llama-3.3-70b', requireE2ee: true),
+                _veniceConfig(model: 'llama-3.3-70b'),
               )
               .toList(),
           throwsA(
@@ -989,7 +1101,7 @@ void main() {
                 const <Map<String, dynamic>>[
                   <String, dynamic>{'role': 'user', 'content': 'Dropped capability'},
                 ],
-                _veniceConfig(requireE2ee: true),
+                _veniceConfig(),
               )
               .toList(),
           throwsA(
@@ -1013,7 +1125,7 @@ void main() {
                 const <Map<String, dynamic>>[
                   <String, dynamic>{'role': 'user', 'content': 'Models failed'},
                 ],
-                _veniceConfig(requireE2ee: true),
+                _veniceConfig(),
               )
               .toList(),
           throwsA(
@@ -1029,19 +1141,44 @@ void main() {
     );
 
     test(
-      'M3: rogue signer mismatch fails streaming badge & throws in non-streaming strict mode; 404 sets error (never verified)',
+      'R3: strict streaming enforces signature before yielding ANY chunk (rogue, 404, timeout, replay, missing id all throw & yield nothing)',
       () async {
-        // 1. Streaming + rogue signer -> never silently passes!
-        adapter.signatureBehavior = _SignatureBehavior.rogueSigner;
-        await service
-            .generateStreamWithReasoning(
+        Future<List<LLMStreamChunk>> collectExpectingThrow(
+          LLMConfig config,
+          String expectedCode,
+        ) async {
+          final yielded = <LLMStreamChunk>[];
+          Object? caught;
+          try {
+            await for (final chunk in service.generateStreamWithReasoning(
               const <Map<String, dynamic>>[
-                <String, dynamic>{'role': 'user', 'content': 'Stream check'},
+                <String, dynamic>{'role': 'user', 'content': 'Strict stream test'},
               ],
-              _veniceConfig(strictE2ee: true, autoVerifySignatures: true),
-            )
-            .toList();
+              config,
+            )) {
+              yielded.add(chunk);
+            }
+          } catch (e) {
+            caught = e;
+          }
+          expect(
+            caught,
+            isA<VeniceE2eeSecurityException>().having(
+              (e) => e.code,
+              'code',
+              expectedCode,
+            ),
+          );
+          return yielded;
+        }
 
+        // 1. Rogue signer -> throws AND yields ZERO chunks!
+        adapter.signatureBehavior = _SignatureBehavior.rogueSigner;
+        final rogueYielded = await collectExpectingThrow(
+          _veniceConfig(),
+          'signature_verification_failed',
+        );
+        expect(rogueYielded, isEmpty);
         expect(
           service.veniceSecurityState.value.signatureStatus,
           VeniceSignatureStatus.failed,
@@ -1050,19 +1187,131 @@ void main() {
           service.veniceSecurityState.value.status,
           VeniceSecurityStatus.failed,
         );
+
+        // 2. HTTP 404 -> throws AND yields ZERO chunks!
+        adapter.signatureBehavior = _SignatureBehavior.http404;
+        final notFoundYielded = await collectExpectingThrow(
+          _veniceConfig(),
+          'signature_verification_error',
+        );
+        expect(notFoundYielded, isEmpty);
         expect(
-          service.veniceSecurityState.value.lastSignatureVerification?.verified,
-          isFalse,
+          service.veniceSecurityState.value.status,
+          VeniceSecurityStatus.failed,
+        );
+        expect(
+          service.veniceSecurityState.value.signatureStatus,
+          VeniceSignatureStatus.error,
         );
 
-        // 2. Non-streaming + rogue signer in strict mode -> throws VeniceE2eeSecurityException!
+        // 3. Network timeout -> throws AND yields ZERO chunks!
+        adapter.signatureBehavior = _SignatureBehavior.timeout;
+        final timeoutYielded = await collectExpectingThrow(
+          _veniceConfig(),
+          'signature_verification_error',
+        );
+        expect(timeoutYielded, isEmpty);
+        expect(
+          service.veniceSecurityState.value.status,
+          VeniceSecurityStatus.failed,
+        );
+
+        // 4. Replay of signature from a DIFFERENT request body -> throws AND yields ZERO chunks!
+        adapter.signatureBehavior = _SignatureBehavior.replayWrongRequest;
+        final replayYielded = await collectExpectingThrow(
+          _veniceConfig(),
+          'signature_verification_failed',
+        );
+        expect(replayYielded, isEmpty);
+
+        // 5. Missing SSE completion ID -> throws AND yields ZERO chunks!
+        adapter.signatureBehavior = _SignatureBehavior.valid;
+        adapter.omitCompletionId = true;
+        final missingIdYielded = await collectExpectingThrow(
+          _veniceConfig(),
+          'missing_completion_id',
+        );
+        expect(missingIdYielded, isEmpty);
+        adapter.omitCompletionId = false;
+
+        // 7. Non-streaming strict 404 also throws (never passes silently)
+        adapter.signatureBehavior = _SignatureBehavior.http404;
         await expectLater(
           service.generateWithReasoning(
             const <Map<String, dynamic>>[
-              <String, dynamic>{'role': 'user', 'content': 'Non-stream check'},
+              <String, dynamic>{'role': 'user', 'content': 'Non-stream 404'},
             ],
-            _veniceConfig(strictE2ee: true, autoVerifySignatures: true),
+            _veniceConfig(),
           ),
+          throwsA(
+            isA<VeniceE2eeSecurityException>().having(
+              (e) => e.code,
+              'code',
+              'signature_verification_error',
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'R14: badge stays verifying until signature returns and isolates concurrent calls',
+      () async {
+        // 1. Badge must NOT flip to e2eeVerified before /tee/signature completes
+        VeniceSecurityStatus? statusDuringSignatureFetch;
+        adapter.signatureBehavior = _SignatureBehavior.valid;
+        adapter.onBeforeSignatureResponse = (reqId) async {
+          statusDuringSignatureFetch = service.veniceSecurityState.value.status;
+        };
+        await service
+            .generateStreamWithReasoning(
+              const <Map<String, dynamic>>[
+                <String, dynamic>{'role': 'user', 'content': 'Check badge timing'},
+              ],
+              _veniceConfig(),
+            )
+            .toList();
+        expect(statusDuringSignatureFetch, VeniceSecurityStatus.verifying);
+        expect(
+          service.veniceSecurityState.value.status,
+          VeniceSecurityStatus.e2eeVerified,
+        );
+        adapter.onBeforeSignatureResponse = null;
+
+        // 3. Concurrent Venice calls: req 1 (slow, valid) and req 2 (fast, rogue signer)
+        //    must verify against their own per-request records with zero cross-contamination!
+        adapter.autoIncrementCompletionId = true;
+        final gateReq1 = Completer<void>();
+        adapter.signatureBehaviorByRequestId['chatcmpl-venice-e2ee-1'] =
+            _SignatureBehavior.valid;
+        adapter.signatureBehaviorByRequestId['chatcmpl-venice-e2ee-2'] =
+            _SignatureBehavior.rogueSigner;
+        adapter.onBeforeSignatureResponse = (reqId) async {
+          if (reqId == 'chatcmpl-venice-e2ee-1') {
+            await gateReq1.future;
+          }
+        };
+
+        final future1 = service
+            .generateStreamWithReasoning(
+              const <Map<String, dynamic>>[
+                <String, dynamic>{'role': 'user', 'content': 'Concurrent call 1'},
+              ],
+              _veniceConfig(),
+            )
+            .toList();
+        final future2 = service
+            .generateStreamWithReasoning(
+              const <Map<String, dynamic>>[
+                <String, dynamic>{'role': 'user', 'content': 'Concurrent call 2'},
+              ],
+              _veniceConfig(),
+            )
+            .toList();
+
+        // Req 2 fails with rogue signer while Req 1 is still waiting
+        await expectLater(
+          future2,
           throwsA(
             isA<VeniceE2eeSecurityException>().having(
               (e) => e.code,
@@ -1071,27 +1320,13 @@ void main() {
             ),
           ),
         );
-        expect(
-          service.veniceSecurityState.value.signatureStatus,
-          VeniceSignatureStatus.failed,
-        );
-
-        // 3. Transient HTTP 404 -> sets VeniceSignatureStatus.error (NEVER verified)
-        adapter.signatureBehavior = _SignatureBehavior.http404;
-        await service.generateWithReasoning(
-          const <Map<String, dynamic>>[
-            <String, dynamic>{'role': 'user', 'content': 'Transient 404 check'},
-          ],
-          _veniceConfig(strictE2ee: true, autoVerifySignatures: true),
-        );
-        expect(
-          service.veniceSecurityState.value.signatureStatus,
-          VeniceSignatureStatus.error,
-        );
-        expect(
-          service.veniceSecurityState.value.lastSignatureVerification?.verified,
-          isFalse,
-        );
+        // Now release Req 1: it MUST still succeed against its own valid signature & request hash!
+        gateReq1.complete();
+        final chunks1 = await future1;
+        expect(chunks1.map((c) => c.content ?? '').join(), 'Hello from TDX enclave!');
+        adapter.onBeforeSignatureResponse = null;
+        adapter.autoIncrementCompletionId = false;
+        adapter.signatureBehaviorByRequestId.clear();
       },
     );
 
@@ -1112,15 +1347,13 @@ void main() {
     );
 
     test(
-      'L8: attestation cache is keyed by (baseUrl, model) and clearVeniceAttestationCache resets state',
+      'L8: attestation cache is keyed by (baseUrl, model, strict) and clearVeniceAttestationCache resets state',
       () async {
         final cfgEndpointA = _veniceConfig(
           apiUrl: 'https://api.venice.ai/api/v1',
-          autoVerifySignatures: false,
         );
         final cfgEndpointB = _veniceConfig(
           apiUrl: 'https://alt.venice.ai/api/v1',
-          autoVerifySignatures: false,
         );
 
         await service.generateWithReasoning(
@@ -1166,15 +1399,15 @@ void main() {
     );
 
     test(
-      'testConnection caches capabilities and verifies enclave honestly for E2EE models',
+      'testConnection caches capabilities and verifies enclave honestly (disclosing unpinned code identity)',
       () async {
         final message = await service.testConnection(_veniceConfig());
         expect(message, contains('Connected to Venice AI!'));
         expect(message, contains('Found 4 models'));
-        expect(message, contains('E2EE active'));
+        expect(message, contains('E2EE hardware attested (code unpinned)'));
         expect(
           service.veniceSecurityState.value.status,
-          VeniceSecurityStatus.e2eeActive,
+          VeniceSecurityStatus.e2eeVerified,
         );
       },
     );
@@ -1295,26 +1528,19 @@ void main() {
     });
 
     test(
-      'explicit plaintext opt-out (requireE2ee=false & e2eeEnabled=false) sends enable_e2ee: false and sets teeOnlyPlaintext',
+      'Venice model list only offers E2EE models',
       () async {
-        final config = _veniceConfig(requireE2ee: false, e2eeEnabled: false);
-        final chunks = await service
-            .generateStreamWithReasoning(
-              const <Map<String, dynamic>>[
-                <String, dynamic>{'role': 'user', 'content': 'Plaintext test'},
-              ],
-              config,
-            )
-            .toList();
-
-        expect(chunks.map((c) => c.content ?? '').join(), 'Plaintext reply');
+        final models = await service.getAvailableModels(_veniceConfig());
+        // 'fake-e2ee-model' has "e2ee" in its name but does not advertise
+        // supportsE2EE, so the name alone must not get it listed.
+        expect(models, equals(<String>['e2ee-qwen3-6-35b-a3b']));
+        final caps = service.veniceModelCapabilitiesNotifier.value;
+        for (final id in models) {
+          expect(caps[id]?.supportsE2EE, isTrue, reason: id);
+        }
         expect(
-          adapter.lastCompletionJson!['venice_parameters'],
-          <String, dynamic>{'enable_e2ee': false},
-        );
-        expect(
-          service.veniceSecurityState.value.status,
-          VeniceSecurityStatus.teeOnlyPlaintext,
+          caps.values.where((c) => !c.supportsE2EE).map((c) => c.id),
+          everyElement(isNot(isIn(models))),
         );
       },
     );

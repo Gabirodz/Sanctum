@@ -1,4 +1,6 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/venice_egress_guard.dart';
 import 'package:native_tavern/core/services/initialization_service.dart';
 import 'package:native_tavern/data/repositories/character_friendship_repository.dart';
 import 'package:native_tavern/data/repositories/operation_log_repository.dart';
@@ -43,6 +45,11 @@ final operationLogRepositoryProvider = Provider<OperationLogRepository>((ref) {
   return OperationLogRepository(ref.watch(databaseProvider));
 });
 
+/// Informative notice populated when automatic Moments image generation is
+/// skipped because Venice E2EE is active (S11).
+final momentsAutoImageEgressNoticeProvider =
+    StateProvider<String?>((ref) => null);
+
 final momentServiceProvider = Provider<MomentService>((ref) {
   return MomentService(
     momentRepository: ref.watch(momentRepositoryProvider),
@@ -60,6 +67,21 @@ final momentServiceProvider = Provider<MomentService>((ref) {
     imageGenerator: (prompt) async {
       final imageSettings = ref.read(imageGenSettingsProvider);
       if (!imageSettings.enabled) return null;
+      final llmConfig = ref.read(llmConfigProvider);
+      if (shouldBlockAutomaticPlaintextEgress(
+        llmConfig: llmConfig,
+        userExplicitlyAllowedEgress: false,
+      )) {
+        const note =
+            'Automatic Moments image generation was skipped because Venice '
+            'E2EE is active and image generation would send scene text in '
+            'plaintext outside the Venice TEE.';
+        ref.read(momentsAutoImageEgressNoticeProvider.notifier).state = note;
+        if (kDebugMode) {
+          debugPrint('MomentService: $note');
+        }
+        return null;
+      }
       final imageService = ref.read(imageGenServiceProvider);
       imageService.updateSettings(imageSettings);
       final result = await imageService.generate(

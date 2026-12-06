@@ -89,6 +89,20 @@ class SecureStorageVaultDevicePepperStore implements VaultDevicePepperStore {
     final encoded = base64Encode(generated);
     try {
       await _storage.write(key: storageKey, value: encoded);
+      // R7: Read back from secure storage and verify byte-for-byte persistence
+      // before binding a vault key to this device pepper.
+      final verified = await readPepper();
+      if (verified == null ||
+          verified.length != generated.length ||
+          !_bytesEqual(verified, generated)) {
+        if (verified != null) {
+          VaultKeyDerivation.zeroFill(verified);
+        }
+        await deletePepper();
+        VaultKeyDerivation.zeroFill(generated);
+        return Uint8List(0);
+      }
+      VaultKeyDerivation.zeroFill(verified);
       return generated;
     } on MissingPluginException {
       VaultKeyDerivation.zeroFill(generated);
@@ -97,6 +111,15 @@ class SecureStorageVaultDevicePepperStore implements VaultDevicePepperStore {
       VaultKeyDerivation.zeroFill(generated);
       rethrow;
     }
+  }
+
+  static bool _bytesEqual(Uint8List a, Uint8List b) {
+    if (a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a[i] ^ b[i];
+    }
+    return diff == 0;
   }
 
   @override

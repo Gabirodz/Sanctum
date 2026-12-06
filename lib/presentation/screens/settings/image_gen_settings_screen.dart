@@ -1,8 +1,10 @@
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/venice_egress_guard.dart';
 import 'package:native_tavern/domain/services/image_generation_service.dart';
 import 'package:native_tavern/presentation/providers/image_gen_providers.dart';
+import 'package:native_tavern/presentation/providers/settings_providers.dart';
 import 'package:native_tavern/presentation/theme/app_theme.dart';
 import 'package:native_tavern/l10n/generated/app_localizations.dart';
 
@@ -13,6 +15,8 @@ class ImageGenSettingsScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final settings = ref.watch(imageGenSettingsProvider);
+    final llmConfig = ref.watch(llmConfigProvider);
+    final showVeniceEgressWarning = isVeniceE2eeActive(llmConfig);
 
     return Scaffold(
       appBar: AppBar(
@@ -35,6 +39,14 @@ class ImageGenSettingsScreen extends ConsumerWidget {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          if (showVeniceEgressWarning)
+            buildVeniceEgressWarningBanner(
+              featureName:
+                  'Image Generation (${settings.provider.displayName})',
+              destinationLabel: settings.apiEndpoint?.isNotEmpty == true
+                  ? settings.apiEndpoint
+                  : settings.provider.defaultEndpoint,
+            ),
           // Enable/Disable toggle
           _buildSection(
             context: context,
@@ -575,38 +587,61 @@ class ImageGenSettingsScreen extends ConsumerWidget {
     );
   }
 
-  void _showEndpointDialog(
-      BuildContext context, WidgetRef ref, ImageGenSettings settings) {
+  Future<void> _showEndpointDialog(
+      BuildContext context, WidgetRef ref, ImageGenSettings settings) async {
     final controller = TextEditingController(text: settings.apiEndpoint);
+    String? validationError;
 
-    showDialog(
+    await showDialog<void>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text(AppLocalizations.of(context)!.apiEndpoint),
-        content: TextField(
-          controller: controller,
-          decoration: InputDecoration(
-            labelText: AppLocalizations.of(context)!.apiEndpointUrl,
-            hintText: _getEndpointHint(settings.provider),
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: Text(AppLocalizations.of(dialogContext)!.apiEndpoint),
+          content: TextField(
+            controller: controller,
+            keyboardType: TextInputType.url,
+            decoration: InputDecoration(
+              labelText: AppLocalizations.of(dialogContext)!.apiEndpointUrl,
+              hintText: _getEndpointHint(settings.provider),
+              errorText: validationError,
+              errorMaxLines: 3,
+            ),
+            onChanged: (_) => setDialogState(() {
+              validationError = null;
+            }),
           ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: Text(AppLocalizations.of(dialogContext)!.cancel),
+            ),
+            ElevatedButton(
+              onPressed: () async {
+                final result = await confirmAndValidateApiEndpoint(
+                  dialogContext,
+                  controller.text,
+                  allowEmpty: true,
+                );
+                if (!dialogContext.mounted) return;
+                if (!result.allowed) {
+                  setDialogState(() {
+                    validationError = result.errorMessage ??
+                        'Only https:// (or loopback/opted-in LAN http://) endpoints are allowed.';
+                  });
+                  return;
+                }
+                ref
+                    .read(imageGenSettingsProvider.notifier)
+                    .setApiEndpoint(controller.text.trim());
+                Navigator.pop(dialogContext);
+              },
+              child: Text(AppLocalizations.of(dialogContext)!.save),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: Text(AppLocalizations.of(context)!.cancel),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              ref
-                  .read(imageGenSettingsProvider.notifier)
-                  .setApiEndpoint(controller.text);
-              Navigator.pop(context);
-            },
-            child: Text(AppLocalizations.of(context)!.save),
-          ),
-        ],
       ),
     );
+    controller.dispose();
   }
 
   String _getEndpointHint(ImageGenProvider provider) {

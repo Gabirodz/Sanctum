@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/widgets.dart';
+import 'package:native_tavern/core/security/android_security_channel.dart';
 import 'package:native_tavern/domain/services/ai_data_sharing_consent_service.dart';
 import 'package:native_tavern/domain/services/external_call_audit_service.dart';
 import 'package:native_tavern/domain/services/voice_adapter_contract.dart';
@@ -326,6 +327,12 @@ abstract interface class SystemSTTBackend {
     required ValueChanged<String> onStatus,
   });
   bool get isAvailable;
+
+  /// Whether the platform can guarantee recognition runs entirely on-device.
+  ///
+  /// System STT is on-device only (no cloud recognizer); the service refuses
+  /// to listen when this returns `false`.
+  Future<bool> supportsOnDeviceRecognition();
   Future<void> listen({
     required ValueChanged<STTResult> onResult,
     required String localeId,
@@ -337,13 +344,33 @@ abstract interface class SystemSTTBackend {
 }
 
 class SpeechToTextBackend implements SystemSTTBackend {
-  SpeechToTextBackend([speech.SpeechToText? recognizer])
-      : _recognizer = recognizer ?? speech.SpeechToText();
+  SpeechToTextBackend([
+    speech.SpeechToText? recognizer,
+    AndroidSecurityChannel securityChannel = AndroidSecurityChannel.instance,
+  ])  : _recognizer = recognizer ?? speech.SpeechToText(),
+        _securityChannel = securityChannel;
 
   final speech.SpeechToText _recognizer;
+  final AndroidSecurityChannel _securityChannel;
 
   @override
   bool get isAvailable => _recognizer.isAvailable;
+
+  @override
+  Future<bool> supportsOnDeviceRecognition() async {
+    if (Platform.isAndroid) {
+      // speech_to_text only uses createOnDeviceSpeechRecognizer when
+      // isOnDeviceRecognitionAvailable is true; otherwise it silently falls
+      // back to the default recognizer, which may stream audio to the cloud.
+      return _securityChannel.isOnDeviceSpeechRecognitionAvailable();
+    }
+    if (Platform.isIOS || Platform.isMacOS) {
+      // onDevice sets SFSpeechRecognitionRequest.requiresOnDeviceRecognition,
+      // which fails instead of falling back to Apple's servers.
+      return true;
+    }
+    return false;
+  }
 
   @override
   Future<bool> initialize({
@@ -375,6 +402,7 @@ class SpeechToTextBackend implements SystemSTTBackend {
         localeId: localeId.replaceAll('-', '_'),
         partialResults: partialResults,
         cancelOnError: true,
+        onDevice: true,
         listenMode: continuous
             ? speech.ListenMode.dictation
             : speech.ListenMode.confirmation,
@@ -447,7 +475,7 @@ class DioRemoteSTTBackend implements RemoteSTTBackend {
         const NoopExternalCallAuditRepository(),
     AiDataSharingConsentRepository consentRepository =
         const AllowAllAiDataSharingConsentRepository(),
-  }) : _dio = dio ?? Dio() {
+  }) : _dio = dio ?? Dio(BaseOptions(followRedirects: false)) {
     _dio.interceptors.add(
       ExternalCallAuditInterceptor(
         repository: auditRepository,
@@ -533,6 +561,13 @@ class DioRemoteSTTBackend implements RemoteSTTBackend {
     }
   }
 }
+
+/// Shown when system STT is refused because only a cloud recognizer exists.
+const String systemSttOnDeviceUnavailableMessage =
+    'On-device speech recognition is not available. System speech-to-text '
+    'only runs offline (Android 12+ with an offline speech model installed) '
+    'so audio never leaves the device. Install an offline language pack or '
+    'use a self-hosted speech-to-text provider.';
 
 class STTService with WidgetsBindingObserver {
   STTService({
@@ -675,6 +710,17 @@ class STTService with WidgetsBindingObserver {
     if (!_isCurrent(generation)) return;
     if (!_systemInitialized || !_systemBackend.isAvailable) {
       _failUnavailable('Speech recognition is unavailable on this device');
+      return;
+    }
+    bool onDevice;
+    try {
+      onDevice = await _systemBackend.supportsOnDeviceRecognition();
+    } catch (_) {
+      onDevice = false;
+    }
+    if (!_isCurrent(generation)) return;
+    if (!onDevice) {
+      _failUnavailable(systemSttOnDeviceUnavailableMessage);
       return;
     }
     try {

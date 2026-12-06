@@ -4726,7 +4726,7 @@ abstract class AppLocalizations {
   /// System STT description
   ///
   /// In en, this message translates to:
-  /// **'Using your device\'s built-in speech recognition. Accuracy depends on your system settings.'**
+  /// **'Uses your device\'s built-in speech recognition in on-device mode only. Audio never leaves the device.'**
   String get systemSttDescription;
 
   /// Whisper label
@@ -4774,7 +4774,7 @@ abstract class AppLocalizations {
   /// System speech recognition offline capability note
   ///
   /// In en, this message translates to:
-  /// **'Offline recognition depends on your operating system and installed language packs.'**
+  /// **'Requires Android 12 or later with an offline speech model for the selected language. If only cloud recognition is available, system STT is refused; install an offline language pack or use a self-hosted provider.'**
   String get systemSttOfflineNote;
 
   /// External STT configuration warning
@@ -11654,6 +11654,78 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Blocked; local AI endpoints remain available'**
   String get aiDataSharingLocalOnlyDescription;
+
+  /// Warning shown in the chat export dialog before a plaintext export
+  ///
+  /// In en, this message translates to:
+  /// **'JSON and JSONL exports are not encrypted. Anyone who gets the file, or any app or cloud folder it is shared to, can read the whole conversation. Use Encrypted to protect it with a passphrase.'**
+  String get plaintextChatExportWarning;
+
+  /// Button that exports a chat as a passphrase-encrypted .ntc.enc file
+  ///
+  /// In en, this message translates to:
+  /// **'Encrypted'**
+  String get encryptedExport;
+
+  /// Title of the passphrase dialog for an encrypted chat export
+  ///
+  /// In en, this message translates to:
+  /// **'Encrypt chat export'**
+  String get encryptChatExportTitle;
+
+  /// Explanation in the encrypted chat export passphrase dialog
+  ///
+  /// In en, this message translates to:
+  /// **'The chat is encrypted with AES-256-GCM. You need this passphrase to import the file again. It cannot be recovered.'**
+  String get encryptChatExportDescription;
+
+  /// Label of the passphrase field for encrypted exports and imports
+  ///
+  /// In en, this message translates to:
+  /// **'Passphrase'**
+  String get exportPassphraseLabel;
+
+  /// Label of the passphrase confirmation field
+  ///
+  /// In en, this message translates to:
+  /// **'Confirm passphrase'**
+  String get exportPassphraseConfirmLabel;
+
+  /// Hint for the minimum passphrase length
+  ///
+  /// In en, this message translates to:
+  /// **'At least {count} characters'**
+  String exportPassphraseHint(int count);
+
+  /// Error when the two passphrase entries differ
+  ///
+  /// In en, this message translates to:
+  /// **'Passphrases do not match.'**
+  String get exportPassphraseMismatch;
+
+  /// Error when the passphrase is too weak
+  ///
+  /// In en, this message translates to:
+  /// **'Choose a stronger passphrase with mixed character types.'**
+  String get exportPassphraseTooWeak;
+
+  /// Title of the passphrase dialog when importing an encrypted chat
+  ///
+  /// In en, this message translates to:
+  /// **'Encrypted chat file'**
+  String get decryptChatImportTitle;
+
+  /// Error when an encrypted chat import cannot be decrypted
+  ///
+  /// In en, this message translates to:
+  /// **'Could not decrypt the chat. The passphrase may be wrong or the file may be damaged.'**
+  String get encryptedChatImportFailed;
+
+  /// Supported import format line for encrypted chats
+  ///
+  /// In en, this message translates to:
+  /// **'Encrypted NativeTavern chat (.ntc.enc)'**
+  String get encryptedChatFormat;
 }
 
 class _AppLocalizationsDelegate

@@ -35,6 +35,8 @@ class FakeSTTPermissionGateway implements STTPermissionGateway {
 class FakeSystemSTTBackend implements SystemSTTBackend {
   bool initializeResult = true;
   bool available = true;
+  bool onDevice = true;
+  int onDeviceCheckCount = 0;
   int initializeCount = 0;
   int listenCount = 0;
   int stopCount = 0;
@@ -45,6 +47,12 @@ class FakeSystemSTTBackend implements SystemSTTBackend {
 
   @override
   bool get isAvailable => available;
+
+  @override
+  Future<bool> supportsOnDeviceRecognition() async {
+    onDeviceCheckCount++;
+    return onDevice;
+  }
 
   @override
   Future<bool> initialize({

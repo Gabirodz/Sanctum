@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/vault_key_derivation.dart';
 import 'package:native_tavern/core/services/initialization_service.dart';
 import 'package:native_tavern/domain/services/cloud_backup_service.dart';
 import 'package:native_tavern/domain/services/database_backup_service.dart';
@@ -536,21 +537,108 @@ class CloudBackupScreen extends ConsumerWidget {
     return '${dateTime.month}/${dateTime.day}/${dateTime.year}';
   }
 
+  Future<String?> _promptCreateBackupPassphrase(
+    BuildContext context, {
+    required String title,
+  }) {
+    return showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _CloudBackupPassphraseDialog(title: title),
+    );
+  }
+
   void _backupToICloud(BuildContext context, WidgetRef ref) async {
     final l10n = AppLocalizations.of(context);
+    final passphrase = await _promptCreateBackupPassphrase(
+      context,
+      title: 'Encrypt iCloud Backup',
+    );
+    if (passphrase == null || passphrase.isEmpty || !context.mounted) return;
 
     // Get actual data from database
     final db = ref.read(databaseProvider);
     final dbBackupService = DatabaseBackupService(db);
     final result = await ref
         .read(cloudBackupOperationProvider.notifier)
-        .uploadToICloud(dbBackupService.exportAllData);
+        .uploadToICloud(
+          dbBackupService.exportAllData,
+          encryptionPassphrase: passphrase,
+        );
 
     if (result != null && context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(l10n.backupCreated)),
       );
     }
+  }
+
+  Future<bool> _confirmRestoreSecurityPreview(
+    BuildContext context,
+    DatabaseBackupService dbBackupService,
+    Map<String, dynamic> backupData,
+  ) async {
+    final preview = await dbBackupService.previewImportSecurityDiff(
+      backupData,
+      allowEndpointImport: false,
+    );
+    if (!preview.hasSecurityNotices || !context.mounted) return true;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.shield_outlined, color: AppTheme.accentColor),
+            SizedBox(width: 8),
+            Expanded(child: Text('Restore Security Summary')),
+          ],
+        ),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'To protect your device and Venice E2EE settings, the following '
+                'items in this backup will be kept at local/safe values or skipped:',
+                style: TextStyle(fontSize: 13),
+              ),
+              const SizedBox(height: 12),
+              ...preview.summaryLines.map(
+                (line) => Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('• ', style: TextStyle(fontWeight: FontWeight.bold)),
+                      Expanded(
+                        child: Text(
+                          line,
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: Text(AppLocalizations.of(dialogContext).cancel),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Continue Restore'),
+          ),
+        ],
+      ),
+    );
+    return confirmed ?? false;
   }
 
   void _showRestoreDialog(
@@ -560,11 +648,11 @@ class CloudBackupScreen extends ConsumerWidget {
 
     showDialog<void>(
       context: context,
-      builder: (context) => _RestoreDialog(
+      builder: (dialogContext) => _RestoreDialog(
         backup: backup,
         defaultMode: settings.defaultRestoreMode,
-        onRestore: (mode) async {
-          Navigator.pop(context);
+        onRestore: (mode, passphrase) async {
+          Navigator.pop(dialogContext);
 
           // Get database service
           final db = ref.read(databaseProvider);
@@ -577,6 +665,13 @@ class CloudBackupScreen extends ConsumerWidget {
                 backup: backup,
                 mode: mode,
                 localData: localData,
+                decryptionPassphrase: passphrase,
+                confirmBeforeRestore: (backupData) =>
+                    _confirmRestoreSecurityPreview(
+                  context,
+                  dbBackupService,
+                  backupData,
+                ),
                 restoreCallback: (data, restoreMode) async {
                   // Actually restore data to database
                   final importMode = _convertToImportMode(restoreMode);
@@ -671,13 +766,21 @@ class CloudBackupScreen extends ConsumerWidget {
 
   void _backupToGoogleDrive(BuildContext context, WidgetRef ref) async {
     final l10n = AppLocalizations.of(context);
+    final passphrase = await _promptCreateBackupPassphrase(
+      context,
+      title: 'Encrypt Google Drive Backup',
+    );
+    if (passphrase == null || passphrase.isEmpty || !context.mounted) return;
 
     // Get actual data from database
     final db = ref.read(databaseProvider);
     final dbBackupService = DatabaseBackupService(db);
     final result = await ref
         .read(cloudBackupOperationProvider.notifier)
-        .uploadToGoogleDrive(dbBackupService.exportAllData);
+        .uploadToGoogleDrive(
+          dbBackupService.exportAllData,
+          encryptionPassphrase: passphrase,
+        );
 
     if (result != null && context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -693,7 +796,7 @@ class CloudBackupScreen extends ConsumerWidget {
 
     showDialog<void>(
       context: context,
-      builder: (context) => _RestoreDialog(
+      builder: (dialogContext) => _RestoreDialog(
         backup: CloudBackupInfo(
           id: backup.id,
           name: backup.name,
@@ -703,8 +806,8 @@ class CloudBackupScreen extends ConsumerWidget {
           remotePath: backup.id,
         ),
         defaultMode: settings.defaultRestoreMode,
-        onRestore: (mode) async {
-          Navigator.pop(context);
+        onRestore: (mode, passphrase) async {
+          Navigator.pop(dialogContext);
 
           // Get database service
           final db = ref.read(databaseProvider);
@@ -717,6 +820,13 @@ class CloudBackupScreen extends ConsumerWidget {
                 fileId: backup.id,
                 mode: mode,
                 localData: localData,
+                decryptionPassphrase: passphrase,
+                confirmBeforeRestore: (backupData) =>
+                    _confirmRestoreSecurityPreview(
+                  context,
+                  dbBackupService,
+                  backupData,
+                ),
                 restoreCallback: (data, restoreMode) async {
                   // Actually restore data to database
                   final importMode = _convertToImportMode(restoreMode);
@@ -973,11 +1083,145 @@ class _GoogleDriveBackupTile extends StatelessWidget {
   }
 }
 
-/// Dialog for selecting restore mode
+/// Dialog for creating and confirming an encryption passphrase for cloud backups.
+class _CloudBackupPassphraseDialog extends StatefulWidget {
+  final String title;
+
+  const _CloudBackupPassphraseDialog({required this.title});
+
+  @override
+  State<_CloudBackupPassphraseDialog> createState() =>
+      _CloudBackupPassphraseDialogState();
+}
+
+class _CloudBackupPassphraseDialogState
+    extends State<_CloudBackupPassphraseDialog> {
+  static const int _minLength = 12;
+  final TextEditingController _passphraseController = TextEditingController();
+  final TextEditingController _confirmController = TextEditingController();
+  bool _obscurePassphrase = true;
+  bool _obscureConfirm = true;
+
+  String get _passphrase => _passphraseController.text;
+  String get _confirm => _confirmController.text;
+
+  int get _effectiveMinLength =>
+      VaultKeyDerivation.minPassphraseLength > _minLength
+          ? VaultKeyDerivation.minPassphraseLength
+          : _minLength;
+
+  String? get _validationError {
+    if (_passphrase.isEmpty) return null;
+    final vaultError = VaultKeyDerivation.validatePassphrase(_passphrase);
+    if (vaultError != null) return vaultError;
+    if (_passphrase.length < _effectiveMinLength) {
+      return 'Passphrase must be at least $_effectiveMinLength characters.';
+    }
+    if (VaultKeyDerivation.evaluateStrength(_passphrase) ==
+        PassphraseStrength.weak) {
+      return 'Choose a stronger passphrase with mixed character types.';
+    }
+    return null;
+  }
+
+  bool get _hasMismatch => _confirm.isNotEmpty && _confirm != _passphrase;
+
+  bool get _canSubmit =>
+      _passphrase.isNotEmpty &&
+      _validationError == null &&
+      _confirm == _passphrase;
+
+  @override
+  void dispose() {
+    _passphraseController.clear();
+    _confirmController.clear();
+    _passphraseController.dispose();
+    _confirmController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    return AlertDialog(
+      title: Text(widget.title),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'All cloud backups (including companion media archives) are '
+              'encrypted with AES-256-GCM before upload. Remember this '
+              'passphrase — it is required to restore.',
+              style: TextStyle(fontSize: 12, color: AppTheme.textMuted),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _passphraseController,
+              obscureText: _obscurePassphrase,
+              autocorrect: false,
+              enableSuggestions: false,
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                labelText: 'Backup Passphrase',
+                hintText: 'At least $_effectiveMinLength characters',
+                errorText: _validationError,
+                suffixIcon: IconButton(
+                  icon: Icon(
+                    _obscurePassphrase
+                        ? Icons.visibility_outlined
+                        : Icons.visibility_off_outlined,
+                  ),
+                  onPressed: () =>
+                      setState(() => _obscurePassphrase = !_obscurePassphrase),
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _confirmController,
+              obscureText: _obscureConfirm,
+              autocorrect: false,
+              enableSuggestions: false,
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                labelText: 'Confirm Backup Passphrase',
+                errorText: _hasMismatch ? 'Passphrases do not match.' : null,
+                suffixIcon: IconButton(
+                  icon: Icon(
+                    _obscureConfirm
+                        ? Icons.visibility_outlined
+                        : Icons.visibility_off_outlined,
+                  ),
+                  onPressed: () =>
+                      setState(() => _obscureConfirm = !_obscureConfirm),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(l10n.cancel),
+        ),
+        ElevatedButton(
+          onPressed:
+              _canSubmit ? () => Navigator.pop(context, _passphrase) : null,
+          child: Text(l10n.backup),
+        ),
+      ],
+    );
+  }
+}
+
+/// Dialog for selecting restore mode and entering decryption passphrase
 class _RestoreDialog extends ConsumerStatefulWidget {
   final CloudBackupInfo backup;
   final RestoreMode defaultMode;
-  final void Function(RestoreMode mode) onRestore;
+  final void Function(RestoreMode mode, String passphrase) onRestore;
 
   const _RestoreDialog({
     required this.backup,
@@ -991,6 +1235,8 @@ class _RestoreDialog extends ConsumerStatefulWidget {
 
 class _RestoreDialogState extends ConsumerState<_RestoreDialog> {
   late RestoreMode _selectedMode;
+  final TextEditingController _passphraseController = TextEditingController();
+  bool _obscurePassphrase = true;
 
   @override
   void initState() {
@@ -999,50 +1245,113 @@ class _RestoreDialogState extends ConsumerState<_RestoreDialog> {
   }
 
   @override
+  void dispose() {
+    _passphraseController.clear();
+    _passphraseController.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
+    final canSubmit = _passphraseController.text.isNotEmpty;
 
     return AlertDialog(
       title: Text(l10n.restoreBackup),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(l10n.selectRestoreMode),
-          const SizedBox(height: 16),
-          ...RestoreMode.values.map((mode) => RadioListTile<RestoreMode>(
-                title: Text(_restoreModeName(mode, l10n)),
-                subtitle: Text(_restoreModeDescription(mode, l10n)),
-                value: mode,
-                groupValue: _selectedMode,
-                onChanged: (value) {
-                  if (value != null) {
-                    setState(() => _selectedMode = value);
-                  }
-                },
-              )),
-          const SizedBox(height: 16),
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: Colors.orange.withValues(alpha: 0.1),
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: Colors.orange),
-            ),
-            child: Row(
-              children: [
-                const Icon(Icons.warning, color: Colors.orange, size: 20),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    l10n.restoreWarning,
-                    style: const TextStyle(fontSize: 12),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _passphraseController,
+              obscureText: _obscurePassphrase,
+              autocorrect: false,
+              enableSuggestions: false,
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                labelText: 'Backup Passphrase',
+                helperText: 'Required to decrypt backup and media sidecar',
+                prefixIcon: const Icon(Icons.lock_open_rounded),
+                suffixIcon: IconButton(
+                  icon: Icon(
+                    _obscurePassphrase
+                        ? Icons.visibility_outlined
+                        : Icons.visibility_off_outlined,
                   ),
+                  onPressed: () =>
+                      setState(() => _obscurePassphrase = !_obscurePassphrase),
                 ),
-              ],
+              ),
             ),
-          ),
-        ],
+            const SizedBox(height: 16),
+            Text(l10n.selectRestoreMode),
+            const SizedBox(height: 16),
+            ...RestoreMode.values.map((mode) => RadioListTile<RestoreMode>(
+                  title: Text(_restoreModeName(mode, l10n)),
+                  subtitle: Text(_restoreModeDescription(mode, l10n)),
+                  value: mode,
+                  groupValue: _selectedMode,
+                  onChanged: (value) {
+                    if (value != null) {
+                      setState(() => _selectedMode = value);
+                    }
+                  },
+                )),
+            const SizedBox(height: 16),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.blueGrey.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: AppTheme.accentColor.withValues(alpha: 0.45),
+                ),
+              ),
+              child: const Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(
+                    Icons.shield_outlined,
+                    color: AppTheme.accentColor,
+                    size: 18,
+                  ),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Protected on restore: API keys, custom endpoints, active '
+                      'provider & Venice E2EE protections, TOFU pins, consent '
+                      'choices, remote image blocking, and prompt/MCP rules are '
+                      'preserved locally.',
+                      style: TextStyle(fontSize: 11),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.orange.withValues(alpha: 0.1),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.orange),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.warning, color: Colors.orange, size: 20),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      l10n.restoreWarning,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
       actions: [
         TextButton(
@@ -1050,7 +1359,12 @@ class _RestoreDialogState extends ConsumerState<_RestoreDialog> {
           child: Text(l10n.cancel),
         ),
         ElevatedButton(
-          onPressed: () => widget.onRestore(_selectedMode),
+          onPressed: canSubmit
+              ? () => widget.onRestore(
+                    _selectedMode,
+                    _passphraseController.text,
+                  )
+              : null,
           child: Text(l10n.restore),
         ),
       ],

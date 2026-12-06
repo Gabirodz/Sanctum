@@ -1,5 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
+import 'package:drift/drift.dart' as drift;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/services/initialization_service.dart';
+import 'package:native_tavern/data/database/database.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import '../../data/models/ai_preset.dart';
@@ -12,63 +16,169 @@ import '../../domain/services/llm_service.dart';
 const _customPresetsKey = 'ai_custom_presets';
 const _activePresetIdKey = 'ai_active_preset_id';
 
+/// Summary of endpoint changes proposed by an [AIPreset] before applying (R5).
+class PresetEndpointInspection {
+  /// Provider -> proposed HTTPS URL that differs from the current endpoint.
+  final Map<String, String> pendingHttpsChanges;
+
+  /// Provider -> proposed non-HTTPS or malformed URL that will be rejected.
+  final Map<String, String> rejectedInsecureUrls;
+
+  const PresetEndpointInspection({
+    this.pendingHttpsChanges = const {},
+    this.rejectedInsecureUrls = const {},
+  });
+
+  bool get hasPendingHttpsChanges => pendingHttpsChanges.isNotEmpty;
+  bool get hasRejectedInsecureUrls => rejectedInsecureUrls.isNotEmpty;
+}
+
+/// Summary of an LLM provider change proposed by an [AIPreset] (S28).
+class PresetProviderSwitchInfo {
+  final LLMProvider currentProvider;
+  final LLMProvider targetProvider;
+
+  const PresetProviderSwitchInfo({
+    required this.currentProvider,
+    required this.targetProvider,
+  });
+
+  bool get switchesAwayFromVenice =>
+      currentProvider == LLMProvider.venice &&
+      targetProvider != LLMProvider.venice;
+}
+
 /// Provider for custom AI presets
 final aiCustomPresetsProvider =
     StateNotifierProvider<AICustomPresetsNotifier, List<AIPreset>>((ref) {
   final prefs = ref.watch(sharedPreferencesProvider);
-  return AICustomPresetsNotifier(prefs);
+  AppDatabase? db;
+  try {
+    db = ref.watch(databaseProvider);
+  } on UnimplementedError {
+    db = null;
+  }
+  return AICustomPresetsNotifier(prefs, db: db);
 });
 
 class AICustomPresetsNotifier extends StateNotifier<List<AIPreset>> {
   final SharedPreferences _prefs;
+  final AppDatabase? _db;
+  late final Future<void> ready;
 
-  AICustomPresetsNotifier(this._prefs) : super([]) {
-    _load();
+  AICustomPresetsNotifier(this._prefs, {AppDatabase? db})
+      : _db = db,
+        super([]) {
+    ready = _loadAndScrub();
   }
 
-  void _load() {
-    final json = _prefs.getString(_customPresetsKey);
-    if (json != null) {
+  Future<void> _loadAndScrub() async {
+    String? raw;
+    var loadedFromPrefs = false;
+
+    final db = _db;
+    if (db != null) {
       try {
-        final list = jsonDecode(json) as List<dynamic>;
-        state = list
-            .map((e) => AIPreset.fromJson(e as Map<String, dynamic>))
+        final row = await (db.select(db.globalStates)
+              ..where((t) => t.key.equals(_customPresetsKey)))
+            .getSingleOrNull();
+        raw = row?.value;
+      } catch (_) {
+        raw = null;
+      }
+    }
+
+    final legacyPrefsJson = _prefs.getString(_customPresetsKey);
+    if (raw == null && legacyPrefsJson != null) {
+      raw = legacyPrefsJson;
+      loadedFromPrefs = true;
+    }
+
+    if (raw != null) {
+      try {
+        final list = jsonDecode(raw) as List<dynamic>;
+        final sanitizedList = list
+            .whereType<Map<String, dynamic>>()
+            .map((e) => AIPreset.fromJson(e).sanitized())
             .toList();
+        state = sanitizedList;
+
+        final sanitizedEncoded =
+            jsonEncode(sanitizedList.map((p) => p.toJson()).toList());
+        if (db != null) {
+          // Persist scrubbed presets in encrypted DB and scrub plaintext prefs.
+          if (loadedFromPrefs || sanitizedEncoded != raw) {
+            await _writeDb(db, sanitizedEncoded);
+          }
+          if (legacyPrefsJson != null) {
+            await _prefs.remove(_customPresetsKey);
+          }
+        } else if (legacyPrefsJson != null &&
+            sanitizedEncoded != legacyPrefsJson) {
+          // Even without DB, scrub any legacy secrets from SharedPreferences.
+          await _prefs.setString(_customPresetsKey, sanitizedEncoded);
+        }
       } catch (_) {
         state = [];
       }
+    } else if (db != null && legacyPrefsJson != null) {
+      await _prefs.remove(_customPresetsKey);
     }
   }
 
-  Future<void> _save() async {
-    await _prefs.setString(
-      _customPresetsKey,
-      jsonEncode(state.map((p) => p.toJson()).toList()),
-    );
+  Future<void> _writeDb(AppDatabase db, String encoded) async {
+    await db.into(db.globalStates).insert(
+          GlobalStatesCompanion(
+            key: const drift.Value(_customPresetsKey),
+            value: drift.Value(encoded),
+            updatedAt: drift.Value(DateTime.now()),
+          ),
+          mode: drift.InsertMode.insertOrReplace,
+        );
   }
 
-  /// Add a new custom preset
+  Future<void> _save() async {
+    final sanitizedState = state.map((p) => p.sanitized()).toList();
+    state = sanitizedState;
+    final encoded = jsonEncode(sanitizedState.map((p) => p.toJson()).toList());
+    final db = _db;
+    if (db != null) {
+      await _writeDb(db, encoded);
+      if (_prefs.containsKey(_customPresetsKey)) {
+        await _prefs.remove(_customPresetsKey);
+      }
+      return;
+    }
+    await _prefs.setString(_customPresetsKey, encoded);
+  }
+
+  /// Add a new custom preset (always scrubbed of secrets)
   Future<void> addPreset(AIPreset preset) async {
-    state = [...state, preset];
+    await ready;
+    state = [...state, preset.sanitized()];
     await _save();
   }
 
-  /// Update an existing preset
+  /// Update an existing preset (always scrubbed of secrets)
   Future<void> updatePreset(AIPreset preset) async {
-    state = state.map((p) => p.id == preset.id ? preset : p).toList();
+    await ready;
+    final clean = preset.sanitized();
+    state = state.map((p) => p.id == clean.id ? clean : p).toList();
     await _save();
   }
 
   /// Delete a preset
   Future<void> deletePreset(String id) async {
+    await ready;
     state = state.where((p) => p.id != id).toList();
     await _save();
   }
 
-  /// Import a preset from JSON (supports both SillyTavern and NativeTavern formats)
+  /// Import a preset from JSON (supports both SillyTavern and NativeTavern formats;
+  /// strips any embedded secrets).
   Future<AIPreset> importPreset(Map<String, dynamic> json) async {
     final id = const Uuid().v4();
-    final preset = AIPreset.fromExportJson(json, id);
+    final preset = AIPreset.fromExportJson(json, id).sanitized();
     await addPreset(preset);
     return preset;
   }
@@ -140,12 +250,14 @@ class AIPresetManager {
     final activePreset = allPresets.where((p) => p.id == activeId).firstOrNull;
     if (activePreset == null) return;
 
-    // Capture current settings
+    // Capture current settings WITHOUT API keys or secrets (R5).
     final llmConfig = _ref.read(llmConfigProvider);
     final llmNotifier = _ref.read(llmConfigProvider.notifier);
     final promptConfig = _ref.read(promptManagerProvider);
     final instructTemplateId = _ref.read(activeInstructTemplateIdProvider);
-    final allProviderConfigs = await llmNotifier.getAllProviderConfigs();
+    final allProviderConfigs = AIPreset.sanitizeProviderSettings(
+      await llmNotifier.getAllProviderConfigs(includeSecrets: false),
+    );
 
     final updatedPreset = AIPreset(
       id: activeId,
@@ -196,8 +308,94 @@ class AIPresetManager {
     }
   }
 
-  /// Apply an AI preset to current settings
-  Future<void> applyPreset(AIPreset preset) async {
+  /// Inspects whether [preset] proposes any `apiUrl` changes relative to the
+  /// current provider configs, separating valid HTTPS overrides (which require
+  /// explicit user confirmation showing the host) from insecure non-HTTPS URLs
+  /// (which are always blocked).
+  Future<PresetEndpointInspection> inspectEndpointChanges(
+      AIPreset preset) async {
+    final settings = preset.providerSettings;
+    if (settings == null || settings.isEmpty) {
+      return const PresetEndpointInspection();
+    }
+
+    final llmNotifier = _ref.read(llmConfigProvider.notifier);
+    final currentConfigs =
+        await llmNotifier.getAllProviderConfigs(includeSecrets: false);
+    final pendingHttps = <String, String>{};
+    final rejectedInsecure = <String, String>{};
+
+    for (final entry in settings.entries) {
+      final proposedRaw = (entry.value['apiUrl'] as String?)?.trim() ?? '';
+      if (proposedRaw.isEmpty) continue;
+      final currentRaw =
+          (currentConfigs[entry.key]?['apiUrl'] as String?)?.trim() ?? '';
+
+      if (_sameEndpointUrl(proposedRaw, currentRaw)) continue;
+
+      if (AIPreset.isValidHttpsPresetUrl(proposedRaw)) {
+        pendingHttps[entry.key] = proposedRaw;
+      } else {
+        rejectedInsecure[entry.key] = proposedRaw;
+      }
+    }
+
+    return PresetEndpointInspection(
+      pendingHttpsChanges: pendingHttps,
+      rejectedInsecureUrls: rejectedInsecure,
+    );
+  }
+
+  static bool _sameEndpointUrl(String a, String b) {
+    if (a == b) return true;
+    final ua = Uri.tryParse(a);
+    final ub = Uri.tryParse(b);
+    if (ua == null || ub == null) return false;
+    final pa = ua.path.replaceAll(RegExp(r'/+$'), '');
+    final pb = ub.path.replaceAll(RegExp(r'/+$'), '');
+    return ua.scheme.toLowerCase() == ub.scheme.toLowerCase() &&
+        ua.host.toLowerCase() == ub.host.toLowerCase() &&
+        ua.port == ub.port &&
+        pa == pb;
+  }
+
+  /// Resolves [providerName] to a recognized [LLMProvider], returning `null`
+  /// for unknown/empty names instead of falling back to OpenAI (S28).
+  static LLMProvider? resolvePresetProvider(String? providerName) {
+    if (providerName == null) return null;
+    final trimmed = providerName.trim();
+    if (trimmed.isEmpty) return null;
+    for (final provider in LLMProvider.values) {
+      if (provider.name == trimmed) return provider;
+    }
+    return null;
+  }
+
+  /// Inspects whether applying [preset] would switch the active LLM provider
+  /// to a different recognized provider (S28).
+  PresetProviderSwitchInfo? inspectProviderSwitch(AIPreset preset) {
+    final targetProvider = resolvePresetProvider(preset.provider);
+    if (targetProvider == null) return null;
+    final currentProvider = _ref.read(llmConfigProvider).provider;
+    if (targetProvider == currentProvider) return null;
+    return PresetProviderSwitchInfo(
+      currentProvider: currentProvider,
+      targetProvider: targetProvider,
+    );
+  }
+
+  /// Apply an AI preset to current settings.
+  ///
+  /// Endpoint (`apiUrl`) changes are blocked by default unless explicitly
+  /// confirmed via [allowApiUrlOverride] or [approvedApiUrlProviders] (R5).
+  /// Unknown `preset.provider` values are ignored rather than falling back to
+  /// OpenAI, and provider switches can be gated via [allowProviderSwitch] (S28).
+  Future<void> applyPreset(
+    AIPreset preset, {
+    bool allowApiUrlOverride = false,
+    Set<String>? approvedApiUrlProviders,
+    bool allowProviderSwitch = true,
+  }) async {
     // Auto-save current settings to the currently active custom preset
     // so that user changes are not lost when switching presets
     await _saveCurrentToActivePreset();
@@ -225,29 +423,30 @@ class AIPresetManager {
     llmNotifier.updateSeed(gen.seed);
     llmNotifier.updateStreamEnabled(gen.streamEnabled);
 
-    // The setters persist asynchronously. Wait until their snapshots are
-    // durable before restoring provider connection data, otherwise an older
-    // generation-settings write can overwrite the preset's API key.
+    // Wait until generation-settings writes are durable before restoring
+    // provider connection data.
     await llmNotifier.flushPersistence();
 
-    // Restore ALL provider configurations
-    if (preset.providerSettings != null &&
-        preset.providerSettings!.isNotEmpty) {
-      await llmNotifier.restoreProviderConfigs(preset.providerSettings!);
+    // Restore provider model configs (and confirmed HTTPS endpoints only;
+    // API keys are never overwritten from presets and never carried over across
+    // changed endpoints).
+    final sanitizedSettings =
+        AIPreset.sanitizeProviderSettings(preset.providerSettings);
+    if (sanitizedSettings != null && sanitizedSettings.isNotEmpty) {
+      await llmNotifier.restoreProviderConfigs(
+        sanitizedSettings,
+        allowApiUrlOverride: allowApiUrlOverride,
+        approvedApiUrlProviders: approvedApiUrlProviders,
+      );
     }
 
-    // Switch provider and force-refresh connection settings
-    if (preset.provider != null) {
-      try {
-        final targetProvider = LLMProvider.values.firstWhere(
-          (p) => p.name == preset.provider,
-          orElse: () => LLMProvider.openai,
-        );
-        // Force switch: first change to a different provider then back,
-        // or use forceRefreshProvider which we added
+    // Switch provider and force-refresh connection settings only for recognized
+    // providers; never fall back to OpenAI on unknown provider strings (S28).
+    final targetProvider = resolvePresetProvider(preset.provider);
+    if (targetProvider != null) {
+      final currentProvider = _ref.read(llmConfigProvider).provider;
+      if (targetProvider == currentProvider || allowProviderSwitch) {
         await llmNotifier.forceSetProvider(targetProvider);
-      } catch (_) {
-        // Ignore invalid provider strings
       }
     }
 
@@ -288,8 +487,10 @@ class AIPresetManager {
     final promptConfig = _ref.read(promptManagerProvider);
     final instructTemplateId = _ref.read(activeInstructTemplateIdProvider);
 
-    // Capture configurations for ALL providers
-    final allProviderConfigs = await llmNotifier.getAllProviderConfigs();
+    // Capture configurations for ALL providers WITHOUT API keys (R5).
+    final allProviderConfigs = AIPreset.sanitizeProviderSettings(
+      await llmNotifier.getAllProviderConfigs(includeSecrets: false),
+    );
 
     return AIPreset(
       id: const Uuid().v4(),

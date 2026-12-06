@@ -539,8 +539,9 @@ class HtmlSanitizer {
     // Sanitize declarations inside `{ ... }` blocks (dropping declarations with
     // disallowed `url(...)`, `image-set(...)`, `expression(...)`, etc.).
     css = _sanitizeRuleBlocks(css);
-    // Final defense-in-depth sweep on selectors/residual text.
+    // Final defense-in-depth sweep on selectors/residual text and backslashes (R27).
     css = _stripDangerousCssFunctions(css).sanitized;
+    css = css.replaceAll('\\', '');
     if (_forbiddenUrlSchemesRe.hasMatch(css) ||
         RegExp(r'@\s*import\b', caseSensitive: false).hasMatch(css) ||
         RegExp(r'\bexpression\s*\(', caseSensitive: false).hasMatch(css)) {
@@ -908,6 +909,10 @@ class HtmlSanitizer {
     final trimmed = rawDecl.trim();
     if (trimmed.isEmpty) return null;
 
+    // R27: Reject any declaration that still contains a backslash after CSS
+    // escape decoding (e.g., double-escaped `\5c 75rl(...)` -> `\75rl(...)`).
+    if (trimmed.contains('\\')) return null;
+
     final colonIdx = trimmed.indexOf(':');
     if (colonIdx <= 0) return null;
 
@@ -928,8 +933,9 @@ class HtmlSanitizer {
     final value = stripped.sanitized.trim();
     if (value.isEmpty) return null;
 
-    // Reject residual dangerous tokens or schemes.
-    if (value.contains('<') ||
+    // Reject residual dangerous tokens, backslashes (R27), or schemes.
+    if (value.contains('\\') ||
+        value.contains('<') ||
         value.contains('>') ||
         _forbiddenUrlSchemesRe.hasMatch(value) ||
         RegExp(r'@\s*import\b', caseSensitive: false).hasMatch(value) ||
@@ -958,8 +964,9 @@ class HtmlSanitizer {
         closeIdx > openIdx ? closeIdx - 1 : css.length,
       );
 
-      // Reject selectors containing forbidden tokens.
+      // Reject selectors containing forbidden tokens or residual backslashes (R27).
       if (selector.isEmpty ||
+          selector.contains('\\') ||
           _forbiddenUrlSchemesRe.hasMatch(selector) ||
           RegExp(r'@\s*(import|charset|namespace|font-face)\b', caseSensitive: false)
               .hasMatch(selector)) {

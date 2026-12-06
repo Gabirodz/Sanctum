@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:native_tavern/data/models/regex_script.dart';
 
 /// Service for managing and executing regex scripts
@@ -36,7 +37,9 @@ class RegexService {
       _regexCache[regexString] = regex;
       return regex;
     } catch (e) {
-      print('RegexService: Failed to compile regex "$regexString": $e');
+      if (kDebugMode) {
+        debugPrint('RegexService: Failed to compile regex (len=${regexString.length}): $e');
+      }
       return null;
     }
   }
@@ -136,7 +139,9 @@ class RegexService {
         return replacement;
       });
     } catch (e) {
-      print('RegexService: Error running script "${script.scriptName}": $e');
+      if (kDebugMode) {
+        debugPrint('RegexService: Error running script ${script.id}: $e');
+      }
       return input;
     }
   }

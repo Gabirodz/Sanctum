@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:native_tavern/core/security/endpoint_security_policy.dart';
 import 'package:native_tavern/domain/services/ai_data_sharing_consent_service.dart';
 import 'package:native_tavern/domain/services/external_call_audit_service.dart';
 
@@ -168,10 +169,93 @@ void main() {
       capabilityId: 'llm',
       classifyData: (_) => const {ExternalDataType.chatText},
       consentRepository: consentRepository,
+      allowedLanHttpHosts: const {'192.168.1.20:11434'},
     ));
 
+    await dio.post<void>('http://127.0.0.1:11434/api/chat');
     await dio.post<void>('http://192.168.1.20:11434/api/chat');
-    expect(adapter.requestCount, 1);
+    expect(adapter.requestCount, 2);
+  });
+
+  group('S5: Dart-level HTTPS enforcement in ExternalCallAuditInterceptor', () {
+    setUp(() {
+      LanHttpAllowlistStore.instance.replaceForTesting(const []);
+    });
+
+    tearDown(() {
+      LanHttpAllowlistStore.instance.replaceForTesting(const []);
+    });
+
+    test('blocks public cleartext http:// and non-opted-in LAN http://', () async {
+      final auditRepository = MemoryExternalCallAuditRepository();
+      final adapter = _CountingSuccessAdapter();
+      final dio = Dio()..httpClientAdapter = adapter;
+      dio.interceptors.add(ExternalCallAuditInterceptor(
+        repository: auditRepository,
+        capabilityId: 'llm',
+        classifyData: (_) => const {ExternalDataType.chatText},
+      ));
+
+      await expectLater(
+        dio.post<void>('http://api.example.com/v1/chat'),
+        throwsA(
+          isA<DioException>()
+              .having((e) => e.type, 'type', DioExceptionType.cancel)
+              .having(
+                (e) => e.error,
+                'cleartext error',
+                isA<CleartextHttpBlockedException>().having(
+                  (err) => err.decision,
+                  'decision',
+                  EndpointCleartextDecision.blockedPublicHttp,
+                ),
+              ),
+        ),
+      );
+
+      await expectLater(
+        dio.post<void>('http://192.168.1.20:11434/api/chat'),
+        throwsA(
+          isA<DioException>()
+              .having((e) => e.type, 'type', DioExceptionType.cancel)
+              .having(
+                (e) => e.error,
+                'cleartext error',
+                isA<CleartextHttpBlockedException>().having(
+                  (err) => err.decision,
+                  'decision',
+                  EndpointCleartextDecision.blockedLanHttp,
+                ),
+              ),
+        ),
+      );
+
+      expect(adapter.requestCount, 0);
+    });
+
+    test('permits loopback, emulator, and explicitly opted-in LAN http:// hosts',
+        () async {
+      final adapter = _CountingSuccessAdapter();
+      final dio = Dio()..httpClientAdapter = adapter;
+      dio.interceptors.add(ExternalCallAuditInterceptor(
+        repository: MemoryExternalCallAuditRepository(),
+        capabilityId: 'llm',
+        classifyData: (_) => const {ExternalDataType.chatText},
+      ));
+
+      await dio.post<void>('http://localhost:11434/api/chat');
+      await dio.post<void>('http://127.0.0.1:11434/api/chat');
+      await dio.post<void>('http://[::1]:11434/api/chat');
+      await dio.post<void>('http://10.0.2.2:11434/api/chat');
+      expect(adapter.requestCount, 4);
+
+      // Opt-in LAN host via LanHttpAllowlistStore
+      final added =
+          await LanHttpAllowlistStore.instance.allowHost('192.168.1.50:8080');
+      expect(added, isTrue);
+      await dio.post<void>('http://192.168.1.50:8080/v1/chat');
+      expect(adapter.requestCount, 5);
+    });
   });
 
   test('allows remote requests after consent is granted', () async {
@@ -191,6 +275,61 @@ void main() {
     await dio.post<void>('https://api.example.com/v1/chat');
     expect(adapter.requestCount, 1);
   });
+
+  test('R21: *.local hostnames require remote AI consent and redirects are disabled',
+      () async {
+    final consentRepository = MemoryAiDataSharingConsentRepository(
+      choice: AiDataSharingChoice.localOnly,
+    );
+    final adapter = _RecordingOptionsAdapter();
+    final dio = Dio(BaseOptions(followRedirects: true))
+      ..httpClientAdapter = adapter;
+    dio.interceptors.add(ExternalCallAuditInterceptor(
+      repository: MemoryExternalCallAuditRepository(),
+      capabilityId: 'llm',
+      classifyData: (_) => const {ExternalDataType.chatText},
+      consentRepository: consentRepository,
+    ));
+
+    // *.local must NOT bypass remote AI consent.
+    await expectLater(
+      dio.post<void>('https://spoofed.local/v1/chat'),
+      throwsA(
+        isA<DioException>().having(
+          (error) => error.error,
+          'consent error',
+          isA<AiDataSharingConsentRequiredException>(),
+        ),
+      ),
+    );
+    expect(adapter.capturedOptions, isEmpty);
+
+    // After granting consent, interceptor MUST force followRedirects = false.
+    await consentRepository.setChoice(AiDataSharingChoice.allowed);
+    await dio.post<void>(
+      'https://api.example.com/v1/chat',
+      options: Options(followRedirects: true),
+    );
+    expect(adapter.capturedOptions, hasLength(1));
+    expect(adapter.capturedOptions.single.followRedirects, isFalse);
+  });
+}
+
+class _RecordingOptionsAdapter implements HttpClientAdapter {
+  final List<RequestOptions> capturedOptions = [];
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) async {
+    capturedOptions.add(options);
+    return ResponseBody.fromString('{}', 200);
+  }
+
+  @override
+  void close({bool force = false}) {}
 }
 
 class _SuccessAdapter implements HttpClientAdapter {

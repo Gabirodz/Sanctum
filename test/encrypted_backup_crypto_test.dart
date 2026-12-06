@@ -265,5 +265,96 @@ void main() {
         );
       }
     });
+
+    test('R24: rejects weak or empty passphrases on encrypt and rejects malformed salt lengths on decrypt', () async {
+      for (final weak in <String>['', '   ', 'short', '1234567']) {
+        await expectLater(
+          EncryptedBackupCrypto.encryptJsonPayload(
+            samplePayload,
+            weak,
+            iterations: testIterations,
+          ),
+          throwsA(isA<ArgumentError>()),
+          reason: 'Passphrase "$weak" should be rejected',
+        );
+      }
+
+      // Salt too short (4 bytes) and salt too long (256 bytes).
+      for (final saltLen in <int>[4, 256]) {
+        final crafted = jsonEncode(<String, dynamic>{
+          'format': EncryptedBackupCrypto.envelopeFormat,
+          'version': EncryptedBackupCrypto.currentVersion,
+          'kdf': EncryptedBackupCrypto.kdfAlgorithm,
+          'iterations': testIterations,
+          'salt': base64Encode(Uint8List(saltLen)),
+          'nonce': base64Encode(Uint8List(12)),
+          'ciphertext': base64Encode(Uint8List(32)),
+        });
+        await expectLater(
+          EncryptedBackupCrypto.decryptJsonPayload(
+            crafted,
+            'Strong-Backup-Pass-123!',
+          ),
+          throwsA(isA<FormatException>()),
+        );
+      }
+    });
+
+    test('R4: encryptBytesPayload / decryptBytesPayload encrypts binary media envelopes and detects tampering', () async {
+      final rawBytes = Uint8List.fromList(List<int>.generate(4096, (i) => (i * 17) & 0xff));
+      final encrypted = await EncryptedBackupCrypto.encryptBytesPayload(
+        rawBytes,
+        'Media-Backup-Pass!2026',
+        iterations: testIterations,
+      );
+
+      expect(EncryptedBackupCrypto.isEncryptedMediaEnvelope(encrypted), isTrue);
+      // Must NOT look like a raw ZIP file (PK\x03\x04).
+      expect(encrypted.length, greaterThan(4));
+      expect(encrypted[0] == 0x50 && encrypted[1] == 0x4b, isFalse);
+
+      final decrypted = await EncryptedBackupCrypto.decryptBytesPayload(
+        encrypted,
+        'Media-Backup-Pass!2026',
+      );
+      expect(decrypted, equals(rawBytes));
+
+      // Wrong passphrase fails authentication.
+      await expectLater(
+        EncryptedBackupCrypto.decryptBytesPayload(
+          encrypted,
+          'Wrong-Media-Pass!2026',
+        ),
+        throwsA(isA<InvalidVaultPassphraseException>()),
+      );
+
+      // Tampering with ciphertext fails authentication.
+      final env = jsonDecode(utf8.decode(encrypted)) as Map<String, dynamic>;
+      final ct = Uint8List.fromList(base64Decode(env['ciphertext'] as String));
+      ct[0] ^= 0xff;
+      env['ciphertext'] = base64Encode(ct);
+      await expectLater(
+        EncryptedBackupCrypto.decryptBytesPayload(
+          Uint8List.fromList(utf8.encode(jsonEncode(env))),
+          'Media-Backup-Pass!2026',
+        ),
+        throwsA(isA<InvalidVaultPassphraseException>()),
+      );
+
+      // Non-envelope raw ZIP bytes are rejected.
+      expect(
+        EncryptedBackupCrypto.isEncryptedMediaEnvelope(
+          Uint8List.fromList(const <int>[0x50, 0x4b, 0x03, 0x04]),
+        ),
+        isFalse,
+      );
+      await expectLater(
+        EncryptedBackupCrypto.decryptBytesPayload(
+          Uint8List.fromList(const <int>[0x50, 0x4b, 0x03, 0x04]),
+          'Media-Backup-Pass!2026',
+        ),
+        throwsA(isA<FormatException>()),
+      );
+    });
   });
 }

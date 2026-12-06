@@ -2,25 +2,43 @@ import 'dart:io';
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../core/security/endpoint_security_policy.dart';
+import '../../../core/security/safe_network_image_provider.dart';
 import '../../../data/models/chat_background.dart';
 import '../../../core/utils/path_utils.dart';
 import '../../providers/background_providers.dart';
+import '../../providers/settings_providers.dart';
 import '../common/character_avatar_image.dart';
+
+bool _watchBlockRemoteImagesSafely(WidgetRef ref) {
+  try {
+    return ref.watch(
+      appSettingsProvider.select((s) => s.chatAppearance.blockRemoteImages),
+    );
+  } catch (_) {
+    // Fail closed when appSettingsProvider dependencies are not bound.
+    return true;
+  }
+}
 
 /// Widget that renders a chat background
 class ChatBackgroundWidget extends ConsumerWidget {
   final String? characterId;
   final Widget child;
+  final bool? blockRemoteImages;
 
   const ChatBackgroundWidget({
     super.key,
     this.characterId,
     required this.child,
+    this.blockRemoteImages,
   });
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final backgroundAsync = ref.watch(effectiveBackgroundProvider(characterId));
+    final shouldBlockRemoteImages =
+        blockRemoteImages ?? _watchBlockRemoteImagesSafely(ref);
 
     return backgroundAsync.when(
       data: (background) {
@@ -31,7 +49,10 @@ class ChatBackgroundWidget extends ConsumerWidget {
         return Stack(
           fit: StackFit.expand,
           children: [
-            _BackgroundRenderer(background: background),
+            _BackgroundRenderer(
+              background: background,
+              blockRemoteImages: shouldBlockRemoteImages,
+            ),
             child,
           ],
         );
@@ -44,8 +65,12 @@ class ChatBackgroundWidget extends ConsumerWidget {
 
 class _BackgroundRenderer extends StatelessWidget {
   final ChatBackground background;
+  final bool blockRemoteImages;
 
-  const _BackgroundRenderer({required this.background});
+  const _BackgroundRenderer({
+    required this.background,
+    required this.blockRemoteImages,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -173,28 +198,38 @@ class _BackgroundRenderer extends StatelessWidget {
         },
       );
     } else if (background.imageUrl != null && background.imageUrl!.isNotEmpty) {
-      rawImage = Image.network(
-        background.imageUrl!,
-        fit: boxFit,
-        alignment: alignment,
-        errorBuilder: (context, error, stackTrace) {
-          return Container(color: Colors.black);
-        },
-        loadingBuilder: (context, child, loadingProgress) {
-          if (loadingProgress == null) return child;
-          return Container(
-            color: Colors.black,
-            child: Center(
-              child: CircularProgressIndicator(
-                value: loadingProgress.expectedTotalBytes != null
-                    ? loadingProgress.cumulativeBytesLoaded /
-                        loadingProgress.expectedTotalBytes!
-                    : null,
+      // S21: Respect blockRemoteImages (default true) and enforce strict
+      // public https:// + no-redirect + SSRF-safe loading via
+      // SafeNetworkImageProvider.
+      final trimmedUrl = background.imageUrl!.trim();
+      final uri = Uri.tryParse(trimmedUrl);
+      final isAllowedRemote = !blockRemoteImages &&
+          uri != null &&
+          EndpointSecurityPolicy.validatePublicHttpsUrl(uri).allowed;
+      if (isAllowedRemote) {
+        rawImage = Image(
+          image: SafeNetworkImageProvider(trimmedUrl),
+          fit: boxFit,
+          alignment: alignment,
+          errorBuilder: (context, error, stackTrace) {
+            return Container(color: Colors.black);
+          },
+          loadingBuilder: (context, child, loadingProgress) {
+            if (loadingProgress == null) return child;
+            return Container(
+              color: Colors.black,
+              child: Center(
+                child: CircularProgressIndicator(
+                  value: loadingProgress.expectedTotalBytes != null
+                      ? loadingProgress.cumulativeBytesLoaded /
+                          loadingProgress.expectedTotalBytes!
+                      : null,
+                ),
               ),
-            ),
-          );
-        },
-      );
+            );
+          },
+        );
+      }
     }
 
     if (rawImage == null) {
@@ -229,6 +264,7 @@ class BackgroundPreview extends StatelessWidget {
   final double size;
   final bool selected;
   final VoidCallback? onTap;
+  final bool? blockRemoteImages;
 
   const BackgroundPreview({
     super.key,
@@ -236,10 +272,29 @@ class BackgroundPreview extends StatelessWidget {
     this.size = 60,
     this.selected = false,
     this.onTap,
+    this.blockRemoteImages,
   });
 
   @override
   Widget build(BuildContext context) {
+    if (blockRemoteImages != null) {
+      return _buildContainer(context, blockRemoteImages!);
+    }
+    final hasProviderScope = context
+            .findAncestorWidgetOfExactType<UncontrolledProviderScope>() !=
+        null;
+    if (!hasProviderScope) {
+      return _buildContainer(context, true);
+    }
+    return Consumer(
+      builder: (consumerContext, ref, _) {
+        final shouldBlock = _watchBlockRemoteImagesSafely(ref);
+        return _buildContainer(consumerContext, shouldBlock);
+      },
+    );
+  }
+
+  Widget _buildContainer(BuildContext context, bool shouldBlockRemoteImages) {
     return GestureDetector(
       onTap: onTap,
       child: Container(
@@ -252,12 +307,12 @@ class BackgroundPreview extends StatelessWidget {
               : Border.all(color: Colors.grey.withValues(alpha: 0.3)),
         ),
         clipBehavior: Clip.antiAlias,
-        child: _buildPreview(),
+        child: _buildPreview(shouldBlockRemoteImages),
       ),
     );
   }
 
-  Widget _buildPreview() {
+  Widget _buildPreview(bool shouldBlockRemoteImages) {
     switch (background.type) {
       case BackgroundType.none:
         return Container(
@@ -300,12 +355,20 @@ class BackgroundPreview extends StatelessWidget {
             },
           );
         }
-        if (background.imageUrl != null) {
-          return Image.network(
-            background.imageUrl!,
-            fit: BoxFit.cover,
-            errorBuilder: (_, __, ___) => Container(color: Colors.grey[800]),
-          );
+        if (background.imageUrl != null && background.imageUrl!.isNotEmpty) {
+          final trimmedUrl = background.imageUrl!.trim();
+          final uri = Uri.tryParse(trimmedUrl);
+          final isAllowedRemote = !shouldBlockRemoteImages &&
+              uri != null &&
+              EndpointSecurityPolicy.validatePublicHttpsUrl(uri).allowed;
+          if (isAllowedRemote) {
+            return Image(
+              image: SafeNetworkImageProvider(trimmedUrl),
+              fit: BoxFit.cover,
+              errorBuilder: (_, __, ___) => Container(color: Colors.grey[800]),
+            );
+          }
+          return Container(color: Colors.grey[800]);
         }
         return Container(color: Colors.grey[800]);
     }

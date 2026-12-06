@@ -71,17 +71,24 @@ void main() {
           findsOneWidget,
         );
         expect(find.text('SQLCipher 4.6.1 community'), findsOneWidget);
-        expect(find.textContaining('Zero-recovery encryption'), findsOneWidget);
+        expect(find.textContaining('Zero-recovery & device binding'), findsOneWidget);
         expect(
-          find.textContaining('SQLCipher encrypts the local database'),
+          find.textContaining('Encrypted in SQLCipher vault'),
           findsOneWidget,
         );
         expect(
-          find.textContaining('outside the SQLite database'),
+          find.textContaining('Stored unencrypted in app sandbox'),
           findsOneWidget,
         );
 
-        await tester.tap(find.byKey(const Key('security-lock-now-tile')));
+        final lockNowTile = find.byKey(const Key('security-lock-now-tile'));
+        await tester.scrollUntilVisible(
+          lockNowTile,
+          200,
+          scrollable: find.byType(Scrollable),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(lockNowTile);
         await tester.pumpAndSettle();
 
         expect(lockCalls, 1);
@@ -103,9 +110,16 @@ void main() {
 
         await tester.pumpWidget(_wrapWithProviderScope(controller: controller));
 
+        final autoLockTile = find.byKey(const Key('security-auto-lock-tile'));
+        await tester.scrollUntilVisible(
+          autoLockTile,
+          200,
+          scrollable: find.byType(Scrollable),
+        );
+        await tester.pumpAndSettle();
         expect(find.text('5 minutes'), findsOneWidget);
 
-        await tester.tap(find.byKey(const Key('security-auto-lock-tile')));
+        await tester.tap(autoLockTile);
         await tester.pumpAndSettle();
 
         expect(find.text('Immediate'), findsOneWidget);
@@ -149,9 +163,15 @@ void main() {
 
         await tester.pumpWidget(_wrapWithProviderScope(controller: controller));
 
-        await tester.tap(
-          find.byKey(const Key('security-change-passphrase-tile')),
+        final changePassphraseTile =
+            find.byKey(const Key('security-change-passphrase-tile'));
+        await tester.scrollUntilVisible(
+          changePassphraseTile,
+          200,
+          scrollable: find.byType(Scrollable),
         );
+        await tester.pumpAndSettle();
+        await tester.tap(changePassphraseTile);
         await tester.pumpAndSettle();
 
         final currentField =

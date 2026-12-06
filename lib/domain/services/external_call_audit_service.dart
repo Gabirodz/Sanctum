@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:native_tavern/core/security/endpoint_security_policy.dart';
 import 'package:native_tavern/domain/services/ai_data_sharing_consent_service.dart';
 import 'package:path/path.dart' as p;
 
@@ -142,12 +143,34 @@ class MemoryExternalCallAuditRepository implements ExternalCallAuditRepository {
 class FileExternalCallAuditRepository implements ExternalCallAuditRepository {
   static const _relativePath = 'audit/external_calls.jsonl';
 
+  /// Hard size and entry caps for log rotation (R18).
+  static const int defaultMaxFileBytes = 1024 * 1024; // 1 MiB
+  static const int defaultMaxEntries = 2000;
+
   final String dataPath;
+  final int maxFileBytes;
+  final int maxEntries;
   Future<void> _writeTail = Future.value();
 
-  FileExternalCallAuditRepository({required this.dataPath});
+  FileExternalCallAuditRepository({
+    required this.dataPath,
+    this.maxFileBytes = defaultMaxFileBytes,
+    this.maxEntries = defaultMaxEntries,
+  });
 
   File get _file => File(p.join(dataPath, _relativePath));
+
+  /// Permanently removes the local external-call audit log (called on wipe).
+  Future<void> clear() {
+    final operation = _writeTail.then((_) async {
+      final file = _file;
+      if (file.existsSync()) {
+        await file.delete();
+      }
+    });
+    _writeTail = operation.catchError((_) {});
+    return operation;
+  }
 
   @override
   Future<void> record(ExternalCallAuditRecord record) {
@@ -159,9 +182,61 @@ class FileExternalCallAuditRepository implements ExternalCallAuditRepository {
         mode: FileMode.append,
         flush: true,
       );
+      await _rotateIfNeeded(file);
     });
     _writeTail = operation.catchError((_) {});
     return operation;
+  }
+
+  Future<void> _rotateIfNeeded(File file) async {
+    if (!file.existsSync()) return;
+    final length = await file.length();
+    if (length <= maxFileBytes) return;
+
+    final lines = await _readBoundedTailLines(file, maxBytes: maxFileBytes * 2);
+    final keepTarget = (maxEntries ~/ 2).clamp(1, maxEntries);
+    final kept = <String>[];
+    var keptBytes = 0;
+    final halfByteBudget = (maxFileBytes ~/ 2).clamp(256, maxFileBytes);
+
+    for (final line in lines.reversed) {
+      if (line.trim().isEmpty) continue;
+      final lineBytes = utf8.encode(line).length + 1;
+      if (kept.length >= keepTarget || keptBytes + lineBytes > halfByteBudget) {
+        break;
+      }
+      kept.add(line);
+      keptBytes += lineBytes;
+    }
+
+    final rotatedContent =
+        kept.isEmpty ? '' : '${kept.reversed.join('\n')}\n';
+    final tempFile = File('${file.path}.tmp');
+    await tempFile.writeAsString(rotatedContent, flush: true);
+    await tempFile.rename(file.path);
+  }
+
+  Future<List<String>> _readBoundedTailLines(
+    File file, {
+    required int maxBytes,
+  }) async {
+    final length = await file.length();
+    if (length <= 0) return const [];
+    final startOffset = length > maxBytes ? length - maxBytes : 0;
+    final raf = await file.open(mode: FileMode.read);
+    try {
+      await raf.setPosition(startOffset);
+      final bytes = await raf.read(length - startOffset);
+      final decoded = utf8.decode(bytes, allowMalformed: true);
+      final lines = const LineSplitter().convert(decoded);
+      // If we started mid-file, drop the first potentially truncated line.
+      if (startOffset > 0 && lines.isNotEmpty) {
+        return lines.sublist(1);
+      }
+      return lines;
+    } finally {
+      await raf.close();
+    }
   }
 
   @override
@@ -171,7 +246,7 @@ class FileExternalCallAuditRepository implements ExternalCallAuditRepository {
     final file = _file;
     if (!file.existsSync()) return const [];
 
-    final lines = await file.readAsLines();
+    final lines = await _readBoundedTailLines(file, maxBytes: maxFileBytes * 2);
     final records = <ExternalCallAuditRecord>[];
     for (final line in lines.reversed) {
       if (records.length >= limit) break;
@@ -205,6 +280,7 @@ class ExternalCallAuditInterceptor extends Interceptor {
   final ExternalCostAttribution costAttribution;
   final ExternalDataClassifier classifyData;
   final AiDataSharingConsentRepository consentRepository;
+  final Set<String>? allowedLanHttpHosts;
   final DateTime Function() _clock;
 
   ExternalCallAuditInterceptor({
@@ -213,12 +289,44 @@ class ExternalCallAuditInterceptor extends Interceptor {
     required this.classifyData,
     this.costAttribution = ExternalCostAttribution.userServiceAccount,
     this.consentRepository = const AllowAllAiDataSharingConsentRepository(),
+    this.allowedLanHttpHosts,
     DateTime Function()? clock,
   }) : _clock = clock ?? DateTime.now;
 
   @override
   void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
+    // R21: Disable automatic HTTP redirects on audited AI/API calls so
+    // credentials cannot be forwarded across hosts and consent/local checks
+    // cannot be bypassed via a 30x redirect.
+    options.followRedirects = false;
     options.extra[_startKey] = _clock().toUtc().toIso8601String();
+
+    // S5: Enforce Dart-level HTTPS policy (Android's network_security_config
+    // does not govern dart:io sockets). Permit https://, loopback/emulator
+    // http://, and explicitly opted-in LAN http:// hosts; fail closed on all
+    // other cleartext HTTP or unsupported schemes.
+    final validation = EndpointSecurityPolicy.validateApiEndpoint(
+      options.uri,
+      allowedLanHttpHosts: allowedLanHttpHosts,
+    );
+    if (!validation.allowed) {
+      final message = validation.errorMessage ??
+          'Cleartext HTTP request blocked by endpoint security policy.';
+      handler.reject(
+        DioException(
+          requestOptions: options,
+          type: DioExceptionType.cancel,
+          error: CleartextHttpBlockedException(
+            uri: options.uri,
+            decision: validation.decision,
+            message: message,
+          ),
+          message: message,
+        ),
+      );
+      return;
+    }
+
     if (!_isLocalRequest(options.uri) &&
         !consentRepository.current.allowsRemoteAi) {
       handler.reject(
@@ -290,7 +398,10 @@ class ExternalCallAuditInterceptor extends Interceptor {
 
   bool _isLocalRequest(Uri uri) {
     final host = uri.host.toLowerCase();
-    if (host == 'localhost' || host.endsWith('.local')) return true;
+    // R21: Do not treat `*.local` hostnames as implicitly local (mDNS/DNS
+    // spoofing can redirect remote-consent checks). Allow only explicit
+    // localhost and numeric loopback/private/link-local IP addresses.
+    if (host == 'localhost') return true;
     final address = InternetAddress.tryParse(host);
     if (address == null) return false;
     final bytes = address.rawAddress;

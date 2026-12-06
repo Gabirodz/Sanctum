@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:dio/dio.dart';
-import 'package:archive/archive.dart';
+import 'package:native_tavern/core/security/bounded_zip.dart';
 import 'package:native_tavern/domain/services/ai_data_sharing_consent_service.dart';
 import 'package:native_tavern/domain/services/external_call_audit_service.dart';
 
@@ -560,7 +560,7 @@ class ImageGenerationService {
         const NoopExternalCallAuditRepository(),
     AiDataSharingConsentRepository consentRepository =
         const AllowAllAiDataSharingConsentRepository(),
-  }) : _dio = dio ?? Dio() {
+  }) : _dio = dio ?? Dio(BaseOptions(followRedirects: false)) {
     _dio.interceptors.add(ExternalCallAuditInterceptor(
       repository: auditRepository,
       capabilityId: 'imageGeneration',
@@ -1446,20 +1446,11 @@ class ImageGenerationService {
         throw Exception(errorMsg);
       }
 
-      // NovelAI returns a ZIP file containing the PNG
-      final archive = ZipDecoder().decodeBytes(response.data as List<int>);
-      Uint8List? imageBytes;
-
-      for (final file in archive) {
-        if (file.isFile && file.name.endsWith('.png')) {
-          imageBytes = Uint8List.fromList(file.content as List<int>);
-          break;
-        }
-      }
-
-      if (imageBytes == null) {
-        throw Exception('NovelAI: No image found in response');
-      }
+      // NovelAI returns a ZIP file containing the PNG; decode with hard
+      // compressed/entry/uncompressed caps to prevent ZIP bomb OOMs (S24).
+      final imageBytes = extractNovelAiImageFromZip(
+        response.data as List<int>,
+      );
 
       onProgress?.call(1.0);
 
@@ -1480,6 +1471,44 @@ class ImageGenerationService {
       }
       rethrow;
     }
+  }
+
+  /// Hard decompression limits for NovelAI response ZIP archives (S24).
+  static const BoundedZipLimits novelAiZipLimits = BoundedZipLimits(
+    maxCompressedBytes: 32 * 1024 * 1024,
+    maxEntries: 16,
+    maxEntryUncompressedBytes: 32 * 1024 * 1024,
+    maxTotalUncompressedBytes: 64 * 1024 * 1024,
+  );
+
+  /// Safely extracts the first `.png` image from a NovelAI ZIP response using
+  /// streaming [BoundedZipReader] decompression limits (S24).
+  static Uint8List extractNovelAiImageFromZip(
+    List<int> zipData, {
+    BoundedZipLimits limits = novelAiZipLimits,
+  }) {
+    final zipBytes =
+        zipData is Uint8List ? zipData : Uint8List.fromList(zipData);
+    var foundFirstPng = false;
+    final entries = BoundedZipReader.decodeZipBytesBounded(
+      zipBytes,
+      limits: limits,
+      verifyCrc: true,
+      rejectSymlinks: true,
+      entryFilter: (name) {
+        if (foundFirstPng) return false;
+        final lower = name.toLowerCase();
+        if (lower.endsWith('.png')) {
+          foundFirstPng = true;
+          return true;
+        }
+        return false;
+      },
+    );
+    if (entries.isEmpty) {
+      throw Exception('NovelAI: No image found in response');
+    }
+    return entries.first.bytes;
   }
 
   /// Calculate skip_cfg_above_sigma for NovelAI Variety+

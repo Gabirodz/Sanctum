@@ -3534,7 +3534,7 @@
   "@systemStt": {
     "description": "System STT label"
   },
-  "systemSttDescription": "Using your device's built-in speech recognition. Accuracy depends on your system settings.",
+  "systemSttDescription": "Uses your device's built-in speech recognition in on-device mode only. Audio never leaves the device.",
   "@systemSttDescription": {
     "description": "System STT description"
   },
@@ -3566,7 +3566,7 @@
   "@openSystemSettings": {
     "description": "Open the operating system settings"
   },
-  "systemSttOfflineNote": "Offline recognition depends on your operating system and installed language packs.",
+  "systemSttOfflineNote": "Requires Android 12 or later with an offline speech model for the selected language. If only cloud recognition is available, system STT is refused; install an offline language pack or use a self-hosted provider.",
   "@systemSttOfflineNote": {
     "description": "System speech recognition offline capability note"
   },
@@ -6332,5 +6332,59 @@
   "useLocalAiOnly": "Use local AI only",
   "aiDataSharingSettingsTitle": "Remote AI data sharing",
   "aiDataSharingAllowedDescription": "Allowed for providers and endpoints you configure",
-  "aiDataSharingLocalOnlyDescription": "Blocked; local AI endpoints remain available"
+  "aiDataSharingLocalOnlyDescription": "Blocked; local AI endpoints remain available",
+  "plaintextChatExportWarning": "JSON and JSONL exports are not encrypted. Anyone who gets the file, or any app or cloud folder it is shared to, can read the whole conversation. Use Encrypted to protect it with a passphrase.",
+  "@plaintextChatExportWarning": {
+    "description": "Warning shown in the chat export dialog before a plaintext export"
+  },
+  "encryptedExport": "Encrypted",
+  "@encryptedExport": {
+    "description": "Button that exports a chat as a passphrase-encrypted .ntc.enc file"
+  },
+  "encryptChatExportTitle": "Encrypt chat export",
+  "@encryptChatExportTitle": {
+    "description": "Title of the passphrase dialog for an encrypted chat export"
+  },
+  "encryptChatExportDescription": "The chat is encrypted with AES-256-GCM. You need this passphrase to import the file again. It cannot be recovered.",
+  "@encryptChatExportDescription": {
+    "description": "Explanation in the encrypted chat export passphrase dialog"
+  },
+  "exportPassphraseLabel": "Passphrase",
+  "@exportPassphraseLabel": {
+    "description": "Label of the passphrase field for encrypted exports and imports"
+  },
+  "exportPassphraseConfirmLabel": "Confirm passphrase",
+  "@exportPassphraseConfirmLabel": {
+    "description": "Label of the passphrase confirmation field"
+  },
+  "exportPassphraseHint": "At least {count} characters",
+  "@exportPassphraseHint": {
+    "description": "Hint for the minimum passphrase length",
+    "placeholders": {
+      "count": {
+        "type": "int",
+        "example": "12"
+      }
+    }
+  },
+  "exportPassphraseMismatch": "Passphrases do not match.",
+  "@exportPassphraseMismatch": {
+    "description": "Error when the two passphrase entries differ"
+  },
+  "exportPassphraseTooWeak": "Choose a stronger passphrase with mixed character types.",
+  "@exportPassphraseTooWeak": {
+    "description": "Error when the passphrase is too weak"
+  },
+  "decryptChatImportTitle": "Encrypted chat file",
+  "@decryptChatImportTitle": {
+    "description": "Title of the passphrase dialog when importing an encrypted chat"
+  },
+  "encryptedChatImportFailed": "Could not decrypt the chat. The passphrase may be wrong or the file may be damaged.",
+  "@encryptedChatImportFailed": {
+    "description": "Error when an encrypted chat import cannot be decrypted"
+  },
+  "encryptedChatFormat": "Encrypted NativeTavern chat (.ntc.enc)",
+  "@encryptedChatFormat": {
+    "description": "Supported import format line for encrypted chats"
+  }
 }

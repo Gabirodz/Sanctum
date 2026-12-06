@@ -35,15 +35,44 @@ class VeniceTeeService {
     intelSgxRootCaSha256Fingerprint,
   };
 
+  /// Official Intel PCS TDX Quoting Enclave (`TD_QE`) `MRSIGNER`
+  /// fetched from `https://api.trustedservices.intel.com/tdx/certification/v4/qe/identity`.
+  static const String intelTdxQeMrSigner =
+      VeniceAttestationPinPolicy.intelTdxQeMrSigner;
+
+  /// Official Intel PCS TDX Quoting Enclave (`TD_QE`) `ISVPRODID`.
+  static const int intelTdxQeIsvProdId =
+      VeniceAttestationPinPolicy.intelTdxQeIsvProdId;
+
+  /// Minimum accepted Intel `TD_QE` `ISVSVN` (rejects uninitialized 0 while
+  /// remaining compatible with older production TDX hosts).
+  static const int intelTdxQeMinIsvSvn =
+      VeniceAttestationPinPolicy.intelTdxQeMinIsvSvn;
+
+  /// Latest UpToDate Intel PCS `TD_QE` `ISVSVN` as of 2026-12-06.
+  static const int intelTdxQeLatestIsvSvn =
+      VeniceAttestationPinPolicy.intelTdxQeLatestIsvSvn;
+
+  static const String _expectedReportDataZeroPaddingHex =
+      '000000000000000000000000';
+
   /// Honest scope disclosure when local key & nonce bindings passed without
-  /// full local Intel PCK certificate chain / enclave measurement pinning.
+  /// full local Intel PCK certificate chain / enclave measurement pinning
+  /// (non-strict mode only).
   static const String unchainedAttestationScopeNote =
-      'Local key & nonce checks passed — full Intel PCK chain / enclave measurements not verified locally';
+      'Local key & nonce checks passed — full Intel PCK chain and enclave code identity (MRTD/RTMR) are NOT verified locally.';
 
   /// Honest scope disclosure when the full local TDX quote + QE report + Intel
-  /// PCK certificate chain verified locally.
+  /// PCK certificate chain verified locally WITHOUT pinned MRTD/RTMR values.
   static const String verifiedChainAttestationScopeNote =
-      'TDX quote signature, QE report binding, Intel PCK certificate chain, signing key, and client nonce verified locally. Enclave MRTD/RTMR pinning and online Intel TCB/CRL collateral are not verified locally.';
+      'Genuine Intel TDX hardware and PCK certificate chain verified locally, but Venice enclave code identity (MRTD/RTMR) and online Intel TCB/CRL collateral are NOT pinned.';
+
+  /// Scope disclosure when BOTH the Intel PCK chain AND configured MRTD/RTMR
+  /// measurement pins verified locally.
+  static const String pinnedMeasurementsAttestationScopeNote =
+      'Intel TDX hardware, PCK certificate chain, pinned enclave measurements (MRTD/RTMR), signing key, and client nonce verified locally.';
+
+  static const String expectedNrasIssuer = 'https://nras.attestation.nvidia.com';
 
   static const int tdxTeeType = 0x81;
   static const int _tdxAttestationKeyTypeEcdsaP256 = 2;
@@ -59,8 +88,14 @@ class VeniceTeeService {
   static const int _tdxCertificationDataOffset = 134;
   static const int _tdReportV10Bytes = 584;
   static const int _qeReportBytes = 384;
+  static const int _qeAttributesOffset = 48;
+  static const int _qeMrEnclaveOffset = 64;
+  static const int _qeMrSignerOffset = 128;
+  static const int _qeIsvProdIdOffset = 256;
+  static const int _qeIsvSvnOffset = 258;
   static const int _qeReportDataOffset = 320;
   static const int _qeReportSignatureBytes = 64;
+  static const int _sgxAttributesDebugFlag = 0x02;
   // Quote v5 body types: 2 = TDX 1.0 TD report (584 bytes),
   // 3 = TDX 1.5 TD report (648 bytes).
   static const Map<int, int> _tdxV5BodyBytes = <int, int>{
@@ -76,6 +111,8 @@ class VeniceTeeService {
   static const String _oidEcdsaWithSha384 = '1.2.840.10045.4.3.3';
   static const String _oidRsaEncryption = '1.2.840.113549.1.1.1';
   static const String _oidSha256WithRsa = '1.2.840.113549.1.1.11';
+  static const String _oidExtKeyUsage = '2.5.29.15';
+  static const String _oidExtBasicConstraints = '2.5.29.19';
 
   static final RegExp _tdAttributesPattern = RegExp(r'^[0-9a-fA-F]{16}$');
   static final RegExp _hexOnlyPattern = RegExp(r'^[0-9a-fA-F]+$');
@@ -92,6 +129,30 @@ class VeniceTeeService {
     return (int.parse(tdAttributes.substring(0, 2), radix: 16) &
             _tdAttributesDebug) !=
         0;
+  }
+
+  /// Verifies that TDX `REPORTDATA` bytes `20..32` (hex chars `40..64`) are all
+  /// zeros, matching Venice's `[address(20) | zeros(12) | nonce(32)]` layout
+  /// (T-6).
+  static bool hasZeroReportDataPadding(String reportDataHex) {
+    final normalized = _normalizeHex(reportDataHex);
+    if (normalized.length < 64) return false;
+    return normalized.substring(40, 64) == _expectedReportDataZeroPaddingHex;
+  }
+
+  static VeniceAttestationPinPolicy _resolveEffectivePinPolicy({
+    required VeniceAttestationPinPolicy pinPolicy,
+    required bool usingDefaultIntelRoot,
+    required bool requireVerifiedChain,
+    required ParsedTdxQuote parsedTdxQuote,
+  }) {
+    if (usingDefaultIntelRoot &&
+        !pinPolicy.hasQeIdentityPolicy &&
+        (requireVerifiedChain ||
+            parsedTdxQuote.certDataType == _tdxCertDataTypeQeReport)) {
+      return pinPolicy.withDefaultIntelQe();
+    }
+    return pinPolicy;
   }
 
   /// Parses an Intel TDX quote (version 4, or version 5 with a TDX 1.0 or 1.5
@@ -185,39 +246,49 @@ class VeniceTeeService {
       ),
     );
 
-    final hasQuoteSignature = ecdsaSigBytes.any((b) => b != 0) ||
+    final hasQuoteSignature = ecdsaSigBytes.any((b) => b != 0) &&
         attPubKeyBytes.any((b) => b != 0);
 
-    bool? tdxQuoteSignatureVerified;
-    bool? qeReportBindingVerified;
-    bool? qeReportSignatureVerified;
-    bool? pckCertChainVerified;
+    bool tdxQuoteSignatureVerified = false;
+    bool qeReportBindingVerified = false;
+    bool qeReportSignatureVerified = false;
+    bool pckCertChainVerified = false;
     var certChainSignatureInvalid = false;
     String? rootCaFingerprint;
+    var certChainFingerprints = const <String>[];
+    String? qeMrSigner;
+    String? qeMrEnclave;
+    int? qeIsvProdId;
+    int? qeIsvSvn;
+    bool? qeDebugMode;
     String? cryptoError;
 
-    // 1. Local ECDSA P-256 verification of the TDX quote signature when present.
-    if (hasQuoteSignature) {
-      if (attestationKeyType != _tdxAttestationKeyTypeEcdsaP256) {
-        tdxQuoteSignatureVerified = false;
+    // 1. Local ECDSA P-256 verification of the TDX quote signature (fail-closed
+    //    if missing or all-zero).
+    if (!hasQuoteSignature) {
+      tdxQuoteSignatureVerified = false;
+      cryptoError =
+          'TDX quote is missing an ECDSA P-256 signature or attestation public key.';
+    } else if (attestationKeyType != _tdxAttestationKeyTypeEcdsaP256) {
+      tdxQuoteSignatureVerified = false;
+      cryptoError =
+          'Unsupported TDX attestation key type $attestationKeyType (expected ECDSA P-256 type 2).';
+    } else {
+      final sigValid = VeniceE2eeCrypto.verifyEcdsaP256RawSignature(
+        message: signedHeaderAndBody,
+        signature64: ecdsaSigBytes,
+        publicKey64Or65: attPubKeyBytes,
+      );
+      tdxQuoteSignatureVerified = sigValid;
+      if (!sigValid) {
         cryptoError =
-            'Unsupported TDX attestation key type $attestationKeyType (expected ECDSA P-256 type 2).';
-      } else {
-        final sigValid = VeniceE2eeCrypto.verifyEcdsaP256RawSignature(
-          message: signedHeaderAndBody,
-          signature64: ecdsaSigBytes,
-          publicKey64Or65: attPubKeyBytes,
-        );
-        tdxQuoteSignatureVerified = sigValid;
-        if (!sigValid) {
-          cryptoError =
-              'TDX quote ECDSA P-256 signature verification failed over quote header and TD report body.';
-        }
+            'TDX quote ECDSA P-256 signature verification failed over quote header and TD report body.';
       }
     }
 
-    // 2. Local QE Report binding & PCK certificate chain verification when
-    //    certDataType == 6 (Intel DCAP QE Report Certification Data).
+    // 2. Local QE Report binding & PCK certificate chain verification:
+    //    certDataType == 6 (Intel DCAP QE Report Certification Data) is
+    //    required for a verified chain.
     if (certDataType == _tdxCertDataTypeQeReport) {
       final qeResult = _verifyQeReportCertData(
         certDataBytes: certDataBytes,
@@ -230,7 +301,16 @@ class VeniceTeeService {
       pckCertChainVerified = qeResult.pckCertChainVerified;
       certChainSignatureInvalid = qeResult.certChainSignatureInvalid;
       rootCaFingerprint = qeResult.rootCaFingerprint;
+      certChainFingerprints = qeResult.certChainFingerprints;
+      qeMrSigner = qeResult.qeMrSigner;
+      qeMrEnclave = qeResult.qeMrEnclave;
+      qeIsvProdId = qeResult.qeIsvProdId;
+      qeIsvSvn = qeResult.qeIsvSvn;
+      qeDebugMode = qeResult.qeDebugMode;
       cryptoError ??= qeResult.error;
+    } else {
+      cryptoError ??=
+          'TDX quote certification data type $certDataType does not contain a QE report and PCK certificate chain (expected type 6).';
     }
 
     String readHex(int offset, int length) {
@@ -270,6 +350,12 @@ class VeniceTeeService {
       pckCertChainVerified: pckCertChainVerified,
       certChainSignatureInvalid: certChainSignatureInvalid,
       rootCaFingerprint: rootCaFingerprint,
+      certChainFingerprints: certChainFingerprints,
+      qeMrSigner: qeMrSigner,
+      qeMrEnclave: qeMrEnclave,
+      qeIsvProdId: qeIsvProdId,
+      qeIsvSvn: qeIsvSvn,
+      qeDebugMode: qeDebugMode,
       cryptoVerificationError: cryptoError,
     );
   }
@@ -282,15 +368,22 @@ class VeniceTeeService {
   /// - Local signing-key binding in `REPORTDATA[0..20]`
   /// - Local client-nonce binding in `REPORTDATA[32..64]` (`raw` or `sha256`)
   /// - Exact model match & echoed client nonce
-  /// - Hard failure if any present TDX quote signature, QE report binding,
-  ///   QE report signature, or PCK X.509 signature is cryptographically invalid.
+  /// - When [requireVerifiedChain] is `true` (default — fail-closed strict
+  ///   mode): requires full `locallyVerifiedChain`: present & valid quote
+  ///   ECDSA P-256 signature, `certDataType == 6`, valid QE report binding &
+  ///   signature, non-debug QE report, X.509 PCK chain verified to the pinned
+  ///   Intel root with valid basicConstraints/keyUsage and validity period.
+  /// - Optional [pinPolicy] checks for MRTD/RTMR allowlists, QE identity
+  ///   (MRSIGNER / ISVPRODID / ISVSVN), minimum TDX TEE TCB SVN, and local
+  ///   revocation fingerprints.
   static VeniceAttestationPolicyEvaluation evaluateE2eeAttestationPolicy(
     VeniceAttestationResult attestation,
     String expectedModelId, {
     Set<String>? trustedRootFingerprints,
     DateTime? verificationTime,
+    bool requireVerifiedChain = true,
+    VeniceAttestationPinPolicy pinPolicy = VeniceAttestationPinPolicy.unpinned,
   }) {
-    final failures = <String>[];
     final hasIntelQuote =
         attestation.intelQuote != null && attestation.intelQuote!.isNotEmpty;
     final parsedTdxQuote =
@@ -302,6 +395,28 @@ class VeniceTeeService {
                 verificationTime: verificationTime,
               )
             : attestation.parsedTdxQuote;
+
+    return _evaluateE2eeAttestationPolicyInternal(
+      attestation,
+      expectedModelId,
+      parsedTdxQuote: parsedTdxQuote,
+      usingDefaultIntelRoot: trustedRootFingerprints == null,
+      requireVerifiedChain: requireVerifiedChain,
+      pinPolicy: pinPolicy,
+    );
+  }
+
+  static VeniceAttestationPolicyEvaluation _evaluateE2eeAttestationPolicyInternal(
+    VeniceAttestationResult attestation,
+    String expectedModelId, {
+    required ParsedTdxQuote? parsedTdxQuote,
+    required bool usingDefaultIntelRoot,
+    required bool requireVerifiedChain,
+    required VeniceAttestationPinPolicy pinPolicy,
+  }) {
+    final failures = <String>[];
+    final hasIntelQuote =
+        attestation.intelQuote != null && attestation.intelQuote!.isNotEmpty;
 
     final signingKey = attestation.signingKey;
     final derivedSigningAddress =
@@ -344,7 +459,11 @@ class VeniceTeeService {
     var nonceBoundLocally = false;
     var tdxQuoteSignatureVerified = false;
     var qeReportBindingVerified = false;
+    var qeReportSignatureVerified = false;
     var pckCertChainVerified = false;
+    var measurementsPinnedAndVerified = false;
+    var qeIdentityVerified = false;
+    var tcbPolicyVerified = false;
 
     if (parsedTdxQuote == null) {
       failures.add('Intel TDX quote could not be parsed client-side.');
@@ -361,7 +480,8 @@ class VeniceTeeService {
         );
       }
 
-      // 7. Local signing-key binding in TDX REPORTDATA[0..20].
+      // 7. Local signing-key binding in TDX REPORTDATA[0..20] and zero padding
+      //    in REPORTDATA[20..32] (T-6: [address(20) | zeros(12) | nonce(32)]).
       if (signingKey != null &&
           signingKey.isNotEmpty &&
           derivedSigningAddress != null) {
@@ -370,13 +490,21 @@ class VeniceTeeService {
             'TDX REPORTDATA was not available for local signing-key binding verification.',
           );
         } else {
-          keyBoundLocally = VeniceE2eeCrypto.verifyKeyBinding(
+          final addressMatched = VeniceE2eeCrypto.verifyKeyBinding(
             signingKey,
             parsedTdxQuote.reportData,
           );
-          if (!keyBoundLocally) {
+          final paddingZeroed = hasZeroReportDataPadding(
+            parsedTdxQuote.reportData,
+          );
+          keyBoundLocally = addressMatched && paddingZeroed;
+          if (!addressMatched) {
             failures.add(
               'Signing public key does not match the TDX REPORTDATA[0..20] binding in the attestation quote.',
+            );
+          } else if (!paddingZeroed) {
+            failures.add(
+              'TDX REPORTDATA[20..32] padding bytes are non-zero (expected [address(20) | zeros(12) | nonce(32)]).',
             );
           }
         }
@@ -397,40 +525,40 @@ class VeniceTeeService {
         );
       }
 
-      // 9. Local cryptographic quote / QE / cert-chain checks (hard fail on
-      //    any invalid signature or broken QE binding).
+      // 9. Local cryptographic quote / QE / cert-chain checks.
       tdxQuoteSignatureVerified =
+          parsedTdxQuote.hasQuoteSignature &&
           parsedTdxQuote.tdxQuoteSignatureVerified == true;
       qeReportBindingVerified = parsedTdxQuote.qeReportBindingVerified == true;
+      qeReportSignatureVerified =
+          parsedTdxQuote.qeReportSignatureVerified == true;
       pckCertChainVerified = parsedTdxQuote.pckCertChainVerified == true;
 
-      if (parsedTdxQuote.tdxQuoteSignatureVerified == false) {
-        failures.add(
-          parsedTdxQuote.cryptoVerificationError ??
-              'TDX quote ECDSA P-256 signature verification failed.',
-        );
-      }
-      if (parsedTdxQuote.qeReportBindingVerified == false) {
-        failures.add(
-          parsedTdxQuote.cryptoVerificationError ??
-              'TDX QE report REPORTDATA binding does not match SHA-256(attestationPublicKey || qeAuthData).',
-        );
-      }
-      if (parsedTdxQuote.qeReportSignatureVerified == false) {
-        failures.add(
-          parsedTdxQuote.cryptoVerificationError ??
-              'TDX QE report ECDSA P-256 signature failed verification against the Leaf PCK certificate.',
-        );
-      }
-      if (parsedTdxQuote.certChainSignatureInvalid) {
-        failures.add(
-          parsedTdxQuote.cryptoVerificationError ??
-              'PCK X.509 certificate chain contains an invalid cryptographic signature.',
-        );
-      }
+      _evaluateQuoteCryptoChecks(
+        parsedTdxQuote: parsedTdxQuote,
+        requireVerifiedChain: requireVerifiedChain,
+        failures: failures,
+      );
+
+      // 10. Measurement pinning, Intel TD_QE identity (S6), and TCB policy checks.
+      final effectivePinPolicy = _resolveEffectivePinPolicy(
+        pinPolicy: pinPolicy,
+        usingDefaultIntelRoot: usingDefaultIntelRoot,
+        requireVerifiedChain: requireVerifiedChain,
+        parsedTdxQuote: parsedTdxQuote,
+      );
+      final pinEval = _evaluatePinPolicy(
+        parsedTdxQuote: parsedTdxQuote,
+        expectedModelId: expectedModelId,
+        pinPolicy: effectivePinPolicy,
+        failures: failures,
+      );
+      measurementsPinnedAndVerified = pinEval.measurementsPinnedAndVerified;
+      qeIdentityVerified = pinEval.qeIdentityVerified;
+      tcbPolicyVerified = pinEval.tcbPolicyVerified;
     }
 
-    // 10. Reported signing_address (if provided) must match derived address.
+    // 11. Reported signing_address (if provided) must match derived address.
     if (attestation.signingAddress != null &&
         attestation.signingAddress!.isNotEmpty &&
         derivedSigningAddress != null) {
@@ -442,13 +570,22 @@ class VeniceTeeService {
       }
     }
 
+    final hasFullChain = tdxQuoteSignatureVerified &&
+        parsedTdxQuote?.certDataType == _tdxCertDataTypeQeReport &&
+        qeReportBindingVerified &&
+        qeReportSignatureVerified &&
+        pckCertChainVerified;
+
+    if (requireVerifiedChain && !hasFullChain && failures.isEmpty) {
+      failures.add(
+        'Strict E2EE mode requires a locally verified Intel PCK certificate chain (locallyVerifiedChain).',
+      );
+    }
+
     final passed = failures.isEmpty;
     final trustLevel = !passed
         ? VeniceAttestationTrustLevel.failed
-        : (tdxQuoteSignatureVerified &&
-                qeReportBindingVerified &&
-                parsedTdxQuote?.qeReportSignatureVerified == true &&
-                pckCertChainVerified)
+        : hasFullChain
             ? VeniceAttestationTrustLevel.locallyVerifiedChain
             : VeniceAttestationTrustLevel.locallyBoundUnchained;
 
@@ -462,6 +599,9 @@ class VeniceTeeService {
       tdxQuoteSignatureVerified: tdxQuoteSignatureVerified,
       qeReportBindingVerified: qeReportBindingVerified,
       pckCertChainVerified: pckCertChainVerified,
+      measurementsPinnedAndVerified: measurementsPinnedAndVerified,
+      qeIdentityVerified: qeIdentityVerified,
+      tcbPolicyVerified: tcbPolicyVerified,
     );
   }
 
@@ -472,8 +612,9 @@ class VeniceTeeService {
     String expectedModelId, {
     Set<String>? trustedRootFingerprints,
     DateTime? verificationTime,
+    bool requireVerifiedChain = true,
+    VeniceAttestationPinPolicy pinPolicy = VeniceAttestationPinPolicy.unpinned,
   }) {
-    final failures = <String>[];
     final hasIntelQuote =
         attestation.intelQuote != null && attestation.intelQuote!.isNotEmpty;
     final parsedTdxQuote =
@@ -485,6 +626,28 @@ class VeniceTeeService {
                 verificationTime: verificationTime,
               )
             : attestation.parsedTdxQuote;
+
+    return _evaluateTeeAttestationPolicyInternal(
+      attestation,
+      expectedModelId,
+      parsedTdxQuote: parsedTdxQuote,
+      usingDefaultIntelRoot: trustedRootFingerprints == null,
+      requireVerifiedChain: requireVerifiedChain,
+      pinPolicy: pinPolicy,
+    );
+  }
+
+  static VeniceAttestationPolicyEvaluation _evaluateTeeAttestationPolicyInternal(
+    VeniceAttestationResult attestation,
+    String expectedModelId, {
+    required ParsedTdxQuote? parsedTdxQuote,
+    required bool usingDefaultIntelRoot,
+    required bool requireVerifiedChain,
+    required VeniceAttestationPinPolicy pinPolicy,
+  }) {
+    final failures = <String>[];
+    final hasIntelQuote =
+        attestation.intelQuote != null && attestation.intelQuote!.isNotEmpty;
 
     failures.addAll(_evaluateAttestationResponse(attestation));
 
@@ -506,7 +669,11 @@ class VeniceTeeService {
     var nonceBoundLocally = false;
     var tdxQuoteSignatureVerified = false;
     var qeReportBindingVerified = false;
+    var qeReportSignatureVerified = false;
     var pckCertChainVerified = false;
+    var measurementsPinnedAndVerified = false;
+    var qeIdentityVerified = false;
+    var tcbPolicyVerified = false;
 
     if (parsedTdxQuote == null) {
       failures.add('Intel TDX quote could not be parsed client-side.');
@@ -536,43 +703,52 @@ class VeniceTeeService {
       }
 
       tdxQuoteSignatureVerified =
+          parsedTdxQuote.hasQuoteSignature &&
           parsedTdxQuote.tdxQuoteSignatureVerified == true;
       qeReportBindingVerified = parsedTdxQuote.qeReportBindingVerified == true;
+      qeReportSignatureVerified =
+          parsedTdxQuote.qeReportSignatureVerified == true;
       pckCertChainVerified = parsedTdxQuote.pckCertChainVerified == true;
 
-      if (parsedTdxQuote.tdxQuoteSignatureVerified == false) {
-        failures.add(
-          parsedTdxQuote.cryptoVerificationError ??
-              'TDX quote ECDSA P-256 signature verification failed.',
-        );
-      }
-      if (parsedTdxQuote.qeReportBindingVerified == false) {
-        failures.add(
-          parsedTdxQuote.cryptoVerificationError ??
-              'TDX QE report REPORTDATA binding verification failed.',
-        );
-      }
-      if (parsedTdxQuote.qeReportSignatureVerified == false) {
-        failures.add(
-          parsedTdxQuote.cryptoVerificationError ??
-              'TDX QE report signature verification failed.',
-        );
-      }
-      if (parsedTdxQuote.certChainSignatureInvalid) {
-        failures.add(
-          parsedTdxQuote.cryptoVerificationError ??
-              'PCK X.509 certificate chain contains an invalid cryptographic signature.',
-        );
-      }
+      _evaluateQuoteCryptoChecks(
+        parsedTdxQuote: parsedTdxQuote,
+        requireVerifiedChain: requireVerifiedChain,
+        failures: failures,
+      );
+
+      final effectivePinPolicy = _resolveEffectivePinPolicy(
+        pinPolicy: pinPolicy,
+        usingDefaultIntelRoot: usingDefaultIntelRoot,
+        requireVerifiedChain: requireVerifiedChain,
+        parsedTdxQuote: parsedTdxQuote,
+      );
+      final pinEval = _evaluatePinPolicy(
+        parsedTdxQuote: parsedTdxQuote,
+        expectedModelId: expectedModelId,
+        pinPolicy: effectivePinPolicy,
+        failures: failures,
+      );
+      measurementsPinnedAndVerified = pinEval.measurementsPinnedAndVerified;
+      qeIdentityVerified = pinEval.qeIdentityVerified;
+      tcbPolicyVerified = pinEval.tcbPolicyVerified;
+    }
+
+    final hasFullChain = tdxQuoteSignatureVerified &&
+        parsedTdxQuote?.certDataType == _tdxCertDataTypeQeReport &&
+        qeReportBindingVerified &&
+        qeReportSignatureVerified &&
+        pckCertChainVerified;
+
+    if (requireVerifiedChain && !hasFullChain && failures.isEmpty) {
+      failures.add(
+        'Strict attestation mode requires a locally verified Intel PCK certificate chain (locallyVerifiedChain).',
+      );
     }
 
     final passed = failures.isEmpty;
     final trustLevel = !passed
         ? VeniceAttestationTrustLevel.failed
-        : (tdxQuoteSignatureVerified &&
-                qeReportBindingVerified &&
-                parsedTdxQuote?.qeReportSignatureVerified == true &&
-                pckCertChainVerified)
+        : hasFullChain
             ? VeniceAttestationTrustLevel.locallyVerifiedChain
             : VeniceAttestationTrustLevel.locallyBoundUnchained;
 
@@ -585,6 +761,199 @@ class VeniceTeeService {
       tdxQuoteSignatureVerified: tdxQuoteSignatureVerified,
       qeReportBindingVerified: qeReportBindingVerified,
       pckCertChainVerified: pckCertChainVerified,
+      measurementsPinnedAndVerified: measurementsPinnedAndVerified,
+      qeIdentityVerified: qeIdentityVerified,
+      tcbPolicyVerified: tcbPolicyVerified,
+    );
+  }
+
+  static void _evaluateQuoteCryptoChecks({
+    required ParsedTdxQuote parsedTdxQuote,
+    required bool requireVerifiedChain,
+    required List<String> failures,
+  }) {
+    if (parsedTdxQuote.qeDebugMode == true) {
+      failures.add(
+        'TDX Quoting Enclave report has SGX DEBUG mode enabled.',
+      );
+    }
+
+    // Quote signature: in strict/requireVerifiedChain mode, missing or null is
+    // ALWAYS a failure; in non-strict mode, a present invalid signature still
+    // hard-fails.
+    if (requireVerifiedChain) {
+      if (!parsedTdxQuote.hasQuoteSignature ||
+          parsedTdxQuote.tdxQuoteSignatureVerified != true) {
+        failures.add(
+          parsedTdxQuote.cryptoVerificationError ??
+              'TDX quote ECDSA P-256 signature is missing or invalid.',
+        );
+      }
+      if (parsedTdxQuote.certDataType != _tdxCertDataTypeQeReport) {
+        failures.add(
+          'TDX quote certification data type ${parsedTdxQuote.certDataType} does not include an Intel QE report and PCK certificate chain (expected type 6).',
+        );
+      } else {
+        if (parsedTdxQuote.qeReportBindingVerified != true) {
+          failures.add(
+            parsedTdxQuote.cryptoVerificationError ??
+                'TDX QE report REPORTDATA binding does not match SHA-256(attestationPublicKey || qeAuthData).',
+          );
+        }
+        if (parsedTdxQuote.qeReportSignatureVerified != true) {
+          failures.add(
+            parsedTdxQuote.cryptoVerificationError ??
+                'TDX QE report ECDSA P-256 signature failed verification against the Leaf PCK certificate.',
+          );
+        }
+        if (parsedTdxQuote.pckCertChainVerified != true) {
+          failures.add(
+            parsedTdxQuote.cryptoVerificationError ??
+                'PCK X.509 certificate chain did not verify to the pinned Intel SGX Root CA.',
+          );
+        }
+      }
+    } else {
+      // Non-strict mode still hard-fails on any cryptographically invalid
+      // signature, broken QE binding, or malformed/invalid cert chain.
+      if (parsedTdxQuote.hasQuoteSignature &&
+          parsedTdxQuote.tdxQuoteSignatureVerified != true) {
+        failures.add(
+          parsedTdxQuote.cryptoVerificationError ??
+              'TDX quote ECDSA P-256 signature verification failed.',
+        );
+      }
+      if (parsedTdxQuote.certDataType == _tdxCertDataTypeQeReport) {
+        if (parsedTdxQuote.qeReportBindingVerified != true) {
+          failures.add(
+            parsedTdxQuote.cryptoVerificationError ??
+                'TDX QE report REPORTDATA binding verification failed.',
+          );
+        }
+        if (parsedTdxQuote.qeReportSignatureVerified != true) {
+          failures.add(
+            parsedTdxQuote.cryptoVerificationError ??
+                'TDX QE report signature verification failed.',
+          );
+        }
+        if (parsedTdxQuote.certChainSignatureInvalid) {
+          failures.add(
+            parsedTdxQuote.cryptoVerificationError ??
+                'PCK X.509 certificate chain is invalid or malformed.',
+          );
+        }
+      }
+    }
+  }
+
+  static ({
+    bool measurementsPinnedAndVerified,
+    bool qeIdentityVerified,
+    bool tcbPolicyVerified,
+  }) _evaluatePinPolicy({
+    required ParsedTdxQuote parsedTdxQuote,
+    required String expectedModelId,
+    required VeniceAttestationPinPolicy pinPolicy,
+    required List<String> failures,
+  }) {
+    var measurementsPinnedAndVerified = false;
+    final applicablePins = pinPolicy.measurementPins
+        .where((p) => p.appliesToModel(expectedModelId) && p.hasAnyMeasurement)
+        .toList();
+    if (applicablePins.isNotEmpty) {
+      final matched = applicablePins.any((p) => p.matchesQuote(parsedTdxQuote));
+      if (matched) {
+        measurementsPinnedAndVerified = true;
+      } else {
+        failures.add(
+          'TDX enclave measurements (MRTD/RTMR) do not match any pinned allowlist entry for $expectedModelId.',
+        );
+      }
+    } else if (pinPolicy.requireMeasurementPin) {
+      failures.add(
+        'Enclave measurement pinning is required, but no MRTD/RTMR allowlist entries are configured for $expectedModelId.',
+      );
+    }
+
+    var qeIdentityVerified = false;
+    if (pinPolicy.hasQeIdentityPolicy) {
+      var qeOk = true;
+      if (pinPolicy.allowedQeMrSigners.isNotEmpty) {
+        final allowed = pinPolicy.allowedQeMrSigners.map(_normalizeHex).toSet();
+        final actual = parsedTdxQuote.qeMrSigner != null
+            ? _normalizeHex(parsedTdxQuote.qeMrSigner!)
+            : '';
+        if (actual.isEmpty || !allowed.contains(actual)) {
+          qeOk = false;
+          failures.add(
+            'Quoting Enclave MRSIGNER does not match the pinned Intel QE identity allowlist.',
+          );
+        }
+      }
+      if (pinPolicy.expectedQeIsvProdId != null) {
+        if (parsedTdxQuote.qeIsvProdId != pinPolicy.expectedQeIsvProdId) {
+          qeOk = false;
+          failures.add(
+            'Quoting Enclave ISVPRODID (${parsedTdxQuote.qeIsvProdId}) does not match expected ${pinPolicy.expectedQeIsvProdId}.',
+          );
+        }
+      }
+      if (pinPolicy.minQeIsvSvn != null) {
+        if (parsedTdxQuote.qeIsvSvn == null ||
+            parsedTdxQuote.qeIsvSvn! < pinPolicy.minQeIsvSvn!) {
+          qeOk = false;
+          failures.add(
+            'Quoting Enclave ISVSVN (${parsedTdxQuote.qeIsvSvn}) is below minimum required ${pinPolicy.minQeIsvSvn}.',
+          );
+        }
+      }
+      qeIdentityVerified = qeOk;
+    }
+
+    var tcbPolicyVerified = false;
+    if (pinPolicy.hasTcbPolicy) {
+      var tcbOk = true;
+      if (pinPolicy.minTeeTcbSvn != null) {
+        final minSvn = pinPolicy.minTeeTcbSvn!;
+        final actualSvn = VeniceE2eeCrypto.parseHex(parsedTdxQuote.teeTcbSvn);
+        if (minSvn.length != 16 || actualSvn == null || actualSvn.length != 16) {
+          tcbOk = false;
+          failures.add('TDX TEE TCB SVN is malformed or cannot be compared.');
+        } else {
+          for (var i = 0; i < 16; i++) {
+            if (actualSvn[i] < minSvn[i]) {
+              tcbOk = false;
+              failures.add(
+                'TDX TEE TCB SVN component $i (${actualSvn[i]}) is below minimum required ${minSvn[i]}.',
+              );
+              break;
+            }
+          }
+        }
+      }
+      if (pinPolicy.revokedCertFingerprints.isNotEmpty) {
+        final revoked =
+            pinPolicy.revokedCertFingerprints.map(_normalizeHex).toSet();
+        final chainFps = <String>{
+          ...parsedTdxQuote.certChainFingerprints.map(_normalizeHex),
+          if (parsedTdxQuote.rootCaFingerprint != null)
+            _normalizeHex(parsedTdxQuote.rootCaFingerprint!),
+        };
+        final hit = chainFps.intersection(revoked);
+        if (hit.isNotEmpty) {
+          tcbOk = false;
+          failures.add(
+            'PCK certificate chain contains a revoked certificate (${hit.first}).',
+          );
+        }
+      }
+      tcbPolicyVerified = tcbOk;
+    }
+
+    return (
+      measurementsPinnedAndVerified: measurementsPinnedAndVerified,
+      qeIdentityVerified: qeIdentityVerified,
+      tcbPolicyVerified: tcbPolicyVerified,
     );
   }
 
@@ -597,7 +966,10 @@ class VeniceTeeService {
     final baseUrl = _normalizeBaseUrl(apiUrl);
     final response = await dio.get<dynamic>(
       '$baseUrl/models',
-      options: Options(headers: _authHeaders(apiKey)),
+      options: Options(
+        headers: _authHeaders(apiKey),
+        followRedirects: false,
+      ),
     );
 
     final dynamic body = response.data is String
@@ -639,6 +1011,8 @@ class VeniceTeeService {
     required String modelId,
     Set<String>? trustedRootFingerprints,
     DateTime? verificationTime,
+    bool requireVerifiedChain = true,
+    VeniceAttestationPinPolicy pinPolicy = VeniceAttestationPinPolicy.unpinned,
   }) async {
     final baseUrl = _normalizeBaseUrl(apiUrl);
     final clientNonce = VeniceE2eeCrypto.generateSecureNonceHex(32);
@@ -649,7 +1023,10 @@ class VeniceTeeService {
         'model': modelId,
         'nonce': clientNonce,
       },
-      options: Options(headers: _authHeaders(apiKey)),
+      options: Options(
+        headers: _authHeaders(apiKey),
+        followRedirects: false,
+      ),
     );
 
     final dynamic rawData = response.data is String
@@ -668,6 +1045,8 @@ class VeniceTeeService {
       expectedModelId: modelId,
       trustedRootFingerprints: trustedRootFingerprints,
       verificationTime: verificationTime,
+      requireVerifiedChain: requireVerifiedChain,
+      pinPolicy: pinPolicy,
     );
   }
 
@@ -680,6 +1059,8 @@ class VeniceTeeService {
     DateTime? fetchedAt,
     Set<String>? trustedRootFingerprints,
     DateTime? verificationTime,
+    bool requireVerifiedChain = true,
+    VeniceAttestationPinPolicy pinPolicy = VeniceAttestationPinPolicy.unpinned,
   }) {
     final intelQuote = _nonEmptyString(responseJson['intel_quote']);
     final parsedTdxQuote = intelQuote != null
@@ -732,9 +1113,13 @@ class VeniceTeeService {
       fetchedAt: fetchedAt ?? DateTime.now().toUtc(),
     );
 
-    final evaluation = evaluateE2eeAttestationPolicy(
+    final evaluation = _evaluateE2eeAttestationPolicyInternal(
       preliminary,
       expectedModelId,
+      parsedTdxQuote: parsedTdxQuote,
+      usingDefaultIntelRoot: trustedRootFingerprints == null,
+      requireVerifiedChain: requireVerifiedChain,
+      pinPolicy: pinPolicy,
     );
 
     return preliminary.copyWith(
@@ -744,6 +1129,9 @@ class VeniceTeeService {
       tdxQuoteSignatureVerified: evaluation.tdxQuoteSignatureVerified,
       qeReportBindingVerified: evaluation.qeReportBindingVerified,
       pckCertChainVerified: evaluation.pckCertChainVerified,
+      measurementsPinnedAndVerified: evaluation.measurementsPinnedAndVerified,
+      qeIdentityVerified: evaluation.qeIdentityVerified,
+      tcbPolicyVerified: evaluation.tcbPolicyVerified,
       trustLevel: evaluation.trustLevel,
       policyPassed: evaluation.passed,
       policyFailures: evaluation.failures,
@@ -765,7 +1153,9 @@ class VeniceTeeService {
     required String requestId,
     required String expectedSigningAddress,
     required String expectedContent,
+    String? expectedReasoning,
     String? expectedRequest,
+    String? expectedRawResponse,
   }) async {
     final now = DateTime.now().toUtc();
     final normalizedExpected = _normalizeHex(expectedSigningAddress);
@@ -789,7 +1179,10 @@ class VeniceTeeService {
           'request_id': requestId,
           'model': modelId,
         },
-        options: Options(headers: _authHeaders(apiKey)),
+        options: Options(
+          headers: _authHeaders(apiKey),
+          followRedirects: false,
+        ),
       );
 
       final dynamic rawData = response.data is String
@@ -847,14 +1240,57 @@ class VeniceTeeService {
         );
       }
 
-      return VeniceE2eeCrypto.verifyResponseSignature(
+      final result = VeniceE2eeCrypto.verifyResponseSignature(
         signedText: signedText,
         signatureHex: signatureHex,
         expectedSigningAddress: normalizedExpected,
         expectedContent: expectedContent,
         expectedRequest: expectedRequest,
+        expectedRawResponse: expectedRawResponse,
         requestId: requestId,
       );
+
+      final hasReasoning =
+          expectedReasoning != null && expectedReasoning.isNotEmpty;
+      if (!hasReasoning) {
+        return result;
+      }
+
+      final combinedReasoningAndContent = '$expectedReasoning$expectedContent';
+      if (!result.verified && result.recoveredAddress == normalizedExpected) {
+        final combinedResult = VeniceE2eeCrypto.verifyResponseSignature(
+          signedText: signedText,
+          signatureHex: signatureHex,
+          expectedSigningAddress: normalizedExpected,
+          expectedContent: combinedReasoningAndContent,
+          expectedRequest: expectedRequest,
+          expectedRawResponse: expectedRawResponse,
+          requestId: requestId,
+        );
+        if (combinedResult.verified) {
+          return combinedResult.copyWith(reasoningCoveredBySignature: true);
+        }
+        return result;
+      }
+
+      if (result.verified) {
+        final bool coversReasoning;
+        if (expectedRequest != null) {
+          final requestHash = _sha256Hex(expectedRequest);
+          final rawPair = expectedRawResponse != null
+              ? '$requestHash:${_sha256Hex(expectedRawResponse)}'
+              : null;
+          final combinedPair =
+              '$requestHash:${_sha256Hex(combinedReasoningAndContent)}';
+          coversReasoning = (rawPair != null && signedText == rawPair) ||
+              signedText == combinedPair;
+        } else {
+          coversReasoning = signedText == combinedReasoningAndContent;
+        }
+        return result.copyWith(reasoningCoveredBySignature: coversReasoning);
+      }
+
+      return result;
     } on DioException catch (e) {
       final statusCode = e.response?.statusCode;
       return VeniceSignatureVerificationResult(
@@ -904,6 +1340,16 @@ class VeniceTeeService {
       );
     }
 
+    final jwksUri = Uri.tryParse(jwksUrl);
+    if (jwksUri == null || jwksUri.scheme.toLowerCase() != 'https') {
+      return NvidiaNrasVerificationResult(
+        verified: false,
+        gpuArch: defaultArch,
+        error: 'NVIDIA NRAS JWKS URL must use HTTPS.',
+        checkedAt: now,
+      );
+    }
+
     try {
       final response = await dio.post<dynamic>(
         nrasAttestUrl,
@@ -913,6 +1359,7 @@ class VeniceTeeService {
             'accept': 'application/json',
             'content-type': 'application/json',
           },
+          followRedirects: false,
         ),
       );
 
@@ -977,6 +1424,7 @@ class VeniceTeeService {
         jwksUrl,
         options: Options(
           headers: const <String, String>{'accept': 'application/json'},
+          followRedirects: false,
         ),
       );
       final dynamic rawJwks = jwksResponse.data is String
@@ -1009,6 +1457,17 @@ class VeniceTeeService {
           rawSummary: _buildNrasSummary(claims),
           error:
               'No matching signing key found in NVIDIA NRAS JWKS for kid "$kid".',
+          checkedAt: now,
+        );
+      }
+
+      final jwkUse = _nonEmptyString(matchedJwk['use']);
+      if (jwkUse != null && jwkUse != 'sig') {
+        return NvidiaNrasVerificationResult(
+          verified: false,
+          gpuArch: defaultArch ?? _nonEmptyString(claims['hwmodel']),
+          rawSummary: _buildNrasSummary(claims),
+          error: 'NRAS JWK key use "$jwkUse" is not valid for signature verification.',
           checkedAt: now,
         );
       }
@@ -1046,10 +1505,34 @@ class VeniceTeeService {
         );
       }
 
-      // Check token validity timestamps if present (60s clock skew allowance).
+      // Enforce issuer (iss) strictly (R15).
+      final iss = _nonEmptyString(claims['iss'])?.replaceAll(RegExp(r'/+$'), '');
+      if (iss != expectedNrasIssuer) {
+        return NvidiaNrasVerificationResult(
+          verified: false,
+          signatureVerified: true,
+          gpuArch: defaultArch ?? _nonEmptyString(claims['hwmodel']),
+          rawSummary: _buildNrasSummary(claims),
+          error:
+              'NVIDIA NRAS JWT issuer "${iss ?? 'missing'}" does not match expected "$expectedNrasIssuer".',
+          checkedAt: now,
+        );
+      }
+
+      // Enforce required expiration (exp) and optional nbf (60s clock skew) (R15).
       final nowEpochSec = now.millisecondsSinceEpoch ~/ 1000;
       final exp = _asNullableInt(claims['exp']);
-      if (exp != null && nowEpochSec > exp + 60) {
+      if (exp == null) {
+        return NvidiaNrasVerificationResult(
+          verified: false,
+          signatureVerified: true,
+          gpuArch: defaultArch ?? _nonEmptyString(claims['hwmodel']),
+          rawSummary: _buildNrasSummary(claims),
+          error: 'NVIDIA NRAS JWT token is missing required exp claim.',
+          checkedAt: now,
+        );
+      }
+      if (nowEpochSec > exp + 60) {
         return NvidiaNrasVerificationResult(
           verified: false,
           signatureVerified: true,
@@ -1207,7 +1690,48 @@ class VeniceTeeService {
     if (qeCertStart + qeCertDataSize > certDataBytes.length) {
       return const _QeVerificationResult(
         qeReportBindingVerified: false,
+        qeReportSignatureVerified: false,
+        pckCertChainVerified: false,
+        certChainSignatureInvalid: true,
         error: 'TDX QE certification data size exceeds quote signature block.',
+      );
+    }
+    for (var i = qeCertStart + qeCertDataSize; i < certDataBytes.length; i++) {
+      if (certDataBytes[i] != 0) {
+        return const _QeVerificationResult(
+          qeReportBindingVerified: false,
+          qeReportSignatureVerified: false,
+          pckCertChainVerified: false,
+          certChainSignatureInvalid: true,
+          error:
+              'TDX QE certification data contains unexpected trailing bytes.',
+        );
+      }
+    }
+
+    // Extract Quoting Enclave identity metadata from the 384-byte SGX report.
+    final qeReportView = ByteData.sublistView(qeReport);
+    final qeDebugMode = (qeReport[_qeAttributesOffset] & _sgxAttributesDebugFlag) != 0;
+    final qeMrEnclave = VeniceE2eeCrypto.bytesToHex(
+      qeReport.sublist(_qeMrEnclaveOffset, _qeMrEnclaveOffset + 32),
+    );
+    final qeMrSigner = VeniceE2eeCrypto.bytesToHex(
+      qeReport.sublist(_qeMrSignerOffset, _qeMrSignerOffset + 32),
+    );
+    final qeIsvProdId = qeReportView.getUint16(_qeIsvProdIdOffset, Endian.little);
+    final qeIsvSvn = qeReportView.getUint16(_qeIsvSvnOffset, Endian.little);
+
+    if (qeDebugMode) {
+      return _QeVerificationResult(
+        qeReportBindingVerified: false,
+        qeReportSignatureVerified: false,
+        pckCertChainVerified: false,
+        qeMrSigner: qeMrSigner,
+        qeMrEnclave: qeMrEnclave,
+        qeIsvProdId: qeIsvProdId,
+        qeIsvSvn: qeIsvSvn,
+        qeDebugMode: true,
+        error: 'TDX Quoting Enclave report has SGX DEBUG mode enabled.',
       );
     }
 
@@ -1231,18 +1755,33 @@ class VeniceTeeService {
       actualQeReportDataHash,
     );
     if (!bindingOk) {
-      return const _QeVerificationResult(
+      return _QeVerificationResult(
         qeReportBindingVerified: false,
+        qeReportSignatureVerified: false,
+        pckCertChainVerified: false,
+        qeMrSigner: qeMrSigner,
+        qeMrEnclave: qeMrEnclave,
+        qeIsvProdId: qeIsvProdId,
+        qeIsvSvn: qeIsvSvn,
+        qeDebugMode: qeDebugMode,
         error:
             'TDX QE report REPORTDATA[0..32] does not match SHA-256(attestationPublicKey || qeAuthData).',
       );
     }
 
     if (qeCertDataType != _tdxCertDataTypePckCertChain) {
-      // QE report binding passed, but PCK PEM chain is not embedded inline.
-      return const _QeVerificationResult(
+      return _QeVerificationResult(
         qeReportBindingVerified: true,
+        qeReportSignatureVerified: false,
         pckCertChainVerified: false,
+        certChainSignatureInvalid: true,
+        qeMrSigner: qeMrSigner,
+        qeMrEnclave: qeMrEnclave,
+        qeIsvProdId: qeIsvProdId,
+        qeIsvSvn: qeIsvSvn,
+        qeDebugMode: qeDebugMode,
+        error:
+            'TDX QE certification data type $qeCertDataType is not an embedded PEM PCK certificate chain (expected type 5).',
       );
     }
 
@@ -1254,17 +1793,33 @@ class VeniceTeeService {
     try {
       pemBundle = utf8.decode(qeCertBytes);
     } catch (_) {
-      return const _QeVerificationResult(
+      return _QeVerificationResult(
         qeReportBindingVerified: true,
+        qeReportSignatureVerified: false,
         pckCertChainVerified: false,
+        certChainSignatureInvalid: true,
+        qeMrSigner: qeMrSigner,
+        qeMrEnclave: qeMrEnclave,
+        qeIsvProdId: qeIsvProdId,
+        qeIsvSvn: qeIsvSvn,
+        qeDebugMode: qeDebugMode,
+        error: 'PCK certificate chain payload is not valid UTF-8 PEM.',
       );
     }
 
     final certDers = _extractPemCertificates(pemBundle);
-    if (certDers.isEmpty) {
-      return const _QeVerificationResult(
+    if (certDers == null || certDers.isEmpty) {
+      return _QeVerificationResult(
         qeReportBindingVerified: true,
+        qeReportSignatureVerified: false,
         pckCertChainVerified: false,
+        certChainSignatureInvalid: true,
+        qeMrSigner: qeMrSigner,
+        qeMrEnclave: qeMrEnclave,
+        qeIsvProdId: qeIsvProdId,
+        qeIsvSvn: qeIsvSvn,
+        qeDebugMode: qeDebugMode,
+        error: 'PCK certificate chain PEM bundle is empty or malformed.',
       );
     }
 
@@ -1272,21 +1827,143 @@ class VeniceTeeService {
     for (final der in certDers) {
       final parsed = _parseX509Certificate(der);
       if (parsed == null) {
-        return const _QeVerificationResult(
+        return _QeVerificationResult(
           qeReportBindingVerified: true,
+          qeReportSignatureVerified: false,
           pckCertChainVerified: false,
+          certChainSignatureInvalid: true,
+          qeMrSigner: qeMrSigner,
+          qeMrEnclave: qeMrEnclave,
+          qeIsvProdId: qeIsvProdId,
+          qeIsvSvn: qeIsvSvn,
+          qeDebugMode: qeDebugMode,
+          error: 'Failed to parse X.509 certificate in PCK certificate chain.',
         );
       }
       certs.add(parsed);
     }
 
-    // Verify QE report ECDSA P-256 signature using the Leaf PCK certificate.
-    final leaf = certs.first;
-    if (leaf.ecPublicKeyBytes == null || leaf.ecCurveOid != _oidPrime256v1) {
-      return const _QeVerificationResult(
+    if (certs.length < 2) {
+      return _QeVerificationResult(
         qeReportBindingVerified: true,
         qeReportSignatureVerified: false,
         pckCertChainVerified: false,
+        certChainSignatureInvalid: true,
+        qeMrSigner: qeMrSigner,
+        qeMrEnclave: qeMrEnclave,
+        qeIsvProdId: qeIsvProdId,
+        qeIsvSvn: qeIsvSvn,
+        qeDebugMode: qeDebugMode,
+        error:
+            'PCK certificate chain must contain at least a Leaf PCK certificate and an issuing CA certificate.',
+      );
+    }
+
+    final certChainFingerprints = List<String>.unmodifiable(
+      certs.map(
+        (c) => VeniceE2eeCrypto.bytesToHex(
+          VeniceE2eeCrypto.sha256Bytes(c.rawDer),
+        ),
+      ),
+    );
+
+    // Enforce X.509 basicConstraints (CA/pathLen) and keyUsage across chain (R1 / B4).
+    final leaf = certs.first;
+    if (leaf.isCa == true) {
+      return _QeVerificationResult(
+        qeReportBindingVerified: true,
+        qeReportSignatureVerified: false,
+        pckCertChainVerified: false,
+        certChainSignatureInvalid: true,
+        certChainFingerprints: certChainFingerprints,
+        qeMrSigner: qeMrSigner,
+        qeMrEnclave: qeMrEnclave,
+        qeIsvProdId: qeIsvProdId,
+        qeIsvSvn: qeIsvSvn,
+        qeDebugMode: qeDebugMode,
+        error: 'Leaf PCK certificate must not have basicConstraints CA=true.',
+      );
+    }
+    if (!leaf.hasKeyUsage || !leaf.keyUsageDigitalSignature) {
+      return _QeVerificationResult(
+        qeReportBindingVerified: true,
+        qeReportSignatureVerified: false,
+        pckCertChainVerified: false,
+        certChainSignatureInvalid: true,
+        certChainFingerprints: certChainFingerprints,
+        qeMrSigner: qeMrSigner,
+        qeMrEnclave: qeMrEnclave,
+        qeIsvProdId: qeIsvProdId,
+        qeIsvSvn: qeIsvSvn,
+        qeDebugMode: qeDebugMode,
+        error:
+            'Leaf PCK certificate is missing required keyUsage digitalSignature.',
+      );
+    }
+    for (var i = 1; i < certs.length; i++) {
+      final ca = certs[i];
+      if (!ca.hasBasicConstraints || ca.isCa != true) {
+        return _QeVerificationResult(
+          qeReportBindingVerified: true,
+          qeReportSignatureVerified: false,
+          pckCertChainVerified: false,
+          certChainSignatureInvalid: true,
+          certChainFingerprints: certChainFingerprints,
+          qeMrSigner: qeMrSigner,
+          qeMrEnclave: qeMrEnclave,
+          qeIsvProdId: qeIsvProdId,
+          qeIsvSvn: qeIsvSvn,
+          qeDebugMode: qeDebugMode,
+          error:
+              'Issuing CA certificate at depth $i is missing basicConstraints CA=true.',
+        );
+      }
+      if (ca.pathLenConstraint != null && (i - 1) > ca.pathLenConstraint!) {
+        return _QeVerificationResult(
+          qeReportBindingVerified: true,
+          qeReportSignatureVerified: false,
+          pckCertChainVerified: false,
+          certChainSignatureInvalid: true,
+          certChainFingerprints: certChainFingerprints,
+          qeMrSigner: qeMrSigner,
+          qeMrEnclave: qeMrEnclave,
+          qeIsvProdId: qeIsvProdId,
+          qeIsvSvn: qeIsvSvn,
+          qeDebugMode: qeDebugMode,
+          error:
+              'Issuing CA certificate at depth $i violates pathLenConstraint (${ca.pathLenConstraint}).',
+        );
+      }
+      if (!ca.hasKeyUsage || !ca.keyUsageKeyCertSign) {
+        return _QeVerificationResult(
+          qeReportBindingVerified: true,
+          qeReportSignatureVerified: false,
+          pckCertChainVerified: false,
+          certChainSignatureInvalid: true,
+          certChainFingerprints: certChainFingerprints,
+          qeMrSigner: qeMrSigner,
+          qeMrEnclave: qeMrEnclave,
+          qeIsvProdId: qeIsvProdId,
+          qeIsvSvn: qeIsvSvn,
+          qeDebugMode: qeDebugMode,
+          error:
+              'Issuing CA certificate at depth $i is missing required keyUsage keyCertSign.',
+        );
+      }
+    }
+
+    // Verify QE report ECDSA P-256 signature using the Leaf PCK certificate.
+    if (leaf.ecPublicKeyBytes == null || leaf.ecCurveOid != _oidPrime256v1) {
+      return _QeVerificationResult(
+        qeReportBindingVerified: true,
+        qeReportSignatureVerified: false,
+        pckCertChainVerified: false,
+        certChainFingerprints: certChainFingerprints,
+        qeMrSigner: qeMrSigner,
+        qeMrEnclave: qeMrEnclave,
+        qeIsvProdId: qeIsvProdId,
+        qeIsvSvn: qeIsvSvn,
+        qeDebugMode: qeDebugMode,
         error: 'Leaf PCK certificate does not contain a valid P-256 public key.',
       );
     }
@@ -1296,10 +1973,16 @@ class VeniceTeeService {
       publicKey64Or65: leaf.ecPublicKeyBytes!,
     );
     if (!qeSigValid) {
-      return const _QeVerificationResult(
+      return _QeVerificationResult(
         qeReportBindingVerified: true,
         qeReportSignatureVerified: false,
         pckCertChainVerified: false,
+        certChainFingerprints: certChainFingerprints,
+        qeMrSigner: qeMrSigner,
+        qeMrEnclave: qeMrEnclave,
+        qeIsvProdId: qeIsvProdId,
+        qeIsvSvn: qeIsvSvn,
+        qeDebugMode: qeDebugMode,
         error:
             'TDX QE report ECDSA P-256 signature failed verification against the Leaf PCK certificate.',
       );
@@ -1326,21 +2009,33 @@ class VeniceTeeService {
         child.issuerDer,
         parent.subjectDer,
       )) {
-        return const _QeVerificationResult(
+        return _QeVerificationResult(
           qeReportBindingVerified: true,
           qeReportSignatureVerified: true,
           pckCertChainVerified: false,
           certChainSignatureInvalid: true,
+          certChainFingerprints: certChainFingerprints,
+          qeMrSigner: qeMrSigner,
+          qeMrEnclave: qeMrEnclave,
+          qeIsvProdId: qeIsvProdId,
+          qeIsvSvn: qeIsvSvn,
+          qeDebugMode: qeDebugMode,
           error:
               'PCK certificate chain issuer DN does not match parent subject DN.',
         );
       }
       if (!_verifyX509CertificateSignature(child, parent)) {
-        return const _QeVerificationResult(
+        return _QeVerificationResult(
           qeReportBindingVerified: true,
           qeReportSignatureVerified: true,
           pckCertChainVerified: false,
           certChainSignatureInvalid: true,
+          certChainFingerprints: certChainFingerprints,
+          qeMrSigner: qeMrSigner,
+          qeMrEnclave: qeMrEnclave,
+          qeIsvProdId: qeIsvProdId,
+          qeIsvSvn: qeIsvSvn,
+          qeDebugMode: qeDebugMode,
           error:
               'PCK X.509 certificate signature failed verification against parent CA certificate.',
         );
@@ -1348,9 +2043,7 @@ class VeniceTeeService {
     }
 
     final topCert = certs.last;
-    var rootFingerprint = VeniceE2eeCrypto.bytesToHex(
-      VeniceE2eeCrypto.sha256Bytes(topCert.rawDer),
-    );
+    var rootFingerprint = certChainFingerprints.last;
     var rootPinned = false;
 
     final topIsSelfIssued = VeniceE2eeCrypto.constantTimeEquals(
@@ -1365,6 +2058,12 @@ class VeniceTeeService {
           pckCertChainVerified: false,
           certChainSignatureInvalid: true,
           rootCaFingerprint: rootFingerprint,
+          certChainFingerprints: certChainFingerprints,
+          qeMrSigner: qeMrSigner,
+          qeMrEnclave: qeMrEnclave,
+          qeIsvProdId: qeIsvProdId,
+          qeIsvSvn: qeIsvSvn,
+          qeDebugMode: qeDebugMode,
           error: 'Root CA certificate self-signature verification failed.',
         );
       }
@@ -1383,24 +2082,50 @@ class VeniceTeeService {
       }
     }
 
+    String? chainError;
+    if (!allWithinValidity) {
+      chainError = 'One or more certificates in the PCK chain are expired or not yet valid.';
+    } else if (!rootPinned) {
+      chainError =
+          'PCK certificate chain root CA ($rootFingerprint) is not in the pinned trusted Intel SGX Root CA set.';
+    }
+
     return _QeVerificationResult(
       qeReportBindingVerified: true,
       qeReportSignatureVerified: true,
       pckCertChainVerified: rootPinned && allWithinValidity,
-      certChainSignatureInvalid: false,
+      certChainSignatureInvalid: !allWithinValidity,
       rootCaFingerprint: rootFingerprint,
+      certChainFingerprints: certChainFingerprints,
+      qeMrSigner: qeMrSigner,
+      qeMrEnclave: qeMrEnclave,
+      qeIsvProdId: qeIsvProdId,
+      qeIsvSvn: qeIsvSvn,
+      qeDebugMode: qeDebugMode,
+      error: chainError,
     );
   }
 
-  static List<Uint8List> _extractPemCertificates(String pemBundle) {
+  static List<Uint8List>? _extractPemCertificates(String pemBundle) {
+    final trimmed = pemBundle.replaceAll('\x00', '').trim();
+    if (trimmed.isEmpty) return null;
+    final matches = _pemCertPattern.allMatches(trimmed).toList();
+    if (matches.isEmpty) return null;
+
+    // Reject any non-whitespace garbage outside PEM certificate blocks.
+    final stripped = trimmed.replaceAll(_pemCertPattern, '').trim();
+    if (stripped.isNotEmpty) return null;
+
     final out = <Uint8List>[];
-    for (final match in _pemCertPattern.allMatches(pemBundle)) {
+    for (final match in matches) {
       final body = match.group(1)?.replaceAll(RegExp(r'\s+'), '') ?? '';
-      if (body.isEmpty) continue;
+      if (body.isEmpty) return null;
       try {
-        out.add(Uint8List.fromList(base64.decode(base64.normalize(body))));
+        final decoded = base64.decode(base64.normalize(body));
+        if (decoded.isEmpty) return null;
+        out.add(Uint8List.fromList(decoded));
       } catch (_) {
-        return const <Uint8List>[];
+        return null;
       }
     }
     return out;
@@ -1408,10 +2133,14 @@ class VeniceTeeService {
 
   static _ParsedX509Certificate? _parseX509Certificate(Uint8List derBytes) {
     try {
-      final rootObj = ASN1Parser(derBytes).nextObject();
+      final parser = ASN1Parser(derBytes);
+      final rootObj = parser.nextObject();
+      if (parser.hasNext()) {
+        return null;
+      }
       if (rootObj is! ASN1Sequence ||
           rootObj.elements == null ||
-          rootObj.elements!.length < 3) {
+          rootObj.elements!.length != 3) {
         return null;
       }
       final tbsObj = rootObj.elements![0];
@@ -1437,8 +2166,14 @@ class VeniceTeeService {
 
       final tbsElements = tbsObj.elements!;
       var idx = 0;
+      var x509Version = 0;
       // Optional explicit [0] version tag (0xA0).
       if (tbsElements.isNotEmpty && tbsElements[0].tag == 0xA0) {
+        final versionValBytes = tbsElements[0].valueBytes;
+        if (versionValBytes == null) return null;
+        final verObj = ASN1Parser(versionValBytes).nextObject();
+        if (verObj is! ASN1Integer || verObj.integer == null) return null;
+        x509Version = verObj.integer!.toInt();
         idx = 1;
       }
       if (tbsElements.length < idx + 6) return null;
@@ -1506,6 +2241,104 @@ class VeniceTeeService {
         }
       }
 
+      // Parse X.509 v3 extensions ([3] EXPLICIT SEQUENCE OF Extension).
+      var hasBasicConstraints = false;
+      bool? isCa;
+      int? pathLenConstraint;
+      var hasKeyUsage = false;
+      var keyUsageDigitalSignature = false;
+      var keyUsageKeyCertSign = false;
+
+      for (var i = idx + 6; i < tbsElements.length; i++) {
+        final elem = tbsElements[i];
+        if (elem.tag == 0xA3) {
+          if (x509Version != 2 || elem.valueBytes == null) {
+            return null;
+          }
+          final extParser = ASN1Parser(elem.valueBytes!);
+          final extSeq = extParser.nextObject();
+          if (extSeq is! ASN1Sequence ||
+              extSeq.elements == null ||
+              extParser.hasNext()) {
+            return null;
+          }
+          for (final extItem in extSeq.elements!) {
+            if (extItem is! ASN1Sequence ||
+                extItem.elements == null ||
+                extItem.elements!.length < 2 ||
+                extItem.elements!.length > 3) {
+              return null;
+            }
+            final extOidObj = extItem.elements![0];
+            if (extOidObj is! ASN1ObjectIdentifier ||
+                extOidObj.objectIdentifierAsString == null) {
+              return null;
+            }
+            final extOid = extOidObj.objectIdentifierAsString!;
+            final extValObj = extItem.elements!.last;
+            if (extItem.elements!.length == 3 &&
+                extItem.elements![1] is! ASN1Boolean) {
+              return null;
+            }
+            if (extValObj is! ASN1OctetString || extValObj.octets == null) {
+              return null;
+            }
+
+            if (extOid == _oidExtBasicConstraints) {
+              final bcParser = ASN1Parser(extValObj.octets!);
+              final bcSeq = bcParser.nextObject();
+              if (bcSeq is! ASN1Sequence ||
+                  bcSeq.elements == null ||
+                  bcParser.hasNext()) {
+                return null;
+              }
+              hasBasicConstraints = true;
+              var caVal = false;
+              int? pathLen;
+              var bcIdx = 0;
+              if (bcIdx < bcSeq.elements!.length &&
+                  bcSeq.elements![bcIdx] is ASN1Boolean) {
+                caVal =
+                    (bcSeq.elements![bcIdx] as ASN1Boolean).boolValue ??
+                        false;
+                bcIdx++;
+              }
+              if (bcIdx < bcSeq.elements!.length) {
+                if (bcSeq.elements![bcIdx] is! ASN1Integer) return null;
+                final rawPathLen =
+                    (bcSeq.elements![bcIdx] as ASN1Integer).integer;
+                if (rawPathLen == null || rawPathLen < BigInt.zero) return null;
+                pathLen = rawPathLen.toInt();
+                bcIdx++;
+              }
+              if (bcIdx != bcSeq.elements!.length) return null;
+              isCa = caVal;
+              pathLenConstraint = pathLen;
+            } else if (extOid == _oidExtKeyUsage) {
+              final kuParser = ASN1Parser(extValObj.octets!);
+              final kuObj = kuParser.nextObject();
+              if (kuObj is! ASN1BitString ||
+                  kuObj.stringValues == null ||
+                  kuObj.stringValues!.isEmpty ||
+                  kuParser.hasNext()) {
+                return null;
+              }
+              final unused = kuObj.unusedbits ?? 0;
+              if (unused < 0 || unused > 7) return null;
+              final bytes = kuObj.stringValues!;
+              final validBits = bytes.length * 8 - unused;
+              bool bitSet(int bitIndex) =>
+                  bitIndex < validBits &&
+                  (bytes[bitIndex ~/ 8] & (0x80 >> (bitIndex % 8))) != 0;
+
+              hasKeyUsage = true;
+              keyUsageDigitalSignature = bitSet(0);
+              keyUsageKeyCertSign = bitSet(5);
+            }
+          }
+        }
+      }
+
       return _ParsedX509Certificate(
         rawDer: derBytes,
         tbsDer: tbsObj.encodedBytes!,
@@ -1519,6 +2352,12 @@ class VeniceTeeService {
         ecCurveOid: ecCurveOid,
         rsaModulus: rsaModulus,
         rsaExponent: rsaExponent,
+        hasBasicConstraints: hasBasicConstraints,
+        isCa: isCa,
+        pathLenConstraint: pathLenConstraint,
+        hasKeyUsage: hasKeyUsage,
+        keyUsageDigitalSignature: keyUsageDigitalSignature,
+        keyUsageKeyCertSign: keyUsageKeyCertSign,
       );
     } catch (_) {
       return null;
@@ -1844,6 +2683,12 @@ class VeniceTeeService {
     return hex.trim().toLowerCase().replaceFirst(RegExp(r'^0x'), '');
   }
 
+  static String _sha256Hex(String text) {
+    return VeniceE2eeCrypto.bytesToHex(
+      VeniceE2eeCrypto.sha256Bytes(Uint8List.fromList(utf8.encode(text))),
+    );
+  }
+
   static BigInt _bytesToBigInt(Uint8List bytes) {
     var result = BigInt.zero;
     for (final b in bytes) {
@@ -1882,18 +2727,30 @@ class VeniceTeeService {
 
 class _QeVerificationResult {
   final bool qeReportBindingVerified;
-  final bool? qeReportSignatureVerified;
-  final bool? pckCertChainVerified;
+  final bool qeReportSignatureVerified;
+  final bool pckCertChainVerified;
   final bool certChainSignatureInvalid;
   final String? rootCaFingerprint;
+  final List<String> certChainFingerprints;
+  final String? qeMrSigner;
+  final String? qeMrEnclave;
+  final int? qeIsvProdId;
+  final int? qeIsvSvn;
+  final bool? qeDebugMode;
   final String? error;
 
   const _QeVerificationResult({
     required this.qeReportBindingVerified,
-    this.qeReportSignatureVerified,
-    this.pckCertChainVerified,
+    this.qeReportSignatureVerified = false,
+    this.pckCertChainVerified = false,
     this.certChainSignatureInvalid = false,
     this.rootCaFingerprint,
+    this.certChainFingerprints = const <String>[],
+    this.qeMrSigner,
+    this.qeMrEnclave,
+    this.qeIsvProdId,
+    this.qeIsvSvn,
+    this.qeDebugMode,
     this.error,
   });
 }
@@ -1911,6 +2768,12 @@ class _ParsedX509Certificate {
   final String? ecCurveOid;
   final BigInt? rsaModulus;
   final BigInt? rsaExponent;
+  final bool hasBasicConstraints;
+  final bool? isCa;
+  final int? pathLenConstraint;
+  final bool hasKeyUsage;
+  final bool keyUsageDigitalSignature;
+  final bool keyUsageKeyCertSign;
 
   const _ParsedX509Certificate({
     required this.rawDer,
@@ -1925,5 +2788,11 @@ class _ParsedX509Certificate {
     this.ecCurveOid,
     this.rsaModulus,
     this.rsaExponent,
+    this.hasBasicConstraints = false,
+    this.isCa,
+    this.pathLenConstraint,
+    this.hasKeyUsage = false,
+    this.keyUsageDigitalSignature = false,
+    this.keyUsageKeyCertSign = false,
   });
 }

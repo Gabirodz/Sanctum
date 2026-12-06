@@ -297,7 +297,20 @@ void main() {
     expect(result.chatsAdded, 1);
     expect(result.messagesAdded, 1);
     expect(result.personasAdded, 1);
-    expect(actual.tables, expected.tables);
+    // S2: restore uses an explicit global_states allowlist. The fixture's
+    // synthetic `active_config` key is not a reviewed key, so it is dropped;
+    // every other table must round-trip unchanged.
+    expect(
+      expected.tables['global_states']!.map((row) => row['key']),
+      ['active_config'],
+    );
+    expect(actual.tables['global_states'], isEmpty);
+    Map<String, Object?> withoutGlobalStates(Map<String, Object?> tables) =>
+        Map<String, Object?>.of(tables)..remove('global_states');
+    expect(
+      withoutGlobalStates(actual.tables),
+      withoutGlobalStates(expected.tables),
+    );
     expect(await runIntegrityCheck(restored), 'ok');
     expect(await findForeignKeyViolations(restored), isEmpty);
   });
