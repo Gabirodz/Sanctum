@@ -188,6 +188,21 @@ class VaultStorageException implements Exception {
   String toString() => message;
 }
 
+/// Thrown when a destructive vault wipe is aborted because Android device
+/// credential authentication (PIN/pattern/password/biometric) was cancelled
+/// or failed (H7).
+class VaultWipeCancelledException implements Exception {
+  final String message;
+
+  const VaultWipeCancelledException([
+    this.message =
+        'Vault wipe cancelled because device authentication was not completed.',
+  ]);
+
+  @override
+  String toString() => message;
+}
+
 /// Persistent exponential backoff throttle for failed vault unlock attempts.
 ///
 /// After 3 consecutive failures, enforces delays of:
@@ -673,6 +688,10 @@ abstract class VaultController {
 
   /// Permanently wipes all local vault data and resets to first-run setup.
   Future<void> wipeVault();
+
+  /// Returns `true` if [candidate] matches the local vault passphrase, without
+  /// touching unlock backoff counters (R24).
+  Future<bool> matchesVaultPassphrase(String candidate);
 }
 
 /// Convenience callback-backed [VaultController] for wiring or widget tests.
@@ -687,6 +706,7 @@ class CallbackVaultController implements VaultController {
   })? _onChangePassphrase;
   final Future<void> Function(bool enabled)? _onSetFlagSecureEnabled;
   final Future<void> Function()? _onWipeVault;
+  final Future<bool> Function(String candidate)? _onMatchesVaultPassphrase;
 
   CallbackVaultController({
     VaultSecurityState initialState = const VaultSecurityState(),
@@ -698,12 +718,14 @@ class CallbackVaultController implements VaultController {
     })? onChangePassphrase,
     Future<void> Function(bool enabled)? onSetFlagSecureEnabled,
     Future<void> Function()? onWipeVault,
+    Future<bool> Function(String candidate)? onMatchesVaultPassphrase,
   })  : _securityState = initialState,
         _onLockVault = onLockVault,
         _onSetAutoLockTimeout = onSetAutoLockTimeout,
         _onChangePassphrase = onChangePassphrase,
         _onSetFlagSecureEnabled = onSetFlagSecureEnabled,
-        _onWipeVault = onWipeVault;
+        _onWipeVault = onWipeVault,
+        _onMatchesVaultPassphrase = onMatchesVaultPassphrase;
 
   @override
   VaultSecurityState get securityState => _securityState;
@@ -739,6 +761,13 @@ class CallbackVaultController implements VaultController {
   @override
   Future<void> wipeVault() async {
     await _onWipeVault?.call();
+  }
+
+  @override
+  Future<bool> matchesVaultPassphrase(String candidate) async {
+    final callback = _onMatchesVaultPassphrase;
+    if (callback == null) return false;
+    return callback(candidate);
   }
 }
 
@@ -1411,6 +1440,40 @@ class VaultService {
     } catch (_) {
       await _safeCloseDatabase(database);
       rethrow;
+    }
+  }
+
+  /// Returns `true` if [candidate] decrypts the current encrypted vault on
+  /// disk, without updating unlock backoff counters or leaving a database
+  /// handle open (R24: used to warn when an encrypted backup reuses the local
+  /// vault passphrase).
+  Future<bool> matchesCurrentPassphrase(String candidate) async {
+    if (candidate.isEmpty || !vaultFile.existsSync()) {
+      return false;
+    }
+    VaultMetadata? metadata;
+    try {
+      metadata = await VaultMetadata.readFromFile(vaultMetaFile) ??
+          await VaultMetadata.readFromFile(pendingVaultMetaFile);
+    } catch (_) {
+      return false;
+    }
+    if (metadata == null) {
+      return false;
+    }
+    AppDatabase? probeDb;
+    try {
+      probeDb = await _openAndVerifyWithMetadata(
+        passphrase: candidate,
+        metadata: metadata,
+      );
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      if (probeDb != null) {
+        await _safeCloseDatabase(probeDb);
+      }
     }
   }
 

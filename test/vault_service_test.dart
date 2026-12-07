@@ -920,6 +920,23 @@ void main() {
       await cleanUnlock.close();
       expect(crashTestService.pendingVaultMetaFile.existsSync(), isFalse);
     });
+
+    test('R24: matchesCurrentPassphrase verifies without incrementing backoff',
+        () async {
+      const vaultPass = 'VaultPrimary!Pass99';
+      final db = await vaultService.createVault(vaultPass);
+      addTearDown(db.close);
+
+      expect(await vaultService.matchesCurrentPassphrase(vaultPass), isTrue);
+      expect(
+        await vaultService.matchesCurrentPassphrase('DifferentBackup!Pass88'),
+        isFalse,
+      );
+      expect(await vaultService.matchesCurrentPassphrase(''), isFalse);
+
+      // Must never affect unlock throttling counters.
+      expect(vaultService.getRemainingBackoff(), Duration.zero);
+    });
   });
 
   group('AppDatabase SQLCipher guards & helpers', () {

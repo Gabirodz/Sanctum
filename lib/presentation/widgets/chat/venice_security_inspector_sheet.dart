@@ -521,13 +521,16 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
                   ],
                   if (securityState.hasUnverifiedReasoning) ...[
                     const SizedBox(height: 12),
-                    const _WarningBannerCard(
-                      key: Key('venice-unverified-reasoning-warning'),
+                    _WarningBannerCard(
+                      key: const Key('venice-unverified-reasoning-warning'),
                       title: 'Reasoning Tokens Not Covered by Signature',
-                      message:
-                          'Model reasoning tokens were decrypted via AES-256-GCM, '
-                          'but Venice\'s /tee/signature verified the answer content '
-                          'only and did not cryptographically cover the reasoning tokens.',
+                      message: sig != null && !sig.hashesVerifiedLocally
+                          ? 'Model reasoning tokens were decrypted via AES-256-GCM, '
+                              'but Venice\'s /tee/signature uses proxy-reported hashes '
+                              'that cannot be independently recomputed for answer or reasoning tokens.'
+                          : 'Model reasoning tokens were decrypted via AES-256-GCM, '
+                              'but Venice\'s /tee/signature verified the answer content '
+                              'only and did not cryptographically cover the reasoning tokens.',
                     ),
                   ],
                   if (securityState.hasPlaintextAssistantHistory) ...[
@@ -744,7 +747,8 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
                                   : 'Awaiting an E2EE completion')
                               : (sig.verified
                                   ? 'Verified signer ${sig.recoveredAddress ?? ''} for ${sig.requestId}'
-                                      '${securityState.hasUnverifiedReasoning ? ' (answer content verified; reasoning tokens not covered)' : ''}'
+                                      '${!sig.hashesVerifiedLocally ? ' (provider-reported hashes — Venice proxy rewrites outer envelope)' : ''}'
+                                      '${securityState.hasUnverifiedReasoning && sig.hashesVerifiedLocally ? ' (answer content verified; reasoning tokens not covered)' : ''}'
                                   : sig.error ??
                                       'Signature verification failed'),
                         ),

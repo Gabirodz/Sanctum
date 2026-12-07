@@ -1,6 +1,8 @@
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:native_tavern/core/security/vault_file_image_provider.dart';
+import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:native_tavern/data/models/persona.dart';
@@ -347,7 +349,7 @@ class _PersonaCard extends StatelessWidget {
     if (persona.avatarPath != null) {
       return CircleAvatar(
         radius: 28,
-        backgroundImage: FileImage(File(persona.avatarPath!)),
+        backgroundImage: VaultFileImage(File(persona.avatarPath!)),
       );
     }
     return CircleAvatar(
@@ -483,7 +485,7 @@ class _PersonaDialogState extends State<_PersonaDialog> {
               radius: 50,
               backgroundColor: AppTheme.primaryColor.withValues(alpha: 0.2),
               backgroundImage:
-                  _avatarPath != null ? FileImage(File(_avatarPath!)) : null,
+                  _avatarPath != null ? VaultFileImage(File(_avatarPath!)) : null,
               child: _avatarPath == null
                   ? const Icon(
                       Icons.person,
@@ -671,9 +673,12 @@ class _PersonaDialogState extends State<_PersonaDialog> {
       final newFileName = '${uuid.v4()}$extension';
       final newPath = p.join(avatarsDir.path, newFileName);
 
-      // Copy file
+      // Copy file encrypted at rest
       final sourceFile = File(sourcePath);
-      await sourceFile.copy(newPath);
+      await VaultMediaCipher.instance.copyIntoEncrypted(
+        sourceFile,
+        File(newPath),
+      );
 
       setState(() {
         _avatarPath = newPath;

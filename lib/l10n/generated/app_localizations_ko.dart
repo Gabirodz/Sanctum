@@ -9,7 +9,7 @@ class AppLocalizationsKo extends AppLocalizations {
   AppLocalizationsKo([String locale = 'ko']) : super(locale);
 
   @override
-  String get appTitle => 'NativeTavern';
+  String get appTitle => 'Sanctum';
 
   @override
   String get home => '홈';
@@ -299,7 +299,7 @@ class AppLocalizationsKo extends AppLocalizations {
   String get jsonlSillyTavernFormat => 'JSONL (SillyTavern 형식)';
 
   @override
-  String get jsonNativeTavernFormat => 'JSON (NativeTavern 형식)';
+  String get jsonNativeTavernFormat => 'JSON (Sanctum 형식)';
 
   @override
   String get importNote => '참고: 가져온 메시지는 현재 채팅에 추가됩니다.';
@@ -6508,7 +6508,7 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get aiDataSharingIntroduction =>
-      'NativeTavern은 로컬 우선 앱입니다. 원격 AI 기능을 사용하면 필요한 데이터가 이 기기에서 설정한 제공업체로 직접 전송됩니다. NativeTavern은 요청을 중계하거나 저장하지 않습니다.';
+      'Sanctum은 로컬 우선 앱입니다. 원격 AI 기능을 사용하면 필요한 데이터가 이 기기에서 설정한 제공업체로 직접 전송됩니다. Sanctum은 요청을 중계하거나 저장하지 않습니다.';
 
   @override
   String get aiDataSharingDataTitle => '전송될 수 있는 데이터';
@@ -6586,5 +6586,5 @@ class AppLocalizationsKo extends AppLocalizations {
       'Could not decrypt the chat. The passphrase may be wrong or the file may be damaged.';
 
   @override
-  String get encryptedChatFormat => 'Encrypted NativeTavern chat (.ntc.enc)';
+  String get encryptedChatFormat => 'Encrypted Sanctum chat (.ntc.enc)';
 }

@@ -55,7 +55,7 @@ class _NativeTavernAppState extends ConsumerState<NativeTavernApp> {
     });
 
     return MaterialApp.router(
-      title: 'NativeTavern',
+      title: 'Sanctum',
       debugShowCheckedModeBanner: false,
       theme: activeTheme.toThemeData(),
       darkTheme: activeTheme.toThemeData(),

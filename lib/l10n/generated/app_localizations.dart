@@ -136,7 +136,7 @@ abstract class AppLocalizations {
   /// The application title
   ///
   /// In en, this message translates to:
-  /// **'NativeTavern'**
+  /// **'Sanctum'**
   String get appTitle;
 
   /// Home navigation label
@@ -673,10 +673,10 @@ abstract class AppLocalizations {
   /// **'JSONL (SillyTavern format)'**
   String get jsonlSillyTavernFormat;
 
-  /// JSON NativeTavern format description
+  /// JSON Sanctum format description
   ///
   /// In en, this message translates to:
-  /// **'JSON (NativeTavern format)'**
+  /// **'JSON (Sanctum format)'**
   String get jsonNativeTavernFormat;
 
   /// Import note
@@ -11586,7 +11586,7 @@ abstract class AppLocalizations {
   /// No description provided for @aiDataSharingIntroduction.
   ///
   /// In en, this message translates to:
-  /// **'NativeTavern is local-first. When you use a remote AI feature, this device sends the required data directly to the provider you configured. NativeTavern does not proxy or store those requests.'**
+  /// **'Sanctum stores all your data locally on this device with no Sanctum cloud servers. It does not bundle a built-in on-device LLM; when you chat, this device sends requests directly to the remote AI provider or self-hosted server (such as Ollama or KoboldCpp) that you configure.'**
   String get aiDataSharingIntroduction;
 
   /// No description provided for @aiDataSharingDataTitle.
@@ -11610,7 +11610,7 @@ abstract class AppLocalizations {
   /// No description provided for @aiDataSharingRecipients.
   ///
   /// In en, this message translates to:
-  /// **'Depending on your configuration: Anthropic, an OAI Compatible endpoint you configure, OpenRouter, Google Gemini, DeepSeek, Alibaba Qwen, SiliconFlow, Moonshot/Kimi, Z.AI, MiniMax, Cohere, ElevenLabs, Azure Speech, Volcengine, NovelAI, Pollinations, or another custom endpoint you enter.'**
+  /// **'Depending on your configuration: Venice AI (End-to-End Encrypted), Anthropic, an OAI Compatible endpoint you configure, OpenRouter, Google Gemini, DeepSeek, Alibaba Qwen, SiliconFlow, Moonshot/Kimi, Z.AI, MiniMax, Cohere, ElevenLabs, Azure Speech, Volcengine, NovelAI, Pollinations, or another custom endpoint you enter.'**
   String get aiDataSharingRecipients;
 
   /// No description provided for @aiDataSharingControlTitle.
@@ -11622,7 +11622,7 @@ abstract class AppLocalizations {
   /// No description provided for @aiDataSharingControlDescription.
   ///
   /// In en, this message translates to:
-  /// **'Remote providers process data under their own privacy policies. Your API credentials stay on this device except when used to authenticate directly with the selected provider. You can change this choice in Settings at any time. Local AI endpoints remain available without consent.'**
+  /// **'Remote providers process data under their own privacy policies. Your API credentials stay on this device except when used to authenticate directly with the selected provider. You can change this choice in Settings at any time. Choosing \"Local / LAN servers only\" blocks remote cloud APIs while still allowing self-hosted servers on localhost or your local network (e.g. Ollama, KoboldCpp).'**
   String get aiDataSharingControlDescription;
 
   /// No description provided for @allowRemoteAi.
@@ -11634,7 +11634,7 @@ abstract class AppLocalizations {
   /// No description provided for @useLocalAiOnly.
   ///
   /// In en, this message translates to:
-  /// **'Use local AI only'**
+  /// **'Local / LAN servers only'**
   String get useLocalAiOnly;
 
   /// No description provided for @aiDataSharingSettingsTitle.
@@ -11652,7 +11652,7 @@ abstract class AppLocalizations {
   /// No description provided for @aiDataSharingLocalOnlyDescription.
   ///
   /// In en, this message translates to:
-  /// **'Blocked; local AI endpoints remain available'**
+  /// **'Blocked; self-hosted localhost / LAN endpoints remain available'**
   String get aiDataSharingLocalOnlyDescription;
 
   /// Warning shown in the chat export dialog before a plaintext export
@@ -11724,7 +11724,7 @@ abstract class AppLocalizations {
   /// Supported import format line for encrypted chats
   ///
   /// In en, this message translates to:
-  /// **'Encrypted NativeTavern chat (.ntc.enc)'**
+  /// **'Encrypted Sanctum chat (.ntc.enc)'**
   String get encryptedChatFormat;
 }
 

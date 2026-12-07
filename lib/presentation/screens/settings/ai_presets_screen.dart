@@ -461,7 +461,7 @@ class AIPresetsScreen extends ConsumerWidget {
 
       await SharePlus.instance.share(ShareParams(
         files: [XFile(tempFile.path)],
-        subject: 'NativeTavern AI Preset: $name',
+        subject: 'Sanctum AI Preset: $name',
         sharePositionOrigin: shareOrigin,
       ));
     } catch (e) {
@@ -572,7 +572,7 @@ class AIPresetsScreen extends ConsumerWidget {
 
       await SharePlus.instance.share(ShareParams(
         files: [XFile(tempFile.path)],
-        subject: 'NativeTavern AI Preset: ${preset.name}',
+        subject: 'Sanctum AI Preset: ${preset.name}',
         sharePositionOrigin: shareOrigin,
       ));
     } catch (e) {

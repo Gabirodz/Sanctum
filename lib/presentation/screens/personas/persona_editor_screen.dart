@@ -1,6 +1,8 @@
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:native_tavern/core/security/vault_file_image_provider.dart';
+import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:native_tavern/data/models/persona.dart';
@@ -452,7 +454,7 @@ class _PersonaEditorScreenState extends ConsumerState<PersonaEditorScreen>
             radius: 60,
             backgroundColor: AppTheme.primaryColor.withValues(alpha: 0.2),
             backgroundImage:
-                _avatarPath != null ? FileImage(File(_avatarPath!)) : null,
+                _avatarPath != null ? VaultFileImage(File(_avatarPath!)) : null,
             child: _avatarPath == null
                 ? const Icon(Icons.person,
                     size: 60, color: AppTheme.primaryColor)
@@ -583,7 +585,10 @@ class _PersonaEditorScreenState extends ConsumerState<PersonaEditorScreen>
       final newFileName = '${uuid.v4()}$extension';
       final newPath = p.join(avatarsDir.path, newFileName);
 
-      await File(sourcePath).copy(newPath);
+      await VaultMediaCipher.instance.copyIntoEncrypted(
+        File(sourcePath),
+        File(newPath),
+      );
       setState(() => _avatarPath = newPath);
     } catch (e) {
       _showError(_l10n.failedToSaveAvatar('$e'));

@@ -1,7 +1,7 @@
 {
   "@@locale": "id",
   
-  "appTitle": "NativeTavern",
+  "appTitle": "Sanctum",
   "home": "Beranda",
   "characters": "Karakter",
   "settings": "Pengaturan",
@@ -89,7 +89,7 @@
   "importChatHistory": "Impor riwayat obrolan dari file",
   "supportedFormats": "Format yang didukung:",
   "jsonlSillyTavernFormat": "JSONL (format SillyTavern)",
-  "jsonNativeTavernFormat": "JSON (format NativeTavern)",
+  "jsonNativeTavernFormat": "JSON (format Sanctum)",
   "importNote": "Catatan: Pesan yang diimpor akan ditambahkan ke obrolan saat ini.",
   "chooseFile": "Pilih File",
   "noFileSelected": "Tidak ada file yang dipilih atau format tidak valid",
@@ -283,7 +283,7 @@
   "availableCommands": "Perintah yang tersedia:",
   "commandHelp": "Ketik / untuk melihat perintah yang tersedia",
   "aiDataSharingTitle": "Pilih cara AI jarak jauh menangani data Anda",
-  "aiDataSharingIntroduction": "NativeTavern mengutamakan penggunaan lokal. Saat memakai fitur AI jarak jauh, perangkat ini mengirim data yang diperlukan langsung ke penyedia yang Anda konfigurasi. NativeTavern tidak meneruskan atau menyimpan permintaan tersebut.",
+  "aiDataSharingIntroduction": "Sanctum mengutamakan penggunaan lokal. Saat memakai fitur AI jarak jauh, perangkat ini mengirim data yang diperlukan langsung ke penyedia yang Anda konfigurasi. Sanctum tidak meneruskan atau menyimpan permintaan tersebut.",
   "aiDataSharingDataTitle": "Data yang mungkin dikirim",
   "aiDataSharingDataTypes": "- Pesan dan riwayat obrolan yang relevan\n- Instruksi karakter, persona, dan sistem, lorebook, memori, serta input alat\n- Dokumen untuk embedding\n- Prompt dan gambar untuk pembuatan gambar\n- Audio dan teks untuk fitur suara",
   "aiDataSharingRecipientsTitle": "Pihak yang mungkin menerima",

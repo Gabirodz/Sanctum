@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:native_tavern/data/models/character.dart';
 import 'package:native_tavern/data/models/chat.dart';
 import 'package:native_tavern/data/models/data_bank.dart';
@@ -256,7 +257,10 @@ final class MomentService {
     if (!source.existsSync()) {
       throw ArgumentError.value(sourcePath, 'sourcePath', 'image is missing');
     }
-    return _writeImage(await source.readAsBytes(), p.extension(sourcePath));
+    return _writeImage(
+      await VaultMediaCipher.instance.readFile(source),
+      p.extension(sourcePath),
+    );
   }
 
   Future<String> saveImageBytes(List<int> bytes, {String extension = '.png'}) {
@@ -1148,7 +1152,7 @@ final class MomentService {
     await directory.create(recursive: true);
     final suffix = extension.trim().isEmpty ? '.png' : extension;
     final destination = p.join(directory.path, '${_createId()}$suffix');
-    await File(destination).writeAsBytes(bytes, flush: true);
+    await VaultMediaCipher.instance.writeFile(File(destination), bytes);
     return destination;
   }
 

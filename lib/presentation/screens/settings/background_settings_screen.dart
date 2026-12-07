@@ -2,6 +2,8 @@ import 'dart:io';
 import 'dart:ui';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:native_tavern/core/security/vault_file_image_provider.dart';
+import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
@@ -751,7 +753,7 @@ class _BackgroundSettingsScreenState
                 ),
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(8),
-                  child: Image.file(
+                  child: vaultEncryptedImageFile(
                     File(image.path),
                     fit: BoxFit.cover,
                     cacheWidth: 300,
@@ -929,7 +931,10 @@ class _BackgroundSettingsScreenState
           final fileName =
               '${DateTime.now().millisecondsSinceEpoch}_${file.name}';
           final destPath = p.join(bgDir.path, fileName);
-          await File(file.path!).copy(destPath);
+          await VaultMediaCipher.instance.copyIntoEncrypted(
+            File(file.path!),
+            File(destPath),
+          );
           await _loadGallery();
 
           // Get global settings
@@ -1072,7 +1077,7 @@ class _BackgroundPreviewFull extends StatelessWidget {
 
         Widget? rawImage;
         if (background.imagePath != null) {
-          rawImage = Image.file(
+          rawImage = vaultEncryptedImageFile(
             File(background.imagePath!),
             fit: boxFit,
             alignment: alignment,

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:native_tavern/domain/models/mcp.dart';
 import 'package:path/path.dart' as p;
 
@@ -150,8 +151,11 @@ final class FileMcpActivityRepository implements McpActivityRepository {
     final operation = _writeTail.then((_) async {
       final file = _file;
       await file.parent.create(recursive: true);
+      final encoded = VaultMediaCipher.instance.encryptAuditLine(
+        jsonEncode(record.toJson()),
+      );
       await file.writeAsString(
-        '${jsonEncode(record.toJson())}\n',
+        '$encoded\n',
         mode: FileMode.append,
         flush: true,
       );
@@ -170,9 +174,11 @@ final class FileMcpActivityRepository implements McpActivityRepository {
     for (final line in (await file.readAsLines()).reversed) {
       if (result.length >= limit) break;
       if (line.trim().isEmpty) continue;
+      final decrypted = VaultMediaCipher.instance.decryptAuditLine(line);
+      if (decrypted == null) continue;
       try {
         result.add(McpActivityRecord.fromJson(
-          Map<String, dynamic>.from(jsonDecode(line) as Map),
+          Map<String, dynamic>.from(jsonDecode(decrypted) as Map),
         ));
       } catch (_) {
         continue;

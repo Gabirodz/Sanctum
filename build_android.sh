@@ -457,9 +457,9 @@ DATA_EXTRACTION_RULES_CONTENT
         echo "Added android:dataExtractionRules=\"@xml/data_extraction_rules\" to AndroidManifest.xml"
     fi
 
-    # Set app name to "Native Tavern"
-    perl -i -pe 's|android:label="[^"]*"|android:label="Native Tavern"|' "$ANDROID_MANIFEST"
-    echo "Set app name to Native Tavern"
+    # Set app name to "Sanctum"
+    perl -i -pe 's|android:label="[^"]*"|android:label="Sanctum"|' "$ANDROID_MANIFEST"
+    echo "Set app name to Sanctum"
 
     # Add portrait orientation restriction
     if ! grep -q "android:screenOrientation" "$ANDROID_MANIFEST"; then
@@ -483,7 +483,7 @@ if [ -f "$BACKCLOUD_CONFIG" ]; then
         cat > "$STRINGS_XML" << EOF
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Native Tavern</string>
+    <string name="app_name">Sanctum</string>
     <string name="default_web_client_id">$WEB_CLIENT_ID</string>
 </resources>
 EOF
@@ -506,9 +506,15 @@ if true; then
     cat > "$MAIN_ACTIVITY_PATH" << 'MAIN_ACTIVITY_CONTENT'
 package com.miaomiaoxworld.nativetavern
 
+import android.app.Activity
+import android.app.KeyguardManager
 import android.content.Context
+import android.content.Intent
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.SystemClock
 import android.speech.SpeechRecognizer
 import android.telephony.TelephonyManager
@@ -521,6 +527,8 @@ import java.util.Locale
 class MainActivity : FlutterActivity() {
     private val CHANNEL = "com.nativetavern/region"
     private val SECURITY_CHANNEL = "com.nativetavern/security"
+    private val REQUEST_CONFIRM_DEVICE_CREDENTIAL = 9107
+    private var pendingDeviceCredentialResult: MethodChannel.Result? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -565,11 +573,109 @@ class MainActivity : FlutterActivity() {
                         SpeechRecognizer.isOnDeviceRecognitionAvailable(applicationContext)
                     result.success(available)
                 }
+                "authenticateDeviceCredentials" -> {
+                    val title = call.argument<String>("title") ?: "Confirm Device Credentials"
+                    val reason = call.argument<String>("reason")
+                        ?: "Authenticate to continue."
+                    authenticateDeviceCredentials(title, reason, result)
+                }
                 else -> {
                     result.notImplemented()
                 }
             }
         }
+    }
+
+    private fun authenticateDeviceCredentials(
+        title: String,
+        reason: String,
+        result: MethodChannel.Result,
+    ) {
+        runOnUiThread {
+            val keyguardManager =
+                getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            if (keyguardManager == null || !keyguardManager.isDeviceSecure) {
+                result.success("noDeviceLock")
+                return@runOnUiThread
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    val prompt = BiometricPrompt.Builder(this)
+                        .setTitle(title)
+                        .setSubtitle(reason)
+                        .setAllowedAuthenticators(
+                            BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                                BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                        )
+                        .build()
+                    var settled = false
+                    prompt.authenticate(
+                        CancellationSignal(),
+                        mainExecutor,
+                        object : BiometricPrompt.AuthenticationCallback() {
+                            override fun onAuthenticationSucceeded(
+                                authResult: BiometricPrompt.AuthenticationResult?,
+                            ) {
+                                if (!settled) {
+                                    settled = true
+                                    result.success("authenticated")
+                                }
+                            }
+
+                            override fun onAuthenticationError(
+                                errorCode: Int,
+                                errString: CharSequence?,
+                            ) {
+                                if (!settled) {
+                                    settled = true
+                                    result.success("cancelled")
+                                }
+                            }
+                        },
+                    )
+                    return@runOnUiThread
+                } catch (_: Exception) {
+                    // Fall back to KeyguardManager credential intent below.
+                }
+            }
+
+            if (pendingDeviceCredentialResult != null) {
+                result.success("cancelled")
+                return@runOnUiThread
+            }
+
+            @Suppress("DEPRECATION")
+            val intent = keyguardManager.createConfirmDeviceCredentialIntent(title, reason)
+            if (intent == null) {
+                result.success("noDeviceLock")
+                return@runOnUiThread
+            }
+
+            pendingDeviceCredentialResult = result
+            try {
+                @Suppress("DEPRECATION")
+                startActivityForResult(intent, REQUEST_CONFIRM_DEVICE_CREDENTIAL)
+            } catch (_: Exception) {
+                pendingDeviceCredentialResult = null
+                result.success("cancelled")
+            }
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQUEST_CONFIRM_DEVICE_CREDENTIAL) {
+            val pending = pendingDeviceCredentialResult
+            pendingDeviceCredentialResult = null
+            pending?.success(
+                if (resultCode == Activity.RESULT_OK) "authenticated" else "cancelled"
+            )
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     private fun isChinaRegion(): Boolean {

@@ -1,7 +1,7 @@
 {
   "@@locale": "tr",
   
-  "appTitle": "NativeTavern",
+  "appTitle": "Sanctum",
   "home": "Ana Sayfa",
   "characters": "Karakterler",
   "settings": "Ayarlar",
@@ -89,7 +89,7 @@
   "importChatHistory": "Dosyadan sohbet geçmişini içe aktar",
   "supportedFormats": "Desteklenen formatlar:",
   "jsonlSillyTavernFormat": "JSONL (SillyTavern formatı)",
-  "jsonNativeTavernFormat": "JSON (NativeTavern formatı)",
+  "jsonNativeTavernFormat": "JSON (Sanctum formatı)",
   "importNote": "Not: İçe aktarılan mesajlar mevcut sohbete eklenecektir.",
   "chooseFile": "Dosya Seç",
   "noFileSelected": "Dosya seçilmedi veya geçersiz format",
@@ -283,7 +283,7 @@
   "availableCommands": "Kullanılabilir komutlar:",
   "commandHelp": "Kullanılabilir komutları görmek için / yazın",
   "aiDataSharingTitle": "Uzak yapay zekânın verilerinizi nasıl işleyeceğini seçin",
-  "aiDataSharingIntroduction": "NativeTavern yerel kullanıma öncelik verir. Uzak bir yapay zekâ özelliği kullandığınızda gerekli veriler bu cihazdan yapılandırdığınız sağlayıcıya doğrudan gönderilir. NativeTavern bu istekleri aktarmak veya saklamak için aracı olmaz.",
+  "aiDataSharingIntroduction": "Sanctum yerel kullanıma öncelik verir. Uzak bir yapay zekâ özelliği kullandığınızda gerekli veriler bu cihazdan yapılandırdığınız sağlayıcıya doğrudan gönderilir. Sanctum bu istekleri aktarmak veya saklamak için aracı olmaz.",
   "aiDataSharingDataTitle": "Gönderilebilecek veriler",
   "aiDataSharingDataTypes": "- Mesajlarınız ve ilgili sohbet geçmişi\n- Karakter, persona ve sistem talimatları, lorebook, bellek ve araç girdileri\n- Embedding için kullanılan belgeler\n- Görsel üretimi için promptlar ve görseller\n- Ses özellikleri için ses ve metin",
   "aiDataSharingRecipientsTitle": "Kimler alabilir",

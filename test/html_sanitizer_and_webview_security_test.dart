@@ -209,6 +209,28 @@ void main() {
       );
     });
 
+    test('U-5: drops position:fixed overlays but keeps other positioning', () {
+      expect(
+        HtmlSanitizer.sanitizeInlineStyle(
+          'position: fixed; inset: 0; z-index: 9999; color: red',
+        ),
+        'inset: 0; z-index: 9999; color: red',
+      );
+      expect(
+        HtmlSanitizer.sanitizeInlineStyle('position:FIXED !important'),
+        isEmpty,
+      );
+      expect(
+        HtmlSanitizer.sanitizeInlineStyle('position: absolute; top: 4px'),
+        'position: absolute; top: 4px',
+      );
+      final sheet = HtmlSanitizer.sanitizeStyleSheet(
+        '.overlay { position: fixed; top: 0; } .card { position: relative; }',
+      );
+      expect(sheet, isNot(contains('fixed')));
+      expect(sheet, contains('position: relative'));
+    });
+
     test('enforces blockRemoteImages on <img> and always blocks http/javascript/svg/file',
         () {
       const html = '''
@@ -722,5 +744,20 @@ void main() {
         expect(find.byType(Image), findsOneWidget);
       },
     );
+
+    test('U-6: sanitizeStyleSheet preserves CSS content/justify-content while blocking content://', () {
+      const css = '''
+        .badge::before { content: "★"; }
+        .row { display: flex; justify-content: center; align-content: flex-start; }
+        .evil { background: content://com.android.contacts/data; color: red; }
+      ''';
+      final cleaned = HtmlSanitizer.sanitizeStyleSheet(css);
+
+      expect(cleaned, contains('content: "★"'));
+      expect(cleaned, contains('justify-content: center'));
+      expect(cleaned, contains('align-content: flex-start'));
+      expect(cleaned, contains('color: red'));
+      expect(cleaned.toLowerCase(), isNot(contains('content://')));
+    });
   });
 }

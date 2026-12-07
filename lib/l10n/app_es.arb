@@ -1,7 +1,7 @@
 {
   "@@locale": "es",
   
-  "appTitle": "NativeTavern",
+  "appTitle": "Sanctum",
   "home": "Inicio",
   "characters": "Personajes",
   "settings": "Configuración",
@@ -89,7 +89,7 @@
   "importChatHistory": "Importar historial de chat desde un archivo.",
   "supportedFormats": "Formatos soportados:",
   "jsonlSillyTavernFormat": "JSONL (formato SillyTavern)",
-  "jsonNativeTavernFormat": "JSON (formato NativeTavern)",
+  "jsonNativeTavernFormat": "JSON (formato Sanctum)",
   "importNote": "Nota: Los mensajes importados se agregarán al chat actual.",
   "chooseFile": "Elegir archivo",
   "noFileSelected": "No se seleccionó archivo o formato inválido",
@@ -283,7 +283,7 @@
   "availableCommands": "Comandos disponibles:",
   "commandHelp": "Escribe / para ver los comandos disponibles",
   "aiDataSharingTitle": "Elige cómo la IA remota trata tus datos",
-  "aiDataSharingIntroduction": "NativeTavern prioriza el uso local. Al usar una función de IA remota, este dispositivo envía los datos necesarios directamente al proveedor configurado. NativeTavern no intermedia ni almacena esas solicitudes.",
+  "aiDataSharingIntroduction": "Sanctum prioriza el uso local. Al usar una función de IA remota, este dispositivo envía los datos necesarios directamente al proveedor configurado. Sanctum no intermedia ni almacena esas solicitudes.",
   "aiDataSharingDataTitle": "Datos que pueden enviarse",
   "aiDataSharingDataTypes": "- Tus mensajes y el historial de chat relevante\n- Instrucciones de personaje, perfil y sistema, lorebook, memoria y entradas de herramientas\n- Documentos usados para embeddings\n- Prompts e imágenes para generar imágenes\n- Audio y texto para funciones de voz",
   "aiDataSharingRecipientsTitle": "Quién puede recibirlos",

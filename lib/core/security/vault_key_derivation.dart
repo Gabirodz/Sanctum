@@ -266,6 +266,118 @@ class VaultKeyDerivation {
     return validatePassphrase(passphrase) == null;
   }
 
+  /// Common password stems (after lowercasing and leetspeak mapping) that
+  /// add no real entropy to a passphrase (V-13).
+  static const Set<String> _commonPasswordStems = <String>{
+    'password', 'passwort', 'pass', 'passcode', 'passphrase', 'qwerty',
+    'qwertz', 'azerty', 'letmein', 'welcome', 'admin', 'administrator',
+    'iloveyou', 'dragon', 'monkey', 'football', 'baseball', 'soccer',
+    'sunshine', 'princess', 'master', 'shadow', 'superman', 'batman',
+    'trustno', 'login', 'secret', 'changeme', 'default', 'test', 'guest',
+    'hello', 'love', 'root', 'user', 'abc', 'abcd', 'qwe', 'asd', 'zxc',
+    'god', 'access', 'freedom', 'whatever', 'starwars', 'pokemon', 'naruto',
+    'tavern', 'nativetavern', 'venice', 'vault', 'unlock', 'mypassword',
+  };
+
+  static const List<String> _keyboardRows = <String>[
+    'qwertyuiop',
+    'asdfghjkl',
+    'zxcvbnm',
+    'qwertzuiop',
+    'azertyuiop',
+    '1234567890',
+  ];
+
+  static const Map<String, String> _leetMap = <String, String>{
+    '0': 'o',
+    '1': 'i',
+    '3': 'e',
+    '4': 'a',
+    '5': 's',
+    '7': 't',
+    '8': 'b',
+    '9': 'g',
+  };
+
+  /// Returns true when every alphanumeric part of [passphrase] is trivial:
+  /// a common password stem, an alphabetic/numeric/keyboard sequence, a year,
+  /// a repeated chunk, or a one- or two-character filler.
+  static bool _isBuiltFromTrivialParts(String passphrase) {
+    final normalized = passphrase
+        .toLowerCase()
+        .replaceAll('@', 'a')
+        .replaceAll(r'$', 's');
+    final runs = normalized
+        .split(RegExp(r'[^a-z0-9]+'))
+        .where((run) => run.isNotEmpty)
+        .toList();
+    if (runs.isEmpty) return true;
+
+    for (final run in runs) {
+      // Leading/trailing digits stay digits; leetspeak is mapped only inside
+      // the core (so "p4ssw0rd2024" -> "password" + "2024").
+      final parts = RegExp(r'^([0-9]*)(.*?)([0-9]*)$').firstMatch(run)!;
+      final core = parts.group(2)!;
+      final leetCore = core.split('').map((c) => _leetMap[c] ?? c).join();
+      if (core.isNotEmpty &&
+          RegExp(r'^[a-z]+$').hasMatch(leetCore) &&
+          _isTrivialSegment(leetCore) &&
+          (parts.group(1)!.isEmpty || _isTrivialSegment(parts.group(1)!)) &&
+          (parts.group(3)!.isEmpty || _isTrivialSegment(parts.group(3)!))) {
+        continue;
+      }
+      final segments = RegExp(r'[a-z]+|[0-9]+')
+          .allMatches(run)
+          .map((m) => m.group(0)!)
+          .toList();
+      if (!segments.every(_isTrivialSegment)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool _isTrivialSegment(String segment) {
+    if (segment.length <= 2) return true;
+    if (_commonPasswordStems.contains(segment)) return true;
+    if (RegExp(r'^(19|20)[0-9]{2}$').hasMatch(segment)) return true;
+    if (_isRepeatedChunk(segment)) return true;
+    if (_isMonotonicSequence(segment)) return true;
+    for (final row in _keyboardRows) {
+      final reversed = row.split('').reversed.join();
+      if (row.contains(segment) || reversed.contains(segment)) return true;
+    }
+    // A common stem repeated or followed by a sequence, e.g. "passwordpassword".
+    for (final stem in _commonPasswordStems) {
+      if (stem.length >= 4 &&
+          segment.startsWith(stem) &&
+          _isTrivialSegment(segment.substring(stem.length))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static bool _isRepeatedChunk(String segment) {
+    for (var size = 1; size <= segment.length ~/ 2; size++) {
+      if (segment.length % size != 0) continue;
+      final chunk = segment.substring(0, size);
+      if (chunk * (segment.length ~/ size) == segment) return true;
+    }
+    return false;
+  }
+
+  static bool _isMonotonicSequence(String segment) {
+    if (segment.length < 3) return false;
+    final codes = segment.codeUnits;
+    final step = codes[1] - codes[0];
+    if (step != 1 && step != -1) return false;
+    for (var i = 2; i < codes.length; i++) {
+      if (codes[i] - codes[i - 1] != step) return false;
+    }
+    return true;
+  }
+
   /// Evaluates the qualitative strength of [passphrase].
   static PassphraseStrength evaluateStrength(String passphrase) {
     if (passphrase.length < minPassphraseLength) {
@@ -274,6 +386,12 @@ class VaultKeyDerivation {
 
     final uniqueChars = passphrase.runes.toSet().length;
     if (uniqueChars < 4) {
+      return PassphraseStrength.weak;
+    }
+
+    // V-13: character-class variety alone lets `password1234` or
+    // `Qwerty!2024` through. Reject passphrases built only from trivial parts.
+    if (_isBuiltFromTrivialParts(passphrase)) {
       return PassphraseStrength.weak;
     }
 

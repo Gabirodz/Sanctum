@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:native_tavern/core/security/endpoint_security_policy.dart';
+import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:native_tavern/domain/services/ai_data_sharing_consent_service.dart';
 import 'package:path/path.dart' as p;
 
@@ -177,8 +178,11 @@ class FileExternalCallAuditRepository implements ExternalCallAuditRepository {
     final operation = _writeTail.then((_) async {
       final file = _file;
       await file.parent.create(recursive: true);
+      final encoded = VaultMediaCipher.instance.encryptAuditLine(
+        jsonEncode(record.toJson()),
+      );
       await file.writeAsString(
-        '${jsonEncode(record.toJson())}\n',
+        '$encoded\n',
         mode: FileMode.append,
         flush: true,
       );
@@ -251,10 +255,12 @@ class FileExternalCallAuditRepository implements ExternalCallAuditRepository {
     for (final line in lines.reversed) {
       if (records.length >= limit) break;
       if (line.trim().isEmpty) continue;
+      final decrypted = VaultMediaCipher.instance.decryptAuditLine(line);
+      if (decrypted == null) continue;
       try {
         records.add(
           ExternalCallAuditRecord.fromJson(
-            jsonDecode(line) as Map<String, dynamic>,
+            jsonDecode(decrypted) as Map<String, dynamic>,
           ),
         );
       } on FormatException {

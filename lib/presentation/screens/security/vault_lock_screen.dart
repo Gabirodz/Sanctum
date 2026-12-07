@@ -472,15 +472,17 @@ class _VaultLockScreenState extends State<VaultLockScreen> {
         subtitle =
             'SQLCipher encrypts your local database (chats, messages, '
             'character cards, personas, world info, memory records, presets, '
-            'and all API keys). Media files (avatars, chat images, backgrounds, '
-            'Live2D assets) and the rotated domain audit log stay outside '
-            'SQLite in the app sandbox. On Android, the vault is also bound to '
-            'the device hardware Keystore.';
+            'and all API keys), and Sanctum also encrypts saved image media '
+            '(avatars, chat images, attachments, backgrounds, sprites, moments) '
+            'and rotated audit logs with a vault-wrapped key. Live2D model '
+            'assets and MCP server addresses stay unencrypted in the app '
+            'sandbox. On Android, the vault is also bound to the device '
+            'hardware Keystore.';
         icon = Icons.lock_outline_rounded;
         accentColor = colorScheme.primary;
         break;
       case VaultLockMode.unlock:
-        title = 'Unlock NativeTavern Vault';
+        title = 'Unlock Sanctum Vault';
         subtitle =
             'Enter your passphrase to unlock your encrypted local database.';
         icon = Icons.lock_rounded;
@@ -591,7 +593,7 @@ class _VaultLockScreenState extends State<VaultLockScreen> {
                           'and migrate your existing chats, characters, and '
                           'settings into a new encrypted vault, or explicitly '
                           'wipe and reset below to start fresh.'
-                      : 'NativeTavern will not automatically delete your existing '
+                      : 'Sanctum will not automatically delete your existing '
                           'vault.sqlite file. Without vault_meta.json, the '
                           'encrypted database cannot be opened. Restore a backup '
                           'containing both files, or explicitly wipe and reset '

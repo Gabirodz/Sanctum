@@ -9,7 +9,7 @@ class AppLocalizationsFr extends AppLocalizations {
   AppLocalizationsFr([String locale = 'fr']) : super(locale);
 
   @override
-  String get appTitle => 'NativeTavern';
+  String get appTitle => 'Sanctum';
 
   @override
   String get home => 'Accueil';
@@ -309,7 +309,7 @@ class AppLocalizationsFr extends AppLocalizations {
   String get jsonlSillyTavernFormat => 'JSONL (format SillyTavern)';
 
   @override
-  String get jsonNativeTavernFormat => 'JSON (format NativeTavern)';
+  String get jsonNativeTavernFormat => 'JSON (format Sanctum)';
 
   @override
   String get importNote =>
@@ -6528,7 +6528,7 @@ class AppLocalizationsFr extends AppLocalizations {
 
   @override
   String get aiDataSharingIntroduction =>
-      'NativeTavern privilégie le stockage local. Avec une fonction d’IA distante, cet appareil envoie les données nécessaires directement au fournisseur configuré. NativeTavern ne relaie ni ne stocke ces requêtes.';
+      'Sanctum privilégie le stockage local. Avec une fonction d’IA distante, cet appareil envoie les données nécessaires directement au fournisseur configuré. Sanctum ne relaie ni ne stocke ces requêtes.';
 
   @override
   String get aiDataSharingDataTitle => 'Données susceptibles d’être envoyées';
@@ -6608,5 +6608,5 @@ class AppLocalizationsFr extends AppLocalizations {
       'Could not decrypt the chat. The passphrase may be wrong or the file may be damaged.';
 
   @override
-  String get encryptedChatFormat => 'Encrypted NativeTavern chat (.ntc.enc)';
+  String get encryptedChatFormat => 'Encrypted Sanctum chat (.ntc.enc)';
 }

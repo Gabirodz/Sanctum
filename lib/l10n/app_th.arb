@@ -1,7 +1,7 @@
 {
   "@@locale": "th",
   
-  "appTitle": "NativeTavern",
+  "appTitle": "Sanctum",
   "home": "หน้าแรก",
   "characters": "ตัวละคร",
   "settings": "การตั้งค่า",
@@ -89,7 +89,7 @@
   "importChatHistory": "นำเข้าประวัติแชทจากไฟล์",
   "supportedFormats": "รูปแบบที่รองรับ:",
   "jsonlSillyTavernFormat": "JSONL (รูปแบบ SillyTavern)",
-  "jsonNativeTavernFormat": "JSON (รูปแบบ NativeTavern)",
+  "jsonNativeTavernFormat": "JSON (รูปแบบ Sanctum)",
   "importNote": "หมายเหตุ: ข้อความที่นำเข้าจะถูกเพิ่มในแชทปัจจุบัน",
   "chooseFile": "เลือกไฟล์",
   "noFileSelected": "ไม่ได้เลือกไฟล์หรือรูปแบบไม่ถูกต้อง",
@@ -283,7 +283,7 @@
   "availableCommands": "คำสั่งที่ใช้ได้:",
   "commandHelp": "พิมพ์ / เพื่อดูคำสั่งที่ใช้ได้",
   "aiDataSharingTitle": "เลือกวิธีที่ AI ระยะไกลจัดการข้อมูลของคุณ",
-  "aiDataSharingIntroduction": "NativeTavern ให้ความสำคัญกับการทำงานในเครื่อง เมื่อใช้ฟีเจอร์ AI ระยะไกล อุปกรณ์นี้จะส่งข้อมูลที่จำเป็นตรงไปยังผู้ให้บริการที่คุณตั้งค่าไว้ NativeTavern ไม่ส่งต่อหรือจัดเก็บคำขอเหล่านั้น",
+  "aiDataSharingIntroduction": "Sanctum ให้ความสำคัญกับการทำงานในเครื่อง เมื่อใช้ฟีเจอร์ AI ระยะไกล อุปกรณ์นี้จะส่งข้อมูลที่จำเป็นตรงไปยังผู้ให้บริการที่คุณตั้งค่าไว้ Sanctum ไม่ส่งต่อหรือจัดเก็บคำขอเหล่านั้น",
   "aiDataSharingDataTitle": "ข้อมูลที่อาจถูกส่ง",
   "aiDataSharingDataTypes": "- ข้อความและประวัติแชทที่เกี่ยวข้อง\n- คำสั่งตัวละคร เพอร์โซนา และระบบ lorebook หน่วยความจำ และข้อมูลเข้าเครื่องมือ\n- เอกสารที่ใช้ทำ embedding\n- พรอมต์และรูปภาพสำหรับสร้างภาพ\n- เสียงและข้อความสำหรับฟีเจอร์เสียงพูด",
   "aiDataSharingRecipientsTitle": "ผู้ที่อาจได้รับข้อมูล",

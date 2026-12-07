@@ -248,6 +248,11 @@ class SettingsScreen extends ConsumerWidget {
           ),
           const Divider(height: 32),
           _buildSectionHeader(context, l10n.about),
+          const ListTile(
+            leading: Icon(Icons.shield_outlined),
+            title: Text('Sanctum'),
+            subtitle: Text('A privacy-hardened fork of NativeTavern'),
+          ),
           ListTile(
             leading: const Icon(Icons.info_outline),
             title: Text(l10n.version),
@@ -275,7 +280,16 @@ class SettingsScreen extends ConsumerWidget {
             leading: const Icon(Icons.description),
             title: Text(l10n.licenses),
             onTap: () {
-              showLicensePage(context: context);
+              final info = packageInfo.valueOrNull;
+              showLicensePage(
+                context: context,
+                applicationName: 'Sanctum',
+                applicationVersion: info != null
+                    ? '${info.version}+${info.buildNumber}'
+                    : null,
+                applicationLegalese:
+                    'Sanctum is a privacy-hardened fork of NativeTavern.',
+              );
             },
           ),
           const PrivacyPolicyTile(),

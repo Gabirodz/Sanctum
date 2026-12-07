@@ -536,7 +536,7 @@ class Live2DImportService {
       if (!Live2DService.isSupportedSpineRuntimeVersion(version)) {
         throw Live2DImportException(
           'Unsupported Spine data version ${version ?? 'unknown'}. '
-          'NativeTavern requires Spine 4.1 .skel files.',
+          'Sanctum requires Spine 4.1 .skel files.',
         );
       }
     } else {

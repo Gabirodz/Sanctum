@@ -122,7 +122,7 @@ class PromptManagerNotifier extends StateNotifier<PromptManagerConfig> {
   Map<String, dynamic> exportToJson(String name) {
     return {
       'name': name,
-      'description': 'Exported from NativeTavern',
+      'description': 'Exported from Sanctum',
       'version': 1,
       'format': 'native_tavern_prompt_preset',
       'sections': state.sections.map((s) => s.toJson()).toList(),

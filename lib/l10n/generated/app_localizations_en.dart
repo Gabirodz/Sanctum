@@ -9,7 +9,7 @@ class AppLocalizationsEn extends AppLocalizations {
   AppLocalizationsEn([String locale = 'en']) : super(locale);
 
   @override
-  String get appTitle => 'NativeTavern';
+  String get appTitle => 'Sanctum';
 
   @override
   String get home => 'Home';
@@ -307,7 +307,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get jsonlSillyTavernFormat => 'JSONL (SillyTavern format)';
 
   @override
-  String get jsonNativeTavernFormat => 'JSON (NativeTavern format)';
+  String get jsonNativeTavernFormat => 'JSON (Sanctum format)';
 
   @override
   String get importNote =>
@@ -6524,7 +6524,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get aiDataSharingIntroduction =>
-      'NativeTavern is local-first. When you use a remote AI feature, this device sends the required data directly to the provider you configured. NativeTavern does not proxy or store those requests.';
+      'Sanctum stores all your data locally on this device with no Sanctum cloud servers. It does not bundle a built-in on-device LLM; when you chat, this device sends requests directly to the remote AI provider or self-hosted server (such as Ollama or KoboldCpp) that you configure.';
 
   @override
   String get aiDataSharingDataTitle => 'Data that may be sent';
@@ -6538,20 +6538,20 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get aiDataSharingRecipients =>
-      'Depending on your configuration: Anthropic, an OAI Compatible endpoint you configure, OpenRouter, Google Gemini, DeepSeek, Alibaba Qwen, SiliconFlow, Moonshot/Kimi, Z.AI, MiniMax, Cohere, ElevenLabs, Azure Speech, Volcengine, NovelAI, Pollinations, or another custom endpoint you enter.';
+      'Depending on your configuration: Venice AI (End-to-End Encrypted), Anthropic, an OAI Compatible endpoint you configure, OpenRouter, Google Gemini, DeepSeek, Alibaba Qwen, SiliconFlow, Moonshot/Kimi, Z.AI, MiniMax, Cohere, ElevenLabs, Azure Speech, Volcengine, NovelAI, Pollinations, or another custom endpoint you enter.';
 
   @override
   String get aiDataSharingControlTitle => 'Your choice';
 
   @override
   String get aiDataSharingControlDescription =>
-      'Remote providers process data under their own privacy policies. Your API credentials stay on this device except when used to authenticate directly with the selected provider. You can change this choice in Settings at any time. Local AI endpoints remain available without consent.';
+      'Remote providers process data under their own privacy policies. Your API credentials stay on this device except when used to authenticate directly with the selected provider. You can change this choice in Settings at any time. Choosing \"Local / LAN servers only\" blocks remote cloud APIs while still allowing self-hosted servers on localhost or your local network (e.g. Ollama, KoboldCpp).';
 
   @override
   String get allowRemoteAi => 'Allow remote AI';
 
   @override
-  String get useLocalAiOnly => 'Use local AI only';
+  String get useLocalAiOnly => 'Local / LAN servers only';
 
   @override
   String get aiDataSharingSettingsTitle => 'Remote AI data sharing';
@@ -6562,7 +6562,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get aiDataSharingLocalOnlyDescription =>
-      'Blocked; local AI endpoints remain available';
+      'Blocked; self-hosted localhost / LAN endpoints remain available';
 
   @override
   String get plaintextChatExportWarning =>
@@ -6604,5 +6604,5 @@ class AppLocalizationsEn extends AppLocalizations {
       'Could not decrypt the chat. The passphrase may be wrong or the file may be damaged.';
 
   @override
-  String get encryptedChatFormat => 'Encrypted NativeTavern chat (.ntc.enc)';
+  String get encryptedChatFormat => 'Encrypted Sanctum chat (.ntc.enc)';
 }

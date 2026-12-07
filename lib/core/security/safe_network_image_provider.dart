@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 import 'package:native_tavern/core/security/endpoint_security_policy.dart';
+import 'package:native_tavern/domain/services/external_call_audit_service.dart';
 
 /// Hardened [ImageProvider] for untrusted remote images (S5, S21).
 ///
@@ -19,6 +20,14 @@ import 'package:native_tavern/core/security/endpoint_security_policy.dart';
 class SafeNetworkImageProvider extends ImageProvider<SafeNetworkImageProvider> {
   static const int defaultMaxBytes = 15 * 1024 * 1024;
   static const Duration defaultTimeout = Duration(seconds: 20);
+
+  /// Capability id written to the external-call audit log (N-8).
+  static const String auditCapabilityId = 'remote_image';
+
+  /// Audit sink for remote image fetches (N-8). Set by the vault gate while a
+  /// session is unlocked and cleared on lock, so image loads appear in the
+  /// same external-call log as API traffic. Only the host is recorded.
+  static ExternalCallAuditRepository? auditSink;
 
   final String url;
   final double scale;
@@ -108,13 +117,28 @@ class SafeNetworkImageProvider extends ImageProvider<SafeNetworkImageProvider> {
       );
     }
 
-    final result = await EndpointSecurityPolicy.fetchPublicHttpsBytes(
+    final stopwatch = Stopwatch()..start();
+    final ({Uint8List bytes, String? contentType, int statusCode}) result;
+    try {
+      result = await EndpointSecurityPolicy.fetchPublicHttpsBytes(
+        uri,
+        maxBytes: maxBytes,
+        timeout: timeout,
+        headers: headers,
+        httpClient: httpClient,
+        dnsLookup: dnsLookup,
+      );
+    } catch (_) {
+      await _recordAudit(uri, ExternalCallOutcome.failed, null, stopwatch);
+      rethrow;
+    }
+    await _recordAudit(
       uri,
-      maxBytes: maxBytes,
-      timeout: timeout,
-      headers: headers,
-      httpClient: httpClient,
-      dnsLookup: dnsLookup,
+      result.statusCode == HttpStatus.ok && result.bytes.isNotEmpty
+          ? ExternalCallOutcome.succeeded
+          : ExternalCallOutcome.failed,
+      result.statusCode,
+      stopwatch,
     );
 
     if (result.statusCode != HttpStatus.ok) {
@@ -127,6 +151,29 @@ class SafeNetworkImageProvider extends ImageProvider<SafeNetworkImageProvider> {
       throw const UnsafeRemoteUrlException('Remote image response was empty.');
     }
     return result.bytes;
+  }
+
+  static Future<void> _recordAudit(
+    Uri uri,
+    ExternalCallOutcome outcome,
+    int? statusCode,
+    Stopwatch stopwatch,
+  ) async {
+    final sink = auditSink;
+    if (sink == null) return;
+    try {
+      await sink.record(ExternalCallAuditRecord.forRequest(
+        requestUri: uri,
+        capabilityId: auditCapabilityId,
+        dataTypes: const {ExternalDataType.metadata},
+        outcome: outcome,
+        costAttribution: ExternalCostAttribution.noExternalCharge,
+        statusCode: statusCode,
+        durationMilliseconds: stopwatch.elapsedMilliseconds,
+      ));
+    } catch (_) {
+      // Auditing must never break image rendering.
+    }
   }
 
   @override

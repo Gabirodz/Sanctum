@@ -6,6 +6,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:native_tavern/core/security/bounded_zip.dart';
 import 'package:native_tavern/core/security/vault_key_derivation.dart';
+import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:native_tavern/core/security/vault_service.dart';
 import 'package:native_tavern/domain/services/database_backup_service.dart';
 import 'package:native_tavern/domain/services/encrypted_backup_crypto.dart';
@@ -594,7 +595,7 @@ class CloudBackupService {
   }) async {
     if (!isEncryptedBackupMap(rawPackage)) {
       throw const FormatException(
-        'Unencrypted plaintext cloud backups are not accepted. Only encrypted NativeTavern backups can be restored.',
+        'Unencrypted plaintext cloud backups are not accepted. Only encrypted Sanctum backups can be restored.',
       );
     }
     if (passphrase == null || passphrase.isEmpty) {
@@ -614,7 +615,7 @@ class CloudBackupService {
   }) async {
     if (!EncryptedBackupCrypto.isEncryptedBackupEnvelope(content)) {
       throw const FormatException(
-        'Unencrypted plaintext cloud backups are not accepted. Only encrypted NativeTavern backups can be restored.',
+        'Unencrypted plaintext cloud backups are not accepted. Only encrypted Sanctum backups can be restored.',
       );
     }
     if (decryptionPassphrase == null || decryptionPassphrase.isEmpty) {
@@ -737,7 +738,10 @@ class CloudBackupService {
       ),
     );
     for (final source in discovered.values) {
-      final bytes = await source.file.readAsBytes();
+      // H8: Decrypt vault-encrypted local media before packing into the
+      // passphrase-encrypted .ntm archive so backups stay portable across
+      // devices whose local vault_media_key_v1 differs.
+      final bytes = await VaultMediaCipher.instance.readFile(source.file);
       archive.addFile(ArchiveFile(source.archivePath, bytes.length, bytes));
       entries.add({
         'archivePath': source.archivePath,
@@ -1611,7 +1615,7 @@ class CloudBackupService {
 
     // Validate backup format
     if (data['app'] != 'NativeTavern') {
-      throw Exception('Invalid backup file: not a NativeTavern backup');
+      throw Exception('Invalid backup file: not a Sanctum backup');
     }
 
     if (!restoreMedia) return data;
@@ -1816,8 +1820,20 @@ class CloudBackupService {
           await destination.parent.create(recursive: true);
           await destination.writeAsString(sanitizedText, flush: true);
         } else {
-          await destination.parent.create(recursive: true);
-          await destination.writeAsBytes(fileBytes, flush: true);
+          final isEncryptedImageTarget = (storageRoot == 'chatImages' ||
+                  (storageRoot == 'nativeData' &&
+                      (normalizedRelSlashes.startsWith('avatars/') ||
+                          normalizedRelSlashes.startsWith('backgrounds/') ||
+                          normalizedRelSlashes.startsWith('sprites/') ||
+                          normalizedRelSlashes.startsWith('moments/') ||
+                          normalizedRelSlashes.startsWith('attachments/')))) &&
+              VaultMediaCipher.isImageMediaPath(destination.path);
+          if (isEncryptedImageTarget) {
+            await VaultMediaCipher.instance.writeFile(destination, fileBytes);
+          } else {
+            await destination.parent.create(recursive: true);
+            await destination.writeAsBytes(fileBytes, flush: true);
+          }
           if (path.extension(destination.path).toLowerCase() == '.json') {
             restoredJsonFiles.add(destination);
           }

@@ -11,6 +11,7 @@ import 'package:native_tavern/core/security/bounded_zip.dart';
 import 'package:native_tavern/core/security/endpoint_security_policy.dart';
 import 'package:native_tavern/core/security/vault_key_derivation.dart';
 import 'package:native_tavern/core/security/vault_service.dart';
+import 'package:native_tavern/presentation/widgets/common/export_passphrase_dialogs.dart';
 import 'package:native_tavern/core/services/initialization_service.dart';
 import 'package:native_tavern/domain/services/database_backup_service.dart';
 import 'package:native_tavern/domain/services/encrypted_backup_crypto.dart';
@@ -260,11 +261,15 @@ class _SecuritySettingsScreenState
 
   Future<void> _handleExportEncryptedBackup() async {
     if (_isBusy) return;
+    final vaultController =
+        widget.controller ?? ref.read(vaultControllerProvider);
     final passphrase = await showDialog<String>(
       context: context,
       barrierDismissible: false,
       builder: (BuildContext dialogContext) {
-        return const _EncryptedBackupPassphraseSetupDialog();
+        return _EncryptedBackupPassphraseSetupDialog(
+          vaultController: vaultController,
+        );
       },
     );
     if (passphrase == null || passphrase.isEmpty || !mounted) {
@@ -276,7 +281,7 @@ class _SecuritySettingsScreenState
       final service = _resolveBackupService();
       final envelope = await service.exportEncryptedBackup(passphrase);
       final stamp = DateFormat('yyyy-MM-dd_HH-mm-ss').format(DateTime.now());
-      final fileName = 'NativeTavern_backup_$stamp.ntb.enc';
+      final fileName = 'Sanctum_backup_$stamp.ntb.enc';
 
       String? savedLocation;
       if (widget.onSaveEncryptedBackup != null) {
@@ -358,7 +363,7 @@ class _SecuritySettingsScreenState
     }
     if (!EncryptedBackupCrypto.isEncryptedBackupEnvelope(payload)) {
       _showSnackBar(
-        'Selected file is not a valid NativeTavern encrypted backup (.ntb.enc).',
+        'Selected file is not a valid Sanctum encrypted backup (.ntb.enc).',
         isError: true,
       );
       return;
@@ -378,9 +383,66 @@ class _SecuritySettingsScreenState
     setState(() => _isBusy = true);
     try {
       final service = _resolveBackupService();
-      final result = await service.importEncryptedBackup(
-        encryptedEnvelope: payload,
-        passphrase: importRequest.passphrase,
+      final decrypted = await EncryptedBackupCrypto.decryptJsonPayload(
+        payload,
+        importRequest.passphrase,
+      );
+      final preview = await service.previewImportSecurityDiff(decrypted);
+      if (preview.hasSecurityNotices) {
+        if (!mounted) return;
+        setState(() => _isBusy = false);
+        final proceed = await showDialog<bool>(
+          context: context,
+          barrierDismissible: false,
+          builder: (dialogContext) => AlertDialog(
+            key: const Key('backup-restore-security-preview-dialog'),
+            icon: Icon(
+              preview.isPotentialRollback
+                  ? Icons.warning_amber_rounded
+                  : Icons.shield_outlined,
+              color: preview.isPotentialRollback
+                  ? Colors.amber
+                  : Theme.of(dialogContext).colorScheme.primary,
+            ),
+            title: Text(
+              preview.isPotentialRollback
+                  ? 'Backup Security & Rollback Notice'
+                  : 'Backup Security Summary',
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: preview.summaryLines
+                    .map(
+                      (line) => Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Text('• $line'),
+                      ),
+                    )
+                    .toList(),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(dialogContext).pop(true),
+                child: const Text('Restore Anyway'),
+              ),
+            ],
+          ),
+        );
+        if (proceed != true || !mounted) {
+          return;
+        }
+        setState(() => _isBusy = true);
+      }
+
+      final result = await service.importData(
+        data: decrypted,
         mode: importRequest.mode,
       );
       if (!mounted) return;
@@ -777,19 +839,21 @@ class _SecuritySettingsScreenState
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Encrypted in SQLCipher vault: chats, messages, '
-                      'character cards, personas, world info, memory records, '
-                      'AI presets, and all API keys (LLM, TTS, STT, image '
-                      'generation, translation, embeddings).\n\n'
-                      'Stored unencrypted in app sandbox: saved media files '
-                      '(avatars, chat images, backgrounds, sprites, '
-                      'attachments, Live2D assets), MCP server configuration '
-                      '(mcp/settings.json — bearer tokens are stored in device '
-                      'secure storage), local backups (backups/), drafts '
-                      '(e.g. RPG drafts in app support storage), the rotated '
-                      'external-call domain audit log '
-                      '(audit/external_calls.jsonl — metadata only, no '
-                      'prompts), and temporary exports or TTS/STT audio files '
+                      'Encrypted in SQLCipher vault & vault-wrapped media storage: '
+                      'chats, messages, character cards, personas, world info, '
+                      'memory records, AI presets, all API keys (LLM, TTS, STT, '
+                      'image generation, translation, embeddings), saved image '
+                      'media (avatars, chat images, attachments, backgrounds, '
+                      'sprites, moments), and the rotated external-call and MCP '
+                      'audit logs (audit/external_calls.jsonl, '
+                      'audit/mcp_activity.jsonl).\n\n'
+                      'Stored unencrypted in app sandbox: Live2D model assets '
+                      '(required on disk by the native renderer), MCP server '
+                      'configuration (mcp/settings.json — bearer tokens are '
+                      'stored in device secure storage), local backups '
+                      '(backups/ — encrypted separately with your backup '
+                      'passphrase), drafts (e.g. RPG drafts in app support '
+                      'storage), and temporary exports or TTS/STT audio files '
                       'in temp/cache directories.\n\n'
                       'Zero-recovery & device binding: your passphrase is '
                       'never stored on disk or sent to any server, and on '
@@ -1215,7 +1279,9 @@ class _WipeLocalVaultDialogState extends State<_WipeLocalVaultDialog> {
 }
 
 class _EncryptedBackupPassphraseSetupDialog extends StatefulWidget {
-  const _EncryptedBackupPassphraseSetupDialog();
+  final VaultController? vaultController;
+
+  const _EncryptedBackupPassphraseSetupDialog({this.vaultController});
 
   @override
   State<_EncryptedBackupPassphraseSetupDialog> createState() =>
@@ -1230,6 +1296,7 @@ class _EncryptedBackupPassphraseSetupDialogState
   final TextEditingController _confirmController = TextEditingController();
   bool _obscurePassphrase = true;
   bool _obscureConfirm = true;
+  bool _isChecking = false;
 
   String get _passphrase => _passphraseController.text;
   String get _confirm => _confirmController.text;
@@ -1257,9 +1324,34 @@ class _EncryptedBackupPassphraseSetupDialogState
       _confirm.isNotEmpty && _confirm != _passphrase;
 
   bool get _canSubmit =>
+      !_isChecking &&
       _passphrase.isNotEmpty &&
       _validationError == null &&
       _confirm == _passphrase;
+
+  Future<void> _handleSubmit() async {
+    if (!_canSubmit) return;
+    final candidate = _passphrase;
+    setState(() => _isChecking = true);
+    try {
+      final proceed = await confirmBackupPassphraseReuseIfNeeded(
+        context,
+        passphrase: candidate,
+        vaultController: widget.vaultController,
+        onProbeComplete: () {
+          if (mounted) setState(() => _isChecking = false);
+        },
+      );
+      if (!mounted) return;
+      if (proceed) {
+        Navigator.of(context).pop(candidate);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isChecking = false);
+      }
+    }
+  }
 
   @override
   void dispose() {
@@ -1366,11 +1458,7 @@ class _EncryptedBackupPassphraseSetupDialogState
                 autofillHints: const <String>[],
                 textInputAction: TextInputAction.done,
                 onChanged: (_) => setState(() {}),
-                onSubmitted: (_) {
-                  if (_canSubmit) {
-                    Navigator.of(context).pop(_passphrase);
-                  }
-                },
+                onSubmitted: (_) => _handleSubmit(),
                 decoration: InputDecoration(
                   labelText: 'Confirm Backup Passphrase',
                   errorText:
@@ -1394,15 +1482,19 @@ class _EncryptedBackupPassphraseSetupDialogState
       ),
       actions: <Widget>[
         TextButton(
-          onPressed: () => Navigator.of(context).pop(),
+          onPressed: _isChecking ? null : () => Navigator.of(context).pop(),
           child: const Text('Cancel'),
         ),
         FilledButton(
           key: const Key('encrypted-backup-export-submit-button'),
-          onPressed: _canSubmit
-              ? () => Navigator.of(context).pop(_passphrase)
-              : null,
-          child: const Text('Export'),
+          onPressed: _canSubmit ? _handleSubmit : null,
+          child: _isChecking
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Text('Export'),
         ),
       ],
     );

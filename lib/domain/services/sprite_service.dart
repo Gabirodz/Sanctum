@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
+import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:native_tavern/data/models/sprite.dart';
 import 'package:native_tavern/domain/services/emotion_detection_service.dart';
 import 'package:uuid/uuid.dart';
@@ -237,8 +238,11 @@ class SpriteService {
     final filename = '${emotion}_${DateTime.now().millisecondsSinceEpoch}$ext';
     final destPath = p.join(spritesDir.path, filename);
     
-    // Copy image to sprites directory
-    await sourceImage.copy(destPath);
+    // Copy image to sprites directory (encrypted at rest when vault is unlocked)
+    await VaultMediaCipher.instance.copyIntoEncrypted(
+      sourceImage,
+      File(destPath),
+    );
     
     // Create sprite
     final sprite = Sprite(
@@ -354,7 +358,10 @@ class SpriteService {
             // Copy file to sprites directory
             final destFilename = '${emotion}_${DateTime.now().millisecondsSinceEpoch}$ext';
             final destPath = p.join(spritesDir.path, destFilename);
-            await entity.copy(destPath);
+            await VaultMediaCipher.instance.copyIntoEncrypted(
+              entity,
+              File(destPath),
+            );
             
             // Create sprite
             final sprite = Sprite(

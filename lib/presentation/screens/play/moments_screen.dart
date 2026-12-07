@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:native_tavern/core/security/vault_file_image_provider.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -725,7 +726,7 @@ class _MomentPhoto extends StatelessWidget {
         borderRadius: BorderRadius.circular(2),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 184, maxHeight: 184),
-          child: Image.file(image, key: photoKey, fit: BoxFit.cover),
+          child: vaultEncryptedImageFile(image, key: photoKey, fit: BoxFit.cover),
         ),
       ),
     );
@@ -765,7 +766,7 @@ class _MomentPhotoPreviewState extends State<_MomentPhotoPreview> {
           onLongPress: () => _showActions(context, l10n),
           child: Center(
             child: InteractiveViewer(
-              child: Image.file(widget.image, fit: BoxFit.contain),
+              child: vaultEncryptedImageFile(widget.image, fit: BoxFit.contain),
             ),
           ),
         ),
@@ -804,7 +805,7 @@ class _MomentPhotoPreviewState extends State<_MomentPhotoPreview> {
           return;
         }
       }
-      await Gal.putImage(widget.image.path, album: 'NativeTavern').timeout(
+      await Gal.putImage(widget.image.path, album: 'Sanctum').timeout(
         const Duration(seconds: 15),
       );
       if (context.mounted) {
@@ -1021,7 +1022,7 @@ class _MomentsComposePageState extends State<_MomentsComposePage> {
                           onTap: _pickPhoto,
                           child: ClipRRect(
                             borderRadius: BorderRadius.circular(2),
-                            child: Image.file(
+                            child: vaultEncryptedImageFile(
                               File(_imagePath!),
                               width: 96,
                               height: 96,

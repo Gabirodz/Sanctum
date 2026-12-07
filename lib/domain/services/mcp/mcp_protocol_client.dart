@@ -275,7 +275,7 @@ final class McpDartProtocolClientFactory implements McpProtocolClientFactory {
 
     final client = sdk.McpClient(
       const sdk.Implementation(
-        name: 'NativeTavern',
+        name: 'Sanctum',
         version: '0.1.9',
       ),
       options: sdk.McpClientOptions(

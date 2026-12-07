@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:drift/drift.dart';
 import 'package:flutter/foundation.dart';
 import 'package:native_tavern/core/security/vault_key_derivation.dart';
+import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:native_tavern/data/database/database.dart';
 import 'package:native_tavern/domain/services/database_backup_v15_adapter.dart';
 import 'package:native_tavern/domain/services/encrypted_backup_crypto.dart';
@@ -16,8 +17,18 @@ class DatabaseBackupService {
     int defaultBackupIterations = VaultKeyDerivation.defaultIterations,
   }) : _defaultBackupIterations = defaultBackupIterations;
 
-  /// Export all database data to a map suitable for backup
-  Future<Map<String, dynamic>> exportAllData() async {
+  /// Export all database data to a map suitable for backup.
+  ///
+  /// When [advanceSequence] is `true` (default for actual backup exports),
+  /// increments the vault's monotonic backup sequence number and embeds it in
+  /// the exported payload so restoring an older backup triggers a rollback
+  /// warning (B-9). Pass `false` for read-only local snapshots during restore.
+  Future<Map<String, dynamic>> exportAllData({
+    bool advanceSequence = true,
+  }) async {
+    final backupSequence = advanceSequence
+        ? await _incrementBackupSequence()
+        : await readBackupSequence();
     final characters = await _db.select(_db.characters).get();
     final chats = await _db.select(_db.chats).get();
     final messages = await _db.select(_db.messages).get();
@@ -32,6 +43,7 @@ class DatabaseBackupService {
     final globalStates = await _db.select(_db.globalStates).get();
 
     return {
+      if (backupSequence > 0) 'backupSequence': backupSequence,
       'characters':
           _listToMap(characters.map((c) => c.toJson()).toList(), 'id'),
       'chats': _listToMap(chats.map((c) => c.toJson()).toList(), 'id'),
@@ -57,11 +69,65 @@ class DatabaseBackupService {
           .map((ct) => {'characterId': ct.characterId, 'tagId': ct.tagId})
           .toList(),
       'globalStates': _listToMap(
-        globalStates.map((g) => _redactGlobalStateSecrets(g.toJson())).toList(),
+        globalStates
+            .where(
+              (g) =>
+                  g.key != backupSequenceStateKey &&
+                  g.key != VaultMediaCipher.mediaKeyStateKey,
+            )
+            .map((g) => _redactGlobalStateSecrets(g.toJson()))
+            .toList(),
         'key',
       ),
       ...await DatabaseBackupV15Adapter(_db).exportData(),
     };
+  }
+
+  /// Protected `global_states` key storing this vault's monotonic backup
+  /// sequence number (B-9). Starts with `vault_` so backups can never overwrite
+  /// it via `globalStates`.
+  static const String backupSequenceStateKey = 'vault_backup_sequence';
+
+  /// Reads the vault's current monotonic backup sequence number (`0` if none
+  /// has been recorded yet).
+  Future<int> readBackupSequence() async {
+    final row = await (_db.select(_db.globalStates)
+          ..where((t) => t.key.equals(backupSequenceStateKey)))
+        .getSingleOrNull();
+    if (row == null) return 0;
+    final parsed = int.tryParse(row.value.trim());
+    return parsed != null && parsed > 0 ? parsed : 0;
+  }
+
+  Future<int> _incrementBackupSequence() async {
+    final next = (await readBackupSequence()) + 1;
+    await _writeBackupSequence(next);
+    return next;
+  }
+
+  Future<void> _writeBackupSequence(int sequence) async {
+    if (sequence <= 0) return;
+    await _db.into(_db.globalStates).insertOnConflictUpdate(
+          GlobalStatesCompanion.insert(
+            key: backupSequenceStateKey,
+            value: sequence.toString(),
+            updatedAt: DateTime.now().toUtc(),
+          ),
+        );
+  }
+
+  static int? _extractBackupSequence(Map<String, dynamic> data) {
+    final raw = data['backupSequence'] ??
+        (data['data'] is Map ? (data['data'] as Map)['backupSequence'] : null);
+    if (raw is int && raw > 0) return raw;
+    if (raw is num && raw.toInt() > 0 && raw == raw.toInt()) {
+      return raw.toInt();
+    }
+    if (raw is String) {
+      final parsed = int.tryParse(raw.trim());
+      if (parsed != null && parsed > 0) return parsed;
+    }
+    return null;
   }
 
   /// Exports all database data inside an authenticated AES-256-GCM encrypted
@@ -687,6 +753,15 @@ class DatabaseBackupService {
       data,
       overwriteExisting: mode != ImportMode.addNewOnly,
     );
+
+    // B-9: Keep the vault's backup sequence strictly monotonic on restore.
+    final incomingSeq = _extractBackupSequence(data);
+    if (incomingSeq != null) {
+      final localSeq = await readBackupSequence();
+      if (incomingSeq > localSeq) {
+        await _writeBackupSequence(incomingSeq);
+      }
+    }
 
     return result;
   }
@@ -1471,11 +1546,29 @@ class DatabaseBackupService {
       }
     }
 
+    final localSeq = await readBackupSequence();
+    final incomingSeq = _extractBackupSequence(data);
+    String? rollbackWarning;
+    if (localSeq > 0) {
+      if (incomingSeq != null && incomingSeq < localSeq) {
+        rollbackWarning =
+            'Possible backup rollback: this backup is sequence #$incomingSeq, '
+            'which is older than this vault\'s latest sequence #$localSeq.';
+      } else if (incomingSeq == null) {
+        rollbackWarning =
+            'This backup has no sequence number while this vault is at '
+            'sequence #$localSeq. Verify it is not an older backup before restoring.';
+      }
+    }
+
     return BackupImportSecurityPreview(
       blockedGlobalStateKeys: blockedKeys.toSet().toList(),
       blockedPreferenceKeys: blockedPreferenceKeys.toSet().toList(),
       preservedSecuritySettings: preservedSettings.toSet().toList(),
       newlyImportedNonVeniceProfiles: nonVeniceProfiles.toSet().toList(),
+      incomingBackupSequence: incomingSeq,
+      localBackupSequence: localSeq > 0 ? localSeq : null,
+      rollbackWarning: rollbackWarning,
     );
   }
 
@@ -1864,21 +1957,31 @@ class BackupImportSecurityPreview {
   final List<String> blockedPreferenceKeys;
   final List<String> preservedSecuritySettings;
   final List<String> newlyImportedNonVeniceProfiles;
+  final int? incomingBackupSequence;
+  final int? localBackupSequence;
+  final String? rollbackWarning;
 
   const BackupImportSecurityPreview({
     this.blockedGlobalStateKeys = const <String>[],
     this.blockedPreferenceKeys = const <String>[],
     this.preservedSecuritySettings = const <String>[],
     this.newlyImportedNonVeniceProfiles = const <String>[],
+    this.incomingBackupSequence,
+    this.localBackupSequence,
+    this.rollbackWarning,
   });
 
+  bool get isPotentialRollback => rollbackWarning != null;
+
   bool get hasSecurityNotices =>
+      isPotentialRollback ||
       blockedGlobalStateKeys.isNotEmpty ||
       blockedPreferenceKeys.isNotEmpty ||
       preservedSecuritySettings.isNotEmpty ||
       newlyImportedNonVeniceProfiles.isNotEmpty;
 
   List<String> get summaryLines => <String>[
+        if (rollbackWarning != null) rollbackWarning!,
         if (blockedGlobalStateKeys.isNotEmpty)
           'Skipped protected settings: ${blockedGlobalStateKeys.join(', ')}',
         if (blockedPreferenceKeys.isNotEmpty)

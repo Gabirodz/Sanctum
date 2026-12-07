@@ -1,7 +1,7 @@
 {
   "@@locale": "ms",
   
-  "appTitle": "NativeTavern",
+  "appTitle": "Sanctum",
   "home": "Laman Utama",
   "characters": "Watak",
   "settings": "Tetapan",
@@ -89,7 +89,7 @@
   "importChatHistory": "Import sejarah sembang dari fail",
   "supportedFormats": "Format yang disokong:",
   "jsonlSillyTavernFormat": "JSONL (format SillyTavern)",
-  "jsonNativeTavernFormat": "JSON (format NativeTavern)",
+  "jsonNativeTavernFormat": "JSON (format Sanctum)",
   "importNote": "Nota: Mesej yang diimport akan ditambah ke sembang semasa.",
   "chooseFile": "Pilih Fail",
   "noFileSelected": "Tiada fail dipilih atau format tidak sah",
@@ -283,7 +283,7 @@
   "availableCommands": "Arahan yang tersedia:",
   "commandHelp": "Taip / untuk melihat arahan yang tersedia",
   "aiDataSharingTitle": "Pilih cara AI jauh mengendalikan data anda",
-  "aiDataSharingIntroduction": "NativeTavern mengutamakan penggunaan setempat. Apabila menggunakan ciri AI jauh, peranti ini menghantar data yang diperlukan terus kepada penyedia yang anda tetapkan. NativeTavern tidak menjadi perantara atau menyimpan permintaan tersebut.",
+  "aiDataSharingIntroduction": "Sanctum mengutamakan penggunaan setempat. Apabila menggunakan ciri AI jauh, peranti ini menghantar data yang diperlukan terus kepada penyedia yang anda tetapkan. Sanctum tidak menjadi perantara atau menyimpan permintaan tersebut.",
   "aiDataSharingDataTitle": "Data yang mungkin dihantar",
   "aiDataSharingDataTypes": "- Mesej dan sejarah sembang yang berkaitan\n- Arahan watak, persona dan sistem, lorebook, memori serta input alat\n- Dokumen untuk embedding\n- Prompt dan imej untuk penjanaan imej\n- Audio dan teks untuk ciri suara",
   "aiDataSharingRecipientsTitle": "Pihak yang mungkin menerima",

@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:native_tavern/core/security/vault_file_image_provider.dart';
 import 'package:native_tavern/core/utils/path_utils.dart';
 
 /// Widget that displays character avatar image
@@ -23,7 +24,7 @@ class CharacterAvatarImage extends StatelessWidget {
       builder: (context, snapshot) {
         if (snapshot.hasData) {
           final file = File(snapshot.data!);
-          return Image.file(
+          return vaultEncryptedImageFile(
             file,
             fit: fit,
             errorBuilder: errorBuilder,
@@ -31,7 +32,7 @@ class CharacterAvatarImage extends StatelessWidget {
         } else if (snapshot.hasError) {
           // Path resolution failed, try original path as fallback
           final file = File(imagePath);
-          return Image.file(
+          return vaultEncryptedImageFile(
             file,
             fit: fit,
             errorBuilder: errorBuilder,
@@ -104,7 +105,7 @@ class CharacterBackgroundImage extends StatelessWidget {
   Widget build(BuildContext context) {
     final directFile = File(imagePath);
     if (directFile.isAbsolute && directFile.existsSync()) {
-      return Image.file(
+      return vaultEncryptedImageFile(
         directFile,
         fit: fit,
         alignment: alignment,
@@ -118,7 +119,7 @@ class CharacterBackgroundImage extends StatelessWidget {
       builder: (context, snapshot) {
         if (snapshot.hasData) {
           final file = File(snapshot.data!);
-          return Image.file(
+          return vaultEncryptedImageFile(
             file,
             fit: fit,
             alignment: alignment,
@@ -127,7 +128,7 @@ class CharacterBackgroundImage extends StatelessWidget {
           );
         } else if (snapshot.hasError) {
           final file = File(imagePath);
-          return Image.file(
+          return vaultEncryptedImageFile(
             file,
             fit: fit,
             alignment: alignment,

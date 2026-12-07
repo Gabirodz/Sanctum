@@ -11,6 +11,8 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:native_tavern/app.dart';
 import 'package:native_tavern/core/security/android_security_channel.dart';
 import 'package:native_tavern/core/security/endpoint_security_policy.dart';
+import 'package:native_tavern/core/security/safe_network_image_provider.dart';
+import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:native_tavern/core/security/vault_service.dart';
 import 'package:native_tavern/core/services/initialization_service.dart';
 import 'package:native_tavern/data/database/database.dart';
@@ -480,6 +482,37 @@ class _VaultGateAppState extends State<VaultGateApp>
     );
     final cipherVersion = await database.readCipherVersion();
 
+    // H8 / R18: Activate the vault-wrapped media & audit-log encryption key
+    // and migrate any legacy plaintext image media or audit logs in the background.
+    await VaultMediaCipher.instance.initializeFromDatabase(database);
+    final mediaDirs = <Directory>[
+      Directory('${initData.dataPath}${Platform.pathSeparator}avatars'),
+      Directory('${initData.dataPath}${Platform.pathSeparator}backgrounds'),
+      Directory('${initData.dataPath}${Platform.pathSeparator}sprites'),
+      Directory('${initData.dataPath}${Platform.pathSeparator}moments'),
+      Directory('${initData.dataPath}${Platform.pathSeparator}attachments'),
+      Directory(
+        '${Directory(initData.dataPath).parent.path}${Platform.pathSeparator}chat_images',
+      ),
+    ];
+    unawaited(VaultMediaCipher.instance.migratePlaintextMediaDirectories(mediaDirs));
+    unawaited(
+      VaultMediaCipher.instance.migratePlaintextAuditLog(
+        File(
+          '${initData.dataPath}${Platform.pathSeparator}audit'
+          '${Platform.pathSeparator}external_calls.jsonl',
+        ),
+      ),
+    );
+    unawaited(
+      VaultMediaCipher.instance.migratePlaintextAuditLog(
+        File(
+          '${initData.dataPath}${Platform.pathSeparator}audit'
+          '${Platform.pathSeparator}mcp_activity.jsonl',
+        ),
+      ),
+    );
+
     final characterRepo = CharacterRepository(database, initData.dataPath);
     final chatRepo = ChatRepository(database);
     final worldInfoRepo = WorldInfoRepository(database);
@@ -510,6 +543,7 @@ class _VaultGateAppState extends State<VaultGateApp>
       _chatRepo = chatRepo;
       _worldInfoRepo = worldInfoRepo;
       _externalCallAudit = externalCallAudit;
+      SafeNetworkImageProvider.auditSink = externalCallAudit;
       _aiDataSharingConsent = aiDataSharingConsent;
       _llmService = llmService;
       _importService = importService;
@@ -541,6 +575,12 @@ class _VaultGateAppState extends State<VaultGateApp>
 
     // Immediately force FLAG_SECURE on whenever returning to any lock screen.
     unawaited(widget.securityChannel.setFlagSecure(true));
+    SafeNetworkImageProvider.auditSink = null;
+    VaultMediaCipher.instance.clearKey();
+    try {
+      PaintingBinding.instance.imageCache.clear();
+      PaintingBinding.instance.imageCache.clearLiveImages();
+    } catch (_) {}
 
     if (mounted) {
       setState(() {
@@ -712,6 +752,18 @@ class _VaultGateAppState extends State<VaultGateApp>
   }
 
   Future<void> _wipeVault() async {
+    // H7: Require Android device credentials (PIN/pattern/password/biometric)
+    // before wiping when a screen lock is configured on the device.
+    final authResult =
+        await widget.securityChannel.authenticateDeviceCredentials(
+      title: 'Confirm Device Credentials',
+      reason:
+          'Authenticate to permanently wipe all local Sanctum vault data.',
+    );
+    if (authResult == DeviceCredentialAuthResult.cancelled) {
+      throw const VaultWipeCancelledException();
+    }
+
     // Capture known MCP server IDs before deleting dataPath/mcp/settings.json
     // so bearer tokens in FlutterSecureStorage are wiped even if readAll() fails.
     final knownMcpServerIds = _readKnownMcpServerIdsSync();
@@ -785,6 +837,7 @@ class _VaultGateAppState extends State<VaultGateApp>
       onChangePassphrase: _changePassphrase,
       onSetFlagSecureEnabled: _setFlagSecureEnabled,
       onWipeVault: _wipeVault,
+      onMatchesVaultPassphrase: widget.vaultService.matchesCurrentPassphrase,
     );
   }
 
@@ -815,7 +868,7 @@ class _VaultGateAppState extends State<VaultGateApp>
       final isCreate = lockMode == VaultLockMode.create;
       final isOrphaned = lockMode == VaultLockMode.orphanedRecovery;
       return MaterialApp(
-        title: 'NativeTavern',
+        title: 'Sanctum',
         debugShowCheckedModeBanner: false,
         themeMode: ThemeMode.dark,
         darkTheme: ThemeData(

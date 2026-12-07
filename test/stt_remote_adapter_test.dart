@@ -145,6 +145,9 @@ class _JsonAdapter implements HttpClientAdapter {
     Stream<Uint8List>? requestStream,
     Future<void>? cancelFuture,
   ) async {
+    // Drain the request stream so MultipartFile.fromFile closes its file handle
+    // before tearDown deletes the temporary directory on Windows.
+    await requestStream?.drain<void>();
     requests.add(options);
     return ResponseBody.fromString(
       jsonEncode(response),

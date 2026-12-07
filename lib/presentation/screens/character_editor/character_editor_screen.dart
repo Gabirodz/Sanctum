@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:native_tavern/core/security/vault_file_image_provider.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -433,7 +434,7 @@ class _CharacterEditorScreenState extends ConsumerState<CharacterEditorScreen>
       return MemoryImage(_avatarData!);
     }
     if (_avatarPath != null) {
-      return FileImage(File(_avatarPath!));
+      return VaultFileImage(File(_avatarPath!));
     }
     return null;
   }

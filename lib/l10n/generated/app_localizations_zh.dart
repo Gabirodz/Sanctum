@@ -9,7 +9,7 @@ class AppLocalizationsZh extends AppLocalizations {
   AppLocalizationsZh([String locale = 'zh']) : super(locale);
 
   @override
-  String get appTitle => 'NativeTavern';
+  String get appTitle => 'Sanctum';
 
   @override
   String get home => '首页';
@@ -299,7 +299,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get jsonlSillyTavernFormat => 'JSONL (SillyTavern格式)';
 
   @override
-  String get jsonNativeTavernFormat => 'JSON (NativeTavern格式)';
+  String get jsonNativeTavernFormat => 'JSON (Sanctum格式)';
 
   @override
   String get importNote => '注意：导入的消息将添加到当前聊天中。';
@@ -5611,7 +5611,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get failedToLoadVoices => '加载语音失败';
 
   @override
-  String get ttsTestPhrase => '你好！这是一段文本转语音系统测试。欢迎使用 NativeTavern。';
+  String get ttsTestPhrase => '你好！这是一段文本转语音系统测试。欢迎使用 Sanctum。';
 
   @override
   String get aboutTts => '关于文本转语音';
@@ -6281,7 +6281,7 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get aiDataSharingIntroduction =>
-      'NativeTavern 采用本地优先设计。使用远程 AI 功能时，本设备会将必要数据直接发送给你配置的服务商；NativeTavern 不会中转或存储这些请求。';
+      'Sanctum 采用本地优先设计。使用远程 AI 功能时，本设备会将必要数据直接发送给你配置的服务商；Sanctum 不会中转或存储这些请求。';
 
   @override
   String get aiDataSharingDataTitle => '可能发送的数据';
@@ -6359,7 +6359,7 @@ class AppLocalizationsZh extends AppLocalizations {
       'Could not decrypt the chat. The passphrase may be wrong or the file may be damaged.';
 
   @override
-  String get encryptedChatFormat => 'Encrypted NativeTavern chat (.ntc.enc)';
+  String get encryptedChatFormat => 'Encrypted Sanctum chat (.ntc.enc)';
 }
 
 /// The translations for Chinese, as used in Taiwan (`zh_TW`).
@@ -6367,7 +6367,7 @@ class AppLocalizationsZhTw extends AppLocalizationsZh {
   AppLocalizationsZhTw() : super('zh_TW');
 
   @override
-  String get appTitle => 'NativeTavern';
+  String get appTitle => 'Sanctum';
 
   @override
   String get home => '首頁';
@@ -6657,7 +6657,7 @@ class AppLocalizationsZhTw extends AppLocalizationsZh {
   String get jsonlSillyTavernFormat => 'JSONL (SillyTavern格式)';
 
   @override
-  String get jsonNativeTavernFormat => 'JSON (NativeTavern格式)';
+  String get jsonNativeTavernFormat => 'JSON (Sanctum格式)';
 
   @override
   String get importNote => '注意：匯入的訊息將新增到目前的聊天中。';
@@ -11961,7 +11961,7 @@ class AppLocalizationsZhTw extends AppLocalizationsZh {
   String get failedToLoadVoices => '載入語音失敗';
 
   @override
-  String get ttsTestPhrase => '你好！這是一段文字轉語音系統測試。歡迎使用 NativeTavern。';
+  String get ttsTestPhrase => '你好！這是一段文字轉語音系統測試。歡迎使用 Sanctum。';
 
   @override
   String get aboutTts => '關於文字轉語音';
@@ -12631,7 +12631,7 @@ class AppLocalizationsZhTw extends AppLocalizationsZh {
 
   @override
   String get aiDataSharingIntroduction =>
-      'NativeTavern 採用本機優先設計。使用遠端 AI 功能時，本裝置會將必要資料直接傳送給你設定的服務商；NativeTavern 不會轉送或儲存這些請求。';
+      'Sanctum 採用本機優先設計。使用遠端 AI 功能時，本裝置會將必要資料直接傳送給你設定的服務商；Sanctum 不會轉送或儲存這些請求。';
 
   @override
   String get aiDataSharingDataTitle => '可能傳送的資料';

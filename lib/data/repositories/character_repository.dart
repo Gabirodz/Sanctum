@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:drift/drift.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:native_tavern/data/database/database.dart' hide Character;
 import 'package:native_tavern/data/database/database.dart' as db;
 import 'package:native_tavern/data/models/character.dart' as models;
@@ -165,7 +166,7 @@ class CharacterRepository {
     }
 
     final avatarPath = p.join(avatarDir.path, '$characterId.png');
-    await File(avatarPath).writeAsBytes(imageData);
+    await VaultMediaCipher.instance.writeFile(File(avatarPath), imageData);
 
     // Update character with avatar path
     await (_db.update(_db.characters)..where((t) => t.id.equals(characterId)))

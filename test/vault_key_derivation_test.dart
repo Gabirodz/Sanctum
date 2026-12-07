@@ -233,7 +233,7 @@ void main() {
       );
 
       // Accepts >= 12 characters with fair or strong strength.
-      expect(VaultKeyDerivation.isValidPassphrase('abcdefgh1234'), isTrue);
+      expect(VaultKeyDerivation.isValidPassphrase('blue7orange2x'), isTrue);
       expect(VaultKeyDerivation.isValidPassphrase('MyPassphrase1'), isTrue);
       expect(VaultKeyDerivation.isValidPassphrase('MyStr0ng!VaultPass'), isTrue);
       expect(
@@ -254,9 +254,30 @@ void main() {
         PassphraseStrength.weak,
       );
       expect(
-        VaultKeyDerivation.evaluateStrength('abcdefgh1234'),
+        VaultKeyDerivation.evaluateStrength('blue7orange2x'),
         PassphraseStrength.fair,
       );
+
+      // V-13: class variety alone must not make trivial passphrases valid.
+      for (final trivial in <String>[
+        'password1234',
+        'Password1234!',
+        'P@ssw0rd!2024',
+        'p4ssw0rd2024',
+        'Qwerty!2024',
+        'abcdefgh1234',
+        'letmein12345',
+        'Admin!Admin!1',
+        'passwordpassword',
+      ]) {
+        expect(
+          VaultKeyDerivation.evaluateStrength(trivial),
+          PassphraseStrength.weak,
+          reason: trivial,
+        );
+        expect(VaultKeyDerivation.isValidPassphrase(trivial), isFalse,
+            reason: trivial);
+      }
       expect(
         VaultKeyDerivation.evaluateStrength('MyStr0ng!VaultPass'),
         PassphraseStrength.strong,

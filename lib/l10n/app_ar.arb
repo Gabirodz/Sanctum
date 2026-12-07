@@ -1,7 +1,7 @@
 {
   "@@locale": "ar",
   
-  "appTitle": "NativeTavern",
+  "appTitle": "Sanctum",
   "home": "الرئيسية",
   "characters": "الشخصيات",
   "settings": "الإعدادات",
@@ -89,7 +89,7 @@
   "importChatHistory": "استيراد سجل المحادثة من ملف.",
   "supportedFormats": "الصيغ المدعومة:",
   "jsonlSillyTavernFormat": "JSONL (صيغة SillyTavern)",
-  "jsonNativeTavernFormat": "JSON (صيغة NativeTavern)",
+  "jsonNativeTavernFormat": "JSON (صيغة Sanctum)",
   "importNote": "ملاحظة: سيتم إضافة الرسائل المستوردة إلى المحادثة الحالية.",
   "chooseFile": "اختر ملف",
   "noFileSelected": "لم يتم اختيار ملف أو الصيغة غير صالحة",
@@ -283,7 +283,7 @@
   "availableCommands": "الأوامر المتاحة:",
   "commandHelp": "اكتب / لعرض الأوامر المتاحة",
   "aiDataSharingTitle": "اختر كيفية معالجة الذكاء الاصطناعي البعيد لبياناتك",
-  "aiDataSharingIntroduction": "يعتمد NativeTavern على التخزين المحلي أولاً. عند استخدام ميزة ذكاء اصطناعي بعيدة، يرسل هذا الجهاز البيانات المطلوبة مباشرة إلى المزوّد الذي أعددته. لا يمرر NativeTavern هذه الطلبات ولا يخزنها.",
+  "aiDataSharingIntroduction": "يعتمد Sanctum على التخزين المحلي أولاً. عند استخدام ميزة ذكاء اصطناعي بعيدة، يرسل هذا الجهاز البيانات المطلوبة مباشرة إلى المزوّد الذي أعددته. لا يمرر Sanctum هذه الطلبات ولا يخزنها.",
   "aiDataSharingDataTitle": "البيانات التي قد تُرسل",
   "aiDataSharingDataTypes": "- رسائلك وسجل المحادثة ذي الصلة\n- تعليمات الشخصية والهوية والنظام وكتاب العالم والذاكرة ومدخلات الأدوات\n- المستندات المستخدمة للتضمين\n- المطالبات والصور المستخدمة لتوليد الصور\n- الصوت والنص المستخدمان لميزات الكلام",
   "aiDataSharingRecipientsTitle": "من قد يستلمها",

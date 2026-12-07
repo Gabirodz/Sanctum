@@ -173,7 +173,7 @@ class HtmlSanitizer {
     caseSensitive: false,
   );
   static final RegExp _forbiddenUrlSchemesRe = RegExp(
-    r'(javascript|vbscript|livescript|mocha|file|content|intent)\s*:|data\s*:\s*(text/html|image/svg\+xml|application/)',
+    r'\b(javascript|vbscript|livescript|mocha|file|intent)\s*:|\bcontent\s*:\s*//|\bdata\s*:\s*(text/html|image/svg\+xml|application/)',
     caseSensitive: false,
   );
 
@@ -943,6 +943,13 @@ class HtmlSanitizer {
       return null;
     }
 
+    // U-5: `position: fixed` lets untrusted HTML pin a full-viewport overlay
+    // (for example a disguised link) above the rest of the message content.
+    if (prop == 'position' &&
+        RegExp(r'\bfixed\b', caseSensitive: false).hasMatch(value)) {
+      return null;
+    }
+
     return '$prop: $value';
   }
 
@@ -1111,7 +1118,7 @@ class ExternalUrlGuard {
             Text(
               isMailto
                   ? 'You are about to open this email address in an external app:'
-                  : 'You are about to open this external URL outside NativeTavern:',
+                  : 'You are about to open this external URL outside Sanctum:',
             ),
             const SizedBox(height: 12),
             Container(

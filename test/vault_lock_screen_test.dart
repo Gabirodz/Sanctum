@@ -36,7 +36,11 @@ void main() {
       expect(find.text('Create Encrypted Vault'), findsOneWidget);
       expect(find.textContaining('local database'), findsOneWidget);
       expect(
-        find.textContaining('outside SQLite in the app sandbox'),
+        find.textContaining('encrypts saved image media'),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('Live2D model assets and MCP server addresses stay unencrypted'),
         findsOneWidget,
       );
       expect(
@@ -183,7 +187,7 @@ void main() {
         ),
       );
 
-      expect(find.text('Unlock NativeTavern Vault'), findsOneWidget);
+      expect(find.text('Unlock Sanctum Vault'), findsOneWidget);
       expect(find.byKey(const Key('vault-confirm-field')), findsNothing);
       expect(find.byKey(const Key('vault-ack-checkbox')), findsNothing);
 

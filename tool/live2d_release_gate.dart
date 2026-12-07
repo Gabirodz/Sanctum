@@ -224,8 +224,8 @@ Future<int> _verifyArtifactSet(
       .whereType<File>()
       .toList()
     ..sort((a, b) {
-      final aPath = p.posix.normalize(p.relative(a.path, from: directory.path));
-      final bPath = p.posix.normalize(p.relative(b.path, from: directory.path));
+      final aPath = _posixRelative(a.path, from: directory.path);
+      final bPath = _posixRelative(b.path, from: directory.path);
       return aPath.compareTo(bPath);
     });
   if (files.length != expectedCount) {
@@ -237,8 +237,7 @@ Future<int> _verifyArtifactSet(
 
   final inventory = StringBuffer();
   for (final file in files) {
-    final relativePath =
-        p.posix.normalize(p.relative(file.path, from: directory.path));
+    final relativePath = _posixRelative(file.path, from: directory.path);
     final fileSha = sha256.convert(file.readAsBytesSync());
     inventory.writeln('$relativePath:$fileSha');
   }
@@ -306,8 +305,7 @@ void _verifyModelInventory(
   final actualFiles = directory
       .listSync(recursive: true, followLinks: false)
       .whereType<File>()
-      .map((file) =>
-          p.posix.normalize(p.relative(file.path, from: directory.path)))
+      .map((file) => _posixRelative(file.path, from: directory.path))
       .toSet();
   for (final pathValue in actualFiles.difference(declaredFiles)) {
     errors.add('Unreviewed Live2D model file: $assetRoot$pathValue');
@@ -315,6 +313,12 @@ void _verifyModelInventory(
   for (final pathValue in declaredFiles.difference(actualFiles)) {
     errors.add('Declared Live2D model file is missing: $assetRoot$pathValue');
   }
+}
+
+String _posixRelative(String pathValue, {required String from}) {
+  return p.posix.normalize(
+    p.posix.joinAll(p.split(p.relative(pathValue, from: from))),
+  );
 }
 
 Future<void> _verifyPubspecAssets(

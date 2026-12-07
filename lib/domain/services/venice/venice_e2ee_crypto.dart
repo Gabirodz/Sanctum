@@ -748,31 +748,16 @@ class VeniceE2eeCrypto {
     }
 
     if (expectedRequest != null) {
-      final requestHash = _sha256Hex(expectedRequest);
-      final expectedContentPair = '$requestHash:${_sha256Hex(expectedContent)}';
-      final expectedRawPair = expectedRawResponse != null
-          ? '$requestHash:${_sha256Hex(expectedRawResponse)}'
-          : null;
-      if (signedText != expectedContentPair &&
-          (expectedRawPair == null || signedText != expectedRawPair)) {
-        return VeniceSignatureVerificationResult(
-          requestId: requestId,
-          verified: false,
-          recoveredAddress: recoveredAddress,
-          expectedAddress: expectedAddr,
-          signedText: signedText,
-          error:
-              'Signed hashes do not match the expected request and response',
-          verifiedAt: now,
-        );
-      }
-      return VeniceSignatureVerificationResult(
-        requestId: requestId,
-        verified: true,
-        recoveredAddress: recoveredAddress,
-        expectedAddress: expectedAddr,
+      return verifyResponseSignatureByHashes(
         signedText: signedText,
-        verifiedAt: now,
+        signatureHex: signatureHex,
+        expectedSigningAddress: expectedSigningAddress,
+        expectedRequestHash: sha256Hex(expectedRequest),
+        expectedContentHash: sha256Hex(expectedContent),
+        expectedRawResponseHash: expectedRawResponse != null
+            ? sha256Hex(expectedRawResponse)
+            : null,
+        requestId: requestId,
       );
     }
 
@@ -799,7 +784,79 @@ class VeniceE2eeCrypto {
     );
   }
 
-  static String _sha256Hex(String text) {
+  /// Verifies an EIP-191 response signature using precomputed SHA-256 hex
+  /// digests so callers do not need to retain decrypted plaintext on the heap
+  /// after streaming completes (E-9).
+  static VeniceSignatureVerificationResult verifyResponseSignatureByHashes({
+    required String signedText,
+    required String signatureHex,
+    required String expectedSigningAddress,
+    required String expectedRequestHash,
+    required String expectedContentHash,
+    String? expectedRawResponseHash,
+    required String requestId,
+  }) {
+    final now = DateTime.now().toUtc();
+    final expectedAddr = expectedSigningAddress
+        .toLowerCase()
+        .replaceFirst(RegExp(r'^0x'), '');
+    final recoveredAddress = recoverSignerAddress(signedText, signatureHex);
+
+    if (recoveredAddress == null) {
+      return VeniceSignatureVerificationResult(
+        requestId: requestId,
+        verified: false,
+        recoveredAddress: null,
+        expectedAddress: expectedAddr,
+        signedText: signedText,
+        error: 'Failed to recover signer address from signature',
+        verifiedAt: now,
+      );
+    }
+
+    if (recoveredAddress != expectedAddr) {
+      return VeniceSignatureVerificationResult(
+        requestId: requestId,
+        verified: false,
+        recoveredAddress: recoveredAddress,
+        expectedAddress: expectedAddr,
+        signedText: signedText,
+        error:
+            'Recovered signer address $recoveredAddress does not match expected $expectedAddr',
+        verifiedAt: now,
+      );
+    }
+
+    final expectedContentPair = '$expectedRequestHash:$expectedContentHash';
+    final expectedRawPair = expectedRawResponseHash != null
+        ? '$expectedRequestHash:$expectedRawResponseHash'
+        : null;
+    if (signedText != expectedContentPair &&
+        (expectedRawPair == null || signedText != expectedRawPair)) {
+      return VeniceSignatureVerificationResult(
+        requestId: requestId,
+        verified: false,
+        recoveredAddress: recoveredAddress,
+        expectedAddress: expectedAddr,
+        signedText: signedText,
+        error:
+            'Signed hashes do not match the expected request and response',
+        verifiedAt: now,
+      );
+    }
+
+    return VeniceSignatureVerificationResult(
+      requestId: requestId,
+      verified: true,
+      recoveredAddress: recoveredAddress,
+      expectedAddress: expectedAddr,
+      signedText: signedText,
+      verifiedAt: now,
+    );
+  }
+
+  /// Computes lowercase SHA-256 hex digest over UTF-8 encoded [text].
+  static String sha256Hex(String text) {
     return dart_crypto.sha256.convert(utf8.encode(text)).toString();
   }
 

@@ -1256,6 +1256,82 @@ void main() {
       expect(File(failedPath!).existsSync(), isFalse);
     });
   });
+
+  group('B-9: Monotonic backup sequence & rollback detection', () {
+    test('increments sequence on export, flags older or unsequenced backups, and resists downgrade',
+        () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final service = DatabaseBackupService(db);
+
+      expect(await service.readBackupSequence(), 0);
+
+      // Export 1 -> seq 1, excluded from globalStates.
+      final backup1 = await service.exportAllData();
+      expect(backup1['backupSequence'], 1);
+      expect(await service.readBackupSequence(), 1);
+      expect(
+        (backup1['globalStates'] as Map)
+            .containsKey(DatabaseBackupService.backupSequenceStateKey),
+        isFalse,
+      );
+
+      // Read-only snapshot does NOT advance sequence.
+      final snapshot = await service.exportAllData(advanceSequence: false);
+      expect(snapshot['backupSequence'], 1);
+      expect(await service.readBackupSequence(), 1);
+
+      // Export 2 -> seq 2.
+      final backup2 = await service.exportAllData();
+      expect(backup2['backupSequence'], 2);
+      expect(await service.readBackupSequence(), 2);
+
+      // Previewing backup 2 (same sequence) -> NOT a rollback.
+      final samePreview = await service.previewImportSecurityDiff(backup2);
+      expect(samePreview.isPotentialRollback, isFalse);
+      expect(samePreview.rollbackWarning, isNull);
+
+      // Previewing backup 1 (seq 1 < local seq 2) -> rollback warning!
+      final rollbackPreview = await service.previewImportSecurityDiff(backup1);
+      expect(rollbackPreview.isPotentialRollback, isTrue);
+      expect(rollbackPreview.hasSecurityNotices, isTrue);
+      expect(rollbackPreview.incomingBackupSequence, 1);
+      expect(rollbackPreview.localBackupSequence, 2);
+      expect(rollbackPreview.rollbackWarning, contains('#1'));
+      expect(rollbackPreview.rollbackWarning, contains('#2'));
+      expect(rollbackPreview.summaryLines.first, rollbackPreview.rollbackWarning);
+
+      // Previewing a legacy unsequenced backup -> rollback warning!
+      final legacyPreview = await service.previewImportSecurityDiff(
+        <String, dynamic>{'globalStates': <String, dynamic>{}},
+      );
+      expect(legacyPreview.isPotentialRollback, isTrue);
+      expect(legacyPreview.rollbackWarning, contains('no sequence number'));
+
+      // Importing a crafted backup trying to downgrade vault_backup_sequence
+      // via globalStates must never decrease the local sequence.
+      await service.importData(
+        data: <String, dynamic>{
+          'backupSequence': 1,
+          'globalStates': <String, dynamic>{
+            DatabaseBackupService.backupSequenceStateKey: <String, dynamic>{
+              'key': DatabaseBackupService.backupSequenceStateKey,
+              'value': '0',
+            },
+          },
+        },
+        mode: ImportMode.replace,
+      );
+      expect(await service.readBackupSequence(), 2);
+
+      // Importing a newer sequence from another device advances local sequence.
+      await service.importData(
+        data: <String, dynamic>{'backupSequence': 7},
+        mode: ImportMode.merge,
+      );
+      expect(await service.readBackupSequence(), 7);
+    });
+  });
 }
 
 class _CountingHttpAdapter implements HttpClientAdapter {

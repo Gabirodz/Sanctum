@@ -551,14 +551,12 @@ class VeniceEnclaveMeasurementPin {
     this.allowedMrSignerSeam = const <String>{},
   });
 
-  bool get hasAnyMeasurement =>
-      allowedMrtd.isNotEmpty ||
-      allowedRtmr0.isNotEmpty ||
-      allowedRtmr1.isNotEmpty ||
-      allowedRtmr2.isNotEmpty ||
-      allowedRtmr3.isNotEmpty ||
-      allowedMrSeam.isNotEmpty ||
-      allowedMrSignerSeam.isNotEmpty;
+  /// True only when this pin identifies the guest workload, i.e. it pins
+  /// MRTD. MRSEAM / MRSIGNERSEAM identify Intel's TDX module and RTMRs alone
+  /// do not fix the initial TD image, so pins without MRTD must never make a
+  /// quote count as "measurements pinned" (T-5). Extra RTMR/SEAM sets still
+  /// narrow the match when MRTD is pinned.
+  bool get hasAnyMeasurement => allowedMrtd.isNotEmpty;
 
   bool appliesToModel(String targetModelId) =>
       modelId == null || modelId!.isEmpty || modelId == targetModelId;
@@ -1003,11 +1001,21 @@ class VeniceSignatureVerificationResult {
   final String? signedText;
   final String? error;
 
+  /// Whether the signed request/response SHA-256 hashes matched hashes
+  /// recomputed locally by the client.
+  ///
+  /// When `false` on a [verified] result, the enclave's EIP-191 ECDSA
+  /// signature over `signedText` cryptographically verified against the
+  /// TDX-attested signing address for this `requestId`, but the inner hashes
+  /// are provider-reported because Venice's API proxy rewrites the outer
+  /// request/SSE envelope before/after forwarding to the upstream TEE.
+  final bool hashesVerifiedLocally;
+
   /// Whether model `reasoning_content` tokens were cryptographically covered
   /// by `/tee/signature` (S16):
   /// - `true`: reasoning tokens were present and covered by the verified hash
-  /// - `false`: reasoning tokens were present, but only answer content was
-  ///   covered by the verified signature
+  /// - `false`: reasoning tokens were present, but could not be verified as
+  ///   covered by `/tee/signature`
   /// - `null`: not applicable (no reasoning tokens present or verification
   ///   did not succeed)
   final bool? reasoningCoveredBySignature;
@@ -1022,9 +1030,11 @@ class VeniceSignatureVerificationResult {
     this.expectedAddress,
     this.signedText,
     this.error,
+    bool? hashesVerifiedLocally,
     this.reasoningCoveredBySignature,
     required this.verifiedAt,
-  }) : status = status ??
+  })  : hashesVerifiedLocally = hashesVerifiedLocally ?? verified,
+        status = status ??
             (verified
                 ? VeniceSignatureStatus.verified
                 : VeniceSignatureStatus.failed);
@@ -1037,6 +1047,7 @@ class VeniceSignatureVerificationResult {
     String? expectedAddress,
     String? signedText,
     String? error,
+    bool? hashesVerifiedLocally,
     bool? reasoningCoveredBySignature,
     DateTime? verifiedAt,
   }) {
@@ -1048,6 +1059,8 @@ class VeniceSignatureVerificationResult {
       expectedAddress: expectedAddress ?? this.expectedAddress,
       signedText: signedText ?? this.signedText,
       error: error ?? this.error,
+      hashesVerifiedLocally:
+          hashesVerifiedLocally ?? this.hashesVerifiedLocally,
       reasoningCoveredBySignature:
           reasoningCoveredBySignature ?? this.reasoningCoveredBySignature,
       verifiedAt: verifiedAt ?? this.verifiedAt,

@@ -1,7 +1,7 @@
 {
   "@@locale": "hi",
   
-  "appTitle": "NativeTavern",
+  "appTitle": "Sanctum",
   "home": "होम",
   "characters": "पात्र",
   "settings": "सेटिंग्स",
@@ -89,7 +89,7 @@
   "importChatHistory": "फ़ाइल से चैट इतिहास आयात करें।",
   "supportedFormats": "समर्थित प्रारूप:",
   "jsonlSillyTavernFormat": "JSONL (SillyTavern प्रारूप)",
-  "jsonNativeTavernFormat": "JSON (NativeTavern प्रारूप)",
+  "jsonNativeTavernFormat": "JSON (Sanctum प्रारूप)",
   "importNote": "नोट: आयातित संदेश वर्तमान चैट में जोड़े जाएंगे।",
   "chooseFile": "फ़ाइल चुनें",
   "noFileSelected": "कोई फ़ाइल नहीं चुनी गई या अमान्य प्रारूप",
@@ -283,7 +283,7 @@
   "availableCommands": "उपलब्ध कमांड:",
   "commandHelp": "उपलब्ध कमांड देखने के लिए / टाइप करें",
   "aiDataSharingTitle": "चुनें कि रिमोट AI आपका डेटा कैसे संभाले",
-  "aiDataSharingIntroduction": "NativeTavern स्थानीय उपयोग को प्राथमिकता देता है। रिमोट AI सुविधा इस्तेमाल करने पर यह डिवाइस आवश्यक डेटा सीधे आपके कॉन्फ़िगर किए गए प्रदाता को भेजता है। NativeTavern इन अनुरोधों को प्रॉक्सी या संग्रहीत नहीं करता।",
+  "aiDataSharingIntroduction": "Sanctum स्थानीय उपयोग को प्राथमिकता देता है। रिमोट AI सुविधा इस्तेमाल करने पर यह डिवाइस आवश्यक डेटा सीधे आपके कॉन्फ़िगर किए गए प्रदाता को भेजता है। Sanctum इन अनुरोधों को प्रॉक्सी या संग्रहीत नहीं करता।",
   "aiDataSharingDataTitle": "भेजा जा सकने वाला डेटा",
   "aiDataSharingDataTypes": "- आपके संदेश और संबंधित चैट इतिहास\n- चरित्र, पर्सोना और सिस्टम निर्देश, लोरबुक, मेमोरी और टूल इनपुट\n- एम्बेडिंग के लिए दस्तावेज़\n- चित्र निर्माण के लिए प्रॉम्प्ट और चित्र\n- वॉइस सुविधाओं के लिए ऑडियो और टेक्स्ट",
   "aiDataSharingRecipientsTitle": "कौन इसे प्राप्त कर सकता है",

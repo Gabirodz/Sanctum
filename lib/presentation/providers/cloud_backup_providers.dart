@@ -738,7 +738,7 @@ class CloudBackupOperationNotifier
           .where((selected) => selected.name.toLowerCase().endsWith('.ntb'))
           .toList();
       if (dataFiles.length != 1) {
-        throw Exception('Select exactly one NativeTavern .ntb backup file');
+        throw Exception('Select exactly one Sanctum .ntb backup file');
       }
       final dataSelection = dataFiles.single;
       final filePath = dataSelection.path;

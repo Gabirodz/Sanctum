@@ -246,7 +246,7 @@ void main() {
         await activeController!.lockVault();
       });
       await tester.pumpAndSettle();
-      expect(find.text('Unlock NativeTavern Vault'), findsOneWidget);
+      expect(find.text('Unlock Sanctum Vault'), findsOneWidget);
       expect(find.text('UNLOCKED_HOME'), findsNothing);
 
       // 5. Wrong passphrase is rejected with inline error.
@@ -287,9 +287,9 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       monotonicElapsed += const Duration(minutes: 2);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await waitForFinder(tester, find.text('Unlock NativeTavern Vault'));
+      await waitForFinder(tester, find.text('Unlock Sanctum Vault'));
       await tester.pumpAndSettle();
-      expect(find.text('Unlock NativeTavern Vault'), findsOneWidget);
+      expect(find.text('Unlock Sanctum Vault'), findsOneWidget);
 
       // Old passphrase now fails; new passphrase unlocks.
       await tester.enterText(
@@ -509,9 +509,9 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       monotonicElapsed += const Duration(seconds: 60);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await waitForFinder(tester, find.text('Unlock NativeTavern Vault'));
+      await waitForFinder(tester, find.text('Unlock Sanctum Vault'));
       await tester.pumpAndSettle();
-      expect(find.text('Unlock NativeTavern Vault'), findsOneWidget);
+      expect(find.text('Unlock Sanctum Vault'), findsOneWidget);
     },
   );
 
@@ -586,9 +586,9 @@ void main() {
       fakeElapsedRealtimeMs += 120 * 1000;
       wallClock = wallClock.subtract(const Duration(minutes: 5));
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await waitForFinder(tester, find.text('Unlock NativeTavern Vault'));
+      await waitForFinder(tester, find.text('Unlock Sanctum Vault'));
       await tester.pumpAndSettle();
-      expect(find.text('Unlock NativeTavern Vault'), findsOneWidget);
+      expect(find.text('Unlock Sanctum Vault'), findsOneWidget);
 
       // Unlock again, disable elapsedRealtime channel (non-Android fallback),
       // and verify wall-clock sleep advancement also triggers auto-lock!
@@ -607,9 +607,9 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       wallClock = wallClock.add(const Duration(minutes: 2));
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await waitForFinder(tester, find.text('Unlock NativeTavern Vault'));
+      await waitForFinder(tester, find.text('Unlock Sanctum Vault'));
       await tester.pumpAndSettle();
-      expect(find.text('Unlock NativeTavern Vault'), findsOneWidget);
+      expect(find.text('Unlock Sanctum Vault'), findsOneWidget);
     },
   );
 }

@@ -348,7 +348,7 @@ class PromptManagerScreen extends ConsumerWidget {
 
       await share(ShareParams(
         files: [XFile(tempFile.path)],
-        subject: 'NativeTavern Prompt Preset: $name',
+        subject: 'Sanctum Prompt Preset: $name',
         sharePositionOrigin: sharePositionOrigin,
       ));
     } finally {

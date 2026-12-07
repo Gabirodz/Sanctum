@@ -1,7 +1,7 @@
 {
   "@@locale": "it",
   
-  "appTitle": "NativeTavern",
+  "appTitle": "Sanctum",
   "home": "Home",
   "characters": "Personaggi",
   "settings": "Impostazioni",
@@ -89,7 +89,7 @@
   "importChatHistory": "Importa cronologia chat da file",
   "supportedFormats": "Formati supportati:",
   "jsonlSillyTavernFormat": "JSONL (formato SillyTavern)",
-  "jsonNativeTavernFormat": "JSON (formato NativeTavern)",
+  "jsonNativeTavernFormat": "JSON (formato Sanctum)",
   "importNote": "Nota: I messaggi importati verranno aggiunti alla chat corrente.",
   "chooseFile": "Scegli File",
   "noFileSelected": "Nessun file selezionato o formato non valido",
@@ -283,7 +283,7 @@
   "availableCommands": "Comandi disponibili:",
   "commandHelp": "Digita / per vedere i comandi disponibili",
   "aiDataSharingTitle": "Scegli come l’IA remota tratta i tuoi dati",
-  "aiDataSharingIntroduction": "NativeTavern privilegia l’uso locale. Quando usi una funzione IA remota, questo dispositivo invia i dati necessari direttamente al provider configurato. NativeTavern non inoltra né archivia tali richieste.",
+  "aiDataSharingIntroduction": "Sanctum privilegia l’uso locale. Quando usi una funzione IA remota, questo dispositivo invia i dati necessari direttamente al provider configurato. Sanctum non inoltra né archivia tali richieste.",
   "aiDataSharingDataTitle": "Dati che possono essere inviati",
   "aiDataSharingDataTypes": "- I tuoi messaggi e la cronologia pertinente\n- Istruzioni di personaggio, persona e sistema, lorebook, memoria e input degli strumenti\n- Documenti usati per gli embedding\n- Prompt e immagini per la generazione di immagini\n- Audio e testo per le funzioni vocali",
   "aiDataSharingRecipientsTitle": "Possibili destinatari",

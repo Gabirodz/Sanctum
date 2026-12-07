@@ -1157,6 +1157,295 @@ class VeniceTeeService {
     String? expectedRequest,
     String? expectedRawResponse,
   }) async {
+    if (expectedRequest != null) {
+      final hasReasoning =
+          expectedReasoning != null && expectedReasoning.isNotEmpty;
+      return verifyCompletionSignatureByHashes(
+        dio,
+        apiUrl: apiUrl,
+        apiKey: apiKey,
+        modelId: modelId,
+        requestId: requestId,
+        expectedSigningAddress: expectedSigningAddress,
+        expectedRequestHash: _sha256Hex(expectedRequest),
+        expectedContentHash: _sha256Hex(expectedContent),
+        expectedCombinedReasoningContentHash: hasReasoning
+            ? _sha256Hex('$expectedReasoning$expectedContent')
+            : null,
+        expectedRawResponseHash: expectedRawResponse != null
+            ? _sha256Hex(expectedRawResponse)
+            : null,
+      );
+    }
+
+    return _fetchAndVerifyCompletionSignature(
+      dio,
+      apiUrl: apiUrl,
+      apiKey: apiKey,
+      modelId: modelId,
+      requestId: requestId,
+      expectedSigningAddress: expectedSigningAddress,
+      verifyPayload: ({
+        required String signedText,
+        required String signatureHex,
+        required String normalizedExpected,
+        required _VeniceSignatureProxyContext proxyContext,
+      }) {
+        final result = VeniceE2eeCrypto.verifyResponseSignature(
+          signedText: signedText,
+          signatureHex: signatureHex,
+          expectedSigningAddress: normalizedExpected,
+          expectedContent: expectedContent,
+          requestId: requestId,
+        );
+
+        final hasReasoning =
+            expectedReasoning != null && expectedReasoning.isNotEmpty;
+        if (!hasReasoning) {
+          if (!result.verified &&
+              result.recoveredAddress == normalizedExpected) {
+            return _tryVerifyProxyReportedSignature(
+              result: result,
+              signedText: signedText,
+              normalizedExpected: normalizedExpected,
+              requestId: requestId,
+              modelId: modelId,
+              hasReasoning: false,
+              proxyContext: proxyContext,
+            );
+          }
+          return result;
+        }
+
+        final combinedReasoningAndContent =
+            '$expectedReasoning$expectedContent';
+        if (!result.verified && result.recoveredAddress == normalizedExpected) {
+          final combinedResult = VeniceE2eeCrypto.verifyResponseSignature(
+            signedText: signedText,
+            signatureHex: signatureHex,
+            expectedSigningAddress: normalizedExpected,
+            expectedContent: combinedReasoningAndContent,
+            requestId: requestId,
+          );
+          if (combinedResult.verified) {
+            return combinedResult.copyWith(reasoningCoveredBySignature: true);
+          }
+          return _tryVerifyProxyReportedSignature(
+            result: result,
+            signedText: signedText,
+            normalizedExpected: normalizedExpected,
+            requestId: requestId,
+            modelId: modelId,
+            hasReasoning: true,
+            proxyContext: proxyContext,
+          );
+        }
+
+        if (result.verified) {
+          return result.copyWith(
+            reasoningCoveredBySignature:
+                signedText == combinedReasoningAndContent,
+          );
+        }
+
+        return result;
+      },
+    );
+  }
+
+  /// Fetches `/tee/signature` and verifies the EIP-191 response signature
+  /// using precomputed SHA-256 hex digests so callers never retain decrypted
+  /// plaintext chat content on the Dart heap after streaming completes (E-9).
+  static Future<VeniceSignatureVerificationResult>
+      verifyCompletionSignatureByHashes(
+    Dio dio, {
+    required String apiUrl,
+    required String apiKey,
+    required String modelId,
+    required String requestId,
+    required String expectedSigningAddress,
+    required String expectedRequestHash,
+    required String expectedContentHash,
+    String? expectedCombinedReasoningContentHash,
+    String? expectedRawResponseHash,
+  }) {
+    return _fetchAndVerifyCompletionSignature(
+      dio,
+      apiUrl: apiUrl,
+      apiKey: apiKey,
+      modelId: modelId,
+      requestId: requestId,
+      expectedSigningAddress: expectedSigningAddress,
+      verifyPayload: ({
+        required String signedText,
+        required String signatureHex,
+        required String normalizedExpected,
+        required _VeniceSignatureProxyContext proxyContext,
+      }) {
+        final result = VeniceE2eeCrypto.verifyResponseSignatureByHashes(
+          signedText: signedText,
+          signatureHex: signatureHex,
+          expectedSigningAddress: normalizedExpected,
+          expectedRequestHash: expectedRequestHash,
+          expectedContentHash: expectedContentHash,
+          expectedRawResponseHash: expectedRawResponseHash,
+          requestId: requestId,
+        );
+
+        final combinedHash = expectedCombinedReasoningContentHash;
+        final hasReasoning = combinedHash != null && combinedHash.isNotEmpty;
+        if (!hasReasoning) {
+          if (!result.verified &&
+              result.recoveredAddress == normalizedExpected) {
+            return _tryVerifyProxyReportedSignature(
+              result: result,
+              signedText: signedText,
+              normalizedExpected: normalizedExpected,
+              requestId: requestId,
+              modelId: modelId,
+              hasReasoning: false,
+              proxyContext: proxyContext,
+            );
+          }
+          return result;
+        }
+
+        if (!result.verified && result.recoveredAddress == normalizedExpected) {
+          final combinedResult =
+              VeniceE2eeCrypto.verifyResponseSignatureByHashes(
+            signedText: signedText,
+            signatureHex: signatureHex,
+            expectedSigningAddress: normalizedExpected,
+            expectedRequestHash: expectedRequestHash,
+            expectedContentHash: combinedHash,
+            expectedRawResponseHash: expectedRawResponseHash,
+            requestId: requestId,
+          );
+          if (combinedResult.verified) {
+            return combinedResult.copyWith(reasoningCoveredBySignature: true);
+          }
+          return _tryVerifyProxyReportedSignature(
+            result: result,
+            signedText: signedText,
+            normalizedExpected: normalizedExpected,
+            requestId: requestId,
+            modelId: modelId,
+            hasReasoning: true,
+            proxyContext: proxyContext,
+          );
+        }
+
+        if (result.verified) {
+          final rawPair = expectedRawResponseHash != null
+              ? '$expectedRequestHash:$expectedRawResponseHash'
+              : null;
+          final combinedPair = '$expectedRequestHash:$combinedHash';
+          final coversReasoning = (rawPair != null && signedText == rawPair) ||
+              signedText == combinedPair;
+          return result.copyWith(reasoningCoveredBySignature: coversReasoning);
+        }
+
+        return result;
+      },
+    );
+  }
+
+  static final RegExp _sha256Hex64Pattern = RegExp(r'^[0-9a-fA-F]{64}$');
+
+  /// Validates a Venice proxy-forwarded upstream TEE signature when the
+  /// enclave's EIP-191 ECDSA signature already recovered [normalizedExpected],
+  /// but local SHA-256 hash recomputation cannot match because Venice's outer
+  /// API proxy rewrites the JSON request (mapping `model` -> `upstream_model`,
+  /// stripping `venice_parameters`) and SSE envelope (remapping `model`,
+  /// appending cost metadata).
+  ///
+  /// Requires:
+  /// - explicit request ID binding (`requested_request_id` or `receipt.chat_id`
+  ///   matching [requestId]),
+  /// - non-empty `upstream_model` distinct from [modelId],
+  /// - strict signed text format: `<sha256>:<sha256>` (e.g. Phala `aci/1`) or
+  ///   `<upstream_model>:<sha256>:<sha256>` (e.g. NEAR AI), and
+  /// - matching `receipt.event_log` `request.received`/`response.returned`
+  ///   hashes when an `aci/1` receipt is present.
+  static VeniceSignatureVerificationResult _tryVerifyProxyReportedSignature({
+    required VeniceSignatureVerificationResult result,
+    required String signedText,
+    required String normalizedExpected,
+    required String requestId,
+    required String modelId,
+    required bool hasReasoning,
+    required _VeniceSignatureProxyContext proxyContext,
+  }) {
+    final upstreamModel = proxyContext.upstreamModel;
+    final reportedRequestId = proxyContext.reportedRequestId;
+    if (reportedRequestId != requestId ||
+        upstreamModel == null ||
+        upstreamModel.isEmpty ||
+        upstreamModel == modelId) {
+      return result;
+    }
+
+    String? reportedReqHash;
+    String? reportedRespHash;
+    final parts = signedText.split(':');
+    if (parts.length == 2 &&
+        _sha256Hex64Pattern.hasMatch(parts[0]) &&
+        _sha256Hex64Pattern.hasMatch(parts[1])) {
+      reportedReqHash = parts[0].toLowerCase();
+      reportedRespHash = parts[1].toLowerCase();
+    } else if (parts.length >= 3) {
+      final respCandidate = parts[parts.length - 1];
+      final reqCandidate = parts[parts.length - 2];
+      final prefixModel = parts.sublist(0, parts.length - 2).join(':');
+      if (prefixModel == upstreamModel &&
+          _sha256Hex64Pattern.hasMatch(reqCandidate) &&
+          _sha256Hex64Pattern.hasMatch(respCandidate)) {
+        reportedReqHash = reqCandidate.toLowerCase();
+        reportedRespHash = respCandidate.toLowerCase();
+      }
+    }
+
+    if (reportedReqHash == null || reportedRespHash == null) {
+      return result;
+    }
+
+    if (proxyContext.receiptRequestHash != null &&
+        proxyContext.receiptRequestHash != reportedReqHash) {
+      return result;
+    }
+    if (proxyContext.receiptResponseHash != null &&
+        proxyContext.receiptResponseHash != reportedRespHash) {
+      return result;
+    }
+
+    return VeniceSignatureVerificationResult(
+      requestId: requestId,
+      verified: true,
+      status: VeniceSignatureStatus.verified,
+      recoveredAddress: result.recoveredAddress,
+      expectedAddress: normalizedExpected,
+      signedText: signedText,
+      hashesVerifiedLocally: false,
+      reasoningCoveredBySignature: hasReasoning ? false : null,
+      verifiedAt: result.verifiedAt,
+    );
+  }
+
+  static Future<VeniceSignatureVerificationResult>
+      _fetchAndVerifyCompletionSignature(
+    Dio dio, {
+    required String apiUrl,
+    required String apiKey,
+    required String modelId,
+    required String requestId,
+    required String expectedSigningAddress,
+    required VeniceSignatureVerificationResult Function({
+      required String signedText,
+      required String signatureHex,
+      required String normalizedExpected,
+      required _VeniceSignatureProxyContext proxyContext,
+    }) verifyPayload,
+  }) async {
     final now = DateTime.now().toUtc();
     final normalizedExpected = _normalizeHex(expectedSigningAddress);
     if (normalizedExpected.isEmpty) {
@@ -1227,6 +1516,59 @@ class VeniceTeeService {
         );
       }
 
+      final reportedModel = _nonEmptyString(json['model']);
+      if (reportedModel != null && reportedModel != modelId) {
+        return VeniceSignatureVerificationResult(
+          requestId: requestId,
+          verified: false,
+          status: VeniceSignatureStatus.failed,
+          expectedAddress: normalizedExpected,
+          signedText: signedText,
+          error:
+              'TEE signature response model ($reportedModel) does not match requested model ($modelId).',
+          verifiedAt: now,
+        );
+      }
+
+      final rawReceipt = json['receipt'];
+      final receipt = rawReceipt is Map<dynamic, dynamic>
+          ? _asStringMap(rawReceipt)
+          : null;
+      final reportedReqId = _nonEmptyString(json['requested_request_id']) ??
+          _nonEmptyString(receipt?['chat_id']);
+      if (reportedReqId != null && reportedReqId != requestId) {
+        return VeniceSignatureVerificationResult(
+          requestId: requestId,
+          verified: false,
+          status: VeniceSignatureStatus.failed,
+          expectedAddress: normalizedExpected,
+          signedText: signedText,
+          error:
+              'TEE signature response request ID ($reportedReqId) does not match expected request ID ($requestId).',
+          verifiedAt: now,
+        );
+      }
+
+      String? receiptReqHash;
+      String? receiptRespHash;
+      final eventLog = receipt?['event_log'];
+      if (eventLog is List<dynamic>) {
+        for (final entry in eventLog) {
+          if (entry is! Map<dynamic, dynamic>) continue;
+          final type = _nonEmptyString(entry['type']);
+          final bodyHash = _nonEmptyString(entry['body_hash']);
+          if (bodyHash == null) continue;
+          final normalizedHash = bodyHash
+              .toLowerCase()
+              .replaceFirst(RegExp(r'^sha256:'), '');
+          if (type == 'request.received') {
+            receiptReqHash = normalizedHash;
+          } else if (type == 'response.returned') {
+            receiptRespHash = normalizedHash;
+          }
+        }
+      }
+
       if (signedText == null || signatureHex == null) {
         return VeniceSignatureVerificationResult(
           requestId: requestId,
@@ -1240,57 +1582,18 @@ class VeniceTeeService {
         );
       }
 
-      final result = VeniceE2eeCrypto.verifyResponseSignature(
+      return verifyPayload(
         signedText: signedText,
         signatureHex: signatureHex,
-        expectedSigningAddress: normalizedExpected,
-        expectedContent: expectedContent,
-        expectedRequest: expectedRequest,
-        expectedRawResponse: expectedRawResponse,
-        requestId: requestId,
+        normalizedExpected: normalizedExpected,
+        proxyContext: _VeniceSignatureProxyContext(
+          reportedRequestId: reportedReqId,
+          upstreamModel: _nonEmptyString(json['upstream_model']),
+          teeProvider: _nonEmptyString(json['tee_provider']),
+          receiptRequestHash: receiptReqHash,
+          receiptResponseHash: receiptRespHash,
+        ),
       );
-
-      final hasReasoning =
-          expectedReasoning != null && expectedReasoning.isNotEmpty;
-      if (!hasReasoning) {
-        return result;
-      }
-
-      final combinedReasoningAndContent = '$expectedReasoning$expectedContent';
-      if (!result.verified && result.recoveredAddress == normalizedExpected) {
-        final combinedResult = VeniceE2eeCrypto.verifyResponseSignature(
-          signedText: signedText,
-          signatureHex: signatureHex,
-          expectedSigningAddress: normalizedExpected,
-          expectedContent: combinedReasoningAndContent,
-          expectedRequest: expectedRequest,
-          expectedRawResponse: expectedRawResponse,
-          requestId: requestId,
-        );
-        if (combinedResult.verified) {
-          return combinedResult.copyWith(reasoningCoveredBySignature: true);
-        }
-        return result;
-      }
-
-      if (result.verified) {
-        final bool coversReasoning;
-        if (expectedRequest != null) {
-          final requestHash = _sha256Hex(expectedRequest);
-          final rawPair = expectedRawResponse != null
-              ? '$requestHash:${_sha256Hex(expectedRawResponse)}'
-              : null;
-          final combinedPair =
-              '$requestHash:${_sha256Hex(combinedReasoningAndContent)}';
-          coversReasoning = (rawPair != null && signedText == rawPair) ||
-              signedText == combinedPair;
-        } else {
-          coversReasoning = signedText == combinedReasoningAndContent;
-        }
-        return result.copyWith(reasoningCoveredBySignature: coversReasoning);
-      }
-
-      return result;
     } on DioException catch (e) {
       final statusCode = e.response?.statusCode;
       return VeniceSignatureVerificationResult(
@@ -2794,5 +3097,21 @@ class _ParsedX509Certificate {
     this.hasKeyUsage = false,
     this.keyUsageDigitalSignature = false,
     this.keyUsageKeyCertSign = false,
+  });
+}
+
+class _VeniceSignatureProxyContext {
+  final String? reportedRequestId;
+  final String? upstreamModel;
+  final String? teeProvider;
+  final String? receiptRequestHash;
+  final String? receiptResponseHash;
+
+  const _VeniceSignatureProxyContext({
+    this.reportedRequestId,
+    this.upstreamModel,
+    this.teeProvider,
+    this.receiptRequestHash,
+    this.receiptResponseHash,
   });
 }

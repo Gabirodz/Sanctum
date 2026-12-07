@@ -606,7 +606,11 @@ class LLMService {
   String? _veniceCapabilitiesBaseUrl;
   final Map<String, VeniceAttestationResult> _veniceAttestationCache =
       <String, VeniceAttestationResult>{};
-  static const Duration _veniceAttestationTtl = Duration(minutes: 5);
+  /// Attestation cache TTL (T-7): shortened to 60 seconds for fresher nonces
+  /// with minimal latency overhead across rapid turns.
+  @visibleForTesting
+  static const Duration veniceAttestationTtl = Duration(seconds: 60);
+  static const Duration _veniceAttestationTtl = veniceAttestationTtl;
 
   /// Optional test hooks for overriding trusted Intel SGX Root CA fingerprints,
   /// verification timestamp, or enclave measurement/TCB/QE pin policy.
@@ -623,7 +627,7 @@ class LLMService {
   final Map<String, _VeniceRequestVerificationRecord> _veniceCompletedRequests =
       <String, _VeniceRequestVerificationRecord>{};
   _VeniceRequestVerificationRecord? _latestVeniceRequestRecord;
-  static const int _maxStoredVeniceRequestRecords = 32;
+  static const int _maxStoredVeniceRequestRecords = 8;
 
   Map<String, VeniceModelCapabilities> get veniceModelCapabilities =>
       Map<String, VeniceModelCapabilities>.unmodifiable(
@@ -768,17 +772,20 @@ class LLMService {
       isE2eeTarget: isE2eeTarget,
     );
     final cap = _cachedVeniceCapability(config);
+    final modelChanged = veniceSecurityState.value.modelId != null &&
+        veniceSecurityState.value.modelId != config.model;
     if (updateSharedState) {
-      final modelChanged = veniceSecurityState.value.modelId != null &&
-          veniceSecurityState.value.modelId != config.model;
+      // T-9: Re-verifying the enclave for the same model must not wipe an
+      // earlier reply's unverified/failed signature state.
       veniceSecurityState.value = veniceSecurityState.value.copyWith(
         status: VeniceSecurityStatus.verifying,
         modelId: config.model,
         modelCapabilities: cap,
         clearModelCapabilities: cap == null && modelChanged,
-        signatureStatus: VeniceSignatureStatus.none,
-        clearLastSignatureVerification: true,
-        hasUnverifiedReasoning: false,
+        signatureStatus: modelChanged ? VeniceSignatureStatus.none : null,
+        clearLastSignatureVerification: modelChanged,
+        clearLastRequestId: modelChanged,
+        hasUnverifiedReasoning: modelChanged ? false : null,
         clearErrorMessage: true,
         updatedAt: DateTime.now().toUtc(),
       );
@@ -876,19 +883,23 @@ class LLMService {
         );
         _veniceAttestationCache[cacheKey] = attestation;
         if (updateSharedState) {
-          veniceSecurityState.value = veniceSecurityState.value.copyWith(
-            status: _statusForVeniceAttestation(
-              attestation,
-              isE2eeTarget: isE2eeTarget,
-            ),
+          final currentState = veniceSecurityState.value;
+          final nextStatus = _statusAfterEnclaveReverify(
+            attestation: attestation,
+            isE2eeTarget: isE2eeTarget,
+            currentState: currentState,
+            modelChanged: modelChanged,
+          );
+          veniceSecurityState.value = currentState.copyWith(
+            status: nextStatus,
             modelId: config.model,
             modelCapabilities: cap,
             attestation: attestation,
             tofuStatus: tofuResult.status,
             tofuPinnedMeasurements: tofuResult.pinned?.measurements,
             tofuObservedMeasurements: tofuResult.observed,
-            hasUnverifiedReasoning: false,
-            clearLastRequestId: true,
+            hasUnverifiedReasoning: modelChanged ? false : null,
+            clearLastRequestId: modelChanged,
             clearNrasResult: true,
             clearErrorMessage: true,
             updatedAt: DateTime.now().toUtc(),
@@ -897,18 +908,22 @@ class LLMService {
       } else if (attestation.policyPassed) {
         _veniceAttestationCache[cacheKey] = attestation;
         if (updateSharedState) {
-          veniceSecurityState.value = veniceSecurityState.value.copyWith(
-            status: _statusForVeniceAttestation(
-              attestation,
-              isE2eeTarget: isE2eeTarget,
-            ),
+          final currentState = veniceSecurityState.value;
+          final nextStatus = _statusAfterEnclaveReverify(
+            attestation: attestation,
+            isE2eeTarget: isE2eeTarget,
+            currentState: currentState,
+            modelChanged: modelChanged,
+          );
+          veniceSecurityState.value = currentState.copyWith(
+            status: nextStatus,
             modelId: config.model,
             modelCapabilities: cap,
             attestation: attestation,
             tofuStatus: VeniceTofuPinStatus.none,
             clearTofuMeasurements: true,
-            hasUnverifiedReasoning: false,
-            clearLastRequestId: true,
+            hasUnverifiedReasoning: modelChanged ? false : null,
+            clearLastRequestId: modelChanged,
             clearNrasResult: true,
             clearErrorMessage: true,
             updatedAt: DateTime.now().toUtc(),
@@ -1001,6 +1016,32 @@ class LLMService {
     }
   }
 
+  VeniceSecurityStatus _statusAfterEnclaveReverify({
+    required VeniceAttestationResult attestation,
+    required bool isE2eeTarget,
+    required VeniceConnectionSecurityState currentState,
+    required bool modelChanged,
+  }) {
+    if (!modelChanged) {
+      if (currentState.signatureStatus == VeniceSignatureStatus.failed) {
+        return VeniceSecurityStatus.failed;
+      }
+      final hasUnverifiedReply =
+          currentState.signatureStatus == VeniceSignatureStatus.unverified ||
+              currentState.signatureStatus == VeniceSignatureStatus.error ||
+              (currentState.lastRequestId != null &&
+                  currentState.signatureStatus !=
+                      VeniceSignatureStatus.verified);
+      if (hasUnverifiedReply) {
+        return VeniceSecurityStatus.e2eeUnverifiedResponse;
+      }
+    }
+    return _statusForVeniceAttestation(
+      attestation,
+      isE2eeTarget: isE2eeTarget,
+    );
+  }
+
   Future<VeniceSignatureVerificationResult> _verifyRequestRecordSignature(
     _VeniceRequestVerificationRecord record, {
     required String apiKey,
@@ -1008,18 +1049,18 @@ class LLMService {
   }) async {
     VeniceSignatureVerificationResult result;
     try {
-      result = await VeniceTeeService.verifyCompletionSignature(
+      result = await VeniceTeeService.verifyCompletionSignatureByHashes(
         _dio,
         apiUrl: record.apiUrl,
         apiKey: apiKey,
         modelId: record.modelId,
         requestId: record.requestId,
         expectedSigningAddress: record.signingAddress,
-        expectedContent: record.expectedContent,
-        expectedReasoning:
-            record.expectedReasoning.isNotEmpty ? record.expectedReasoning : null,
-        expectedRequest: record.expectedRequest,
-        expectedRawResponse: record.expectedRawResponse,
+        expectedRequestHash: record.expectedRequestHash,
+        expectedContentHash: record.expectedContentHash,
+        expectedCombinedReasoningContentHash:
+            record.expectedCombinedReasoningContentHash,
+        expectedRawResponseHash: record.expectedRawResponseHash,
       );
     } catch (e) {
       result = VeniceSignatureVerificationResult(
@@ -1032,8 +1073,8 @@ class LLMService {
       );
     }
 
-    final hasUnverifiedReasoning = record.expectedReasoning.isNotEmpty &&
-        result.reasoningCoveredBySignature != true;
+    final hasUnverifiedReasoning =
+        record.hasReasoning && result.reasoningCoveredBySignature != true;
 
     if (updateSharedState) {
       if (result.status == VeniceSignatureStatus.verified) {
@@ -1204,14 +1245,23 @@ class LLMService {
     );
   }
 
-  /// Token for the in-flight request so cancellation actually aborts the
-  /// HTTP connection (stops server-side generation/billing) instead of
-  /// just abandoning the local stream
-  CancelToken? _cancelToken;
+  /// Per-request tokens for all in-flight HTTP requests so concurrent calls
+  /// never overwrite each other's cancellation handle (E-6).
+  final Set<CancelToken> _activeCancelTokens = <CancelToken>{};
+  static const int _maxTrackedCancelTokens = 64;
 
-  CancelToken _newCancelToken() {
-    _cancelToken = CancelToken();
-    return _cancelToken!;
+  CancelToken _newCancelToken([CancelToken? provided]) {
+    final token = provided ?? CancelToken();
+    _activeCancelTokens.add(token);
+    while (_activeCancelTokens.length > _maxTrackedCancelTokens) {
+      _activeCancelTokens.remove(_activeCancelTokens.first);
+    }
+    token.whenCancel.whenComplete(() => _activeCancelTokens.remove(token));
+    return token;
+  }
+
+  void _releaseCancelToken(CancelToken token) {
+    _activeCancelTokens.remove(token);
   }
 
   bool _isGroqCompound(LLMConfig config) {
@@ -1236,11 +1286,14 @@ class LLMService {
     ];
   }
 
-  /// Abort the current request, if any
+  /// Abort all currently active requests, if any.
   void cancelActiveRequest() {
-    final token = _cancelToken;
-    if (token != null && !token.isCancelled) {
-      token.cancel('Cancelled by user');
+    final tokens = List<CancelToken>.of(_activeCancelTokens);
+    _activeCancelTokens.clear();
+    for (final token in tokens) {
+      if (!token.isCancelled) {
+        token.cancel('Cancelled by user');
+      }
     }
   }
 
@@ -1511,6 +1564,8 @@ class LLMService {
         'provider_request_failed',
         'The tool request could not reach the provider.',
       );
+    } finally {
+      _releaseCancelToken(cancelToken);
     }
   }
 
@@ -3440,29 +3495,66 @@ class LLMService {
     final outgoing = <Map<String, dynamic>>[];
 
     if (foldAssistantHistory && hasAssistantTurns) {
-      // Preserve leading system messages, fold prior dialogue (including all
-      // assistant/character turns) into an encrypted system history block, and
-      // keep the final user turn as an encrypted user message so 100% of wire
-      // content is ciphertext and every role is strictly system or user.
+      // Combine all leading system messages and folded prior dialogue
+      // (including all assistant/character turns) into ONE single encrypted
+      // system message, followed by the final encrypted user message.
+      // Venice's API proxy concatenates multiple `system` messages with
+      // "\n\n" before forwarding to the TEE enclave, which corrupts hex
+      // ciphertext if more than one `system` message is sent.
+      final systemBlocks = <String>[];
       var firstDialogueIndex = 0;
       while (firstDialogueIndex < cleaned.length &&
           cleaned[firstDialogueIndex].role == 'system') {
-        final sysText = cleaned[firstDialogueIndex].content;
-        outgoing.add(<String, dynamic>{
-          'role': 'system',
-          'content': VeniceE2eeCrypto.encryptMessage(sysText, modelPubKey),
-        });
+        final sysText = cleaned[firstDialogueIndex].content.trim();
+        if (sysText.isNotEmpty) {
+          systemBlocks.add(sysText);
+        }
         firstDialogueIndex++;
       }
 
-      final dialogue = cleaned.sublist(firstDialogueIndex);
+      var dialogue = cleaned.sublist(firstDialogueIndex);
+
+      // R29: a trailing assistant turn is a prefill ("Start Reply With") or a
+      // partial reply being continued. Callers expect only the continuation
+      // back, so keep that text and ask for the rest instead of folding it
+      // into the history.
+      String? partialReply;
+      if (dialogue.isNotEmpty &&
+          dialogue.last.role == 'assistant' &&
+          dialogue.last.content.trim().isNotEmpty) {
+        partialReply = dialogue.last.content;
+        dialogue = dialogue.sublist(0, dialogue.length - 1);
+      }
+
+      // Extract any trailing post-history system messages so the final user
+      // turn stays recognizable and we still emit at most one system message.
+      final trailingSystemBlocks = <String>[];
+      while (dialogue.isNotEmpty && dialogue.last.role == 'system') {
+        final sysText = dialogue.last.content.trim();
+        if (sysText.isNotEmpty) {
+          trailingSystemBlocks.insert(0, sysText);
+        }
+        dialogue = dialogue.sublist(0, dialogue.length - 1);
+      }
+
       final endsWithUser = dialogue.isNotEmpty && dialogue.last.role == 'user';
       final historyTurns = endsWithUser
           ? dialogue.sublist(0, dialogue.length - 1)
           : dialogue;
-      final finalUserContent = endsWithUser
-          ? dialogue.last.content
-          : 'Continue the conversation naturally as Assistant.';
+      final lastUserContent = endsWithUser ? dialogue.last.content : null;
+      final String finalUserContent;
+      if (partialReply != null) {
+        final continueInstruction =
+            'Your reply so far is below. Continue it from exactly where it '
+            'stops. Output only the new text that follows, without repeating '
+            'any of it.\n\nReply so far:\n$partialReply';
+        finalUserContent = lastUserContent == null
+            ? continueInstruction
+            : '$lastUserContent\n\n---\n$continueInstruction';
+      } else {
+        finalUserContent =
+            lastUserContent ?? 'Continue the conversation naturally as Assistant.';
+      }
 
       if (historyTurns.isNotEmpty) {
         final transcript = StringBuffer(
@@ -3476,10 +3568,15 @@ class LLMService {
           };
           transcript.writeln('$speaker: ${turn.content}');
         }
+        systemBlocks.add(transcript.toString().trimRight());
+      }
+      systemBlocks.addAll(trailingSystemBlocks);
+
+      if (systemBlocks.isNotEmpty) {
         outgoing.add(<String, dynamic>{
           'role': 'system',
           'content': VeniceE2eeCrypto.encryptMessage(
-            transcript.toString().trimRight(),
+            systemBlocks.join('\n\n'),
             modelPubKey,
           ),
         });
@@ -3495,10 +3592,33 @@ class LLMService {
     }
 
     // Strict field allowlist: ONLY {'role', 'content'} ever leave the device.
+    // Merge all `system` messages into a single encrypted `system` message
+    // before encrypting so Venice's proxy never concatenates separate hex
+    // ciphertexts with "\n\n".
+    final mergedSystemBlocks = <String>[];
+    final nonSystemTurns = <({String role, String content})>[];
     for (final turn in cleaned) {
-      if (turn.role == 'user' || turn.role == 'system') {
+      if (turn.role == 'system') {
+        if (turn.content.trim().isNotEmpty) {
+          mergedSystemBlocks.add(turn.content);
+        }
+      } else {
+        nonSystemTurns.add(turn);
+      }
+    }
+    if (mergedSystemBlocks.isNotEmpty) {
+      outgoing.add(<String, dynamic>{
+        'role': 'system',
+        'content': VeniceE2eeCrypto.encryptMessage(
+          mergedSystemBlocks.join('\n\n'),
+          modelPubKey,
+        ),
+      });
+    }
+    for (final turn in nonSystemTurns) {
+      if (turn.role == 'user') {
         outgoing.add(<String, dynamic>{
-          'role': turn.role,
+          'role': 'user',
           'content': VeniceE2eeCrypto.encryptMessage(turn.content, modelPubKey),
         });
       } else {
@@ -3625,7 +3745,7 @@ class LLMService {
       }
     }
 
-    // 3. Ensure fresh verified TEE attestation (< 5 minutes old), keyed by
+    // 3. Ensure fresh verified TEE attestation (< 60 seconds old), keyed by
     //    (baseUrl, model, strict, e2ee) so neither different-endpoint nor
     //    non-E2EE TEE entries are ever reused for E2EE sends (S15).
     const requireVerifiedChain = true;
@@ -3665,7 +3785,7 @@ class LLMService {
       }
     } else if (attestation.parsedTdxQuote != null) {
       // Re-check cached attestation against TOFU store so pin changes or
-      // resets are reflected even during the 5-minute cache window.
+      // resets are reflected even during the 60-second cache window.
       final observed = VeniceEnclaveMeasurements.fromParsedQuote(
         attestation.parsedTdxQuote!,
       );
@@ -3768,6 +3888,7 @@ class LLMService {
     //    encrypt.
     const effectiveFoldAssistantHistory = true;
     final activeKeyPair = VeniceE2eeCrypto.generateEphemeralKeyPair();
+    final requestCancelToken = _newCancelToken();
     try {
       VeniceE2eeCrypto.validateClientPubkey(activeKeyPair.publicKeyHex);
 
@@ -3819,7 +3940,7 @@ class LLMService {
           validateStatus: (status) => true,
         ),
         data: serializedRequestBody,
-        cancelToken: _newCancelToken(),
+        cancelToken: requestCancelToken,
       );
 
       if (response.statusCode == null ||
@@ -3991,6 +4112,28 @@ class LLMService {
         throw const VeniceE2eeSecurityException('missing_completion_id', msg);
       }
 
+      // E-9: Store only SHA-256 digests in the verification record rather than
+      // retaining decrypted plaintext responses on the Dart heap.
+      final decryptedContentStr = fullDecryptedContent.toString();
+      final decryptedReasoningStr = fullDecryptedReasoning.toString();
+      final rawSseBodyStr = rawSseBody.toString();
+      final hasReasoning = decryptedReasoningStr.isNotEmpty;
+      final expectedRequestHash =
+          VeniceE2eeCrypto.sha256Hex(serializedRequestBody);
+      final expectedContentHash =
+          VeniceE2eeCrypto.sha256Hex(decryptedContentStr);
+      final expectedRawResponseHash =
+          VeniceE2eeCrypto.sha256Hex(rawSseBodyStr);
+      final expectedCombinedHash = hasReasoning
+          ? VeniceE2eeCrypto.sha256Hex(
+              '$decryptedReasoningStr$decryptedContentStr',
+            )
+          : null;
+      fullDecryptedContent.clear();
+      fullDecryptedReasoning.clear();
+      rawSseBody.clear();
+      buffer.clear();
+
       final record = _VeniceRequestVerificationRecord(
         requestSeq: requestSeq,
         requestId: effectiveCompletionId,
@@ -3999,10 +4142,11 @@ class LLMService {
         attestation: attestation,
         modelCapabilities: cap,
         signingAddress: perRequestSigningAddress,
-        expectedRequest: serializedRequestBody,
-        expectedContent: fullDecryptedContent.toString(),
-        expectedReasoning: fullDecryptedReasoning.toString(),
-        expectedRawResponse: rawSseBody.toString(),
+        expectedRequestHash: expectedRequestHash,
+        expectedContentHash: expectedContentHash,
+        expectedCombinedReasoningContentHash: expectedCombinedHash,
+        expectedRawResponseHash: expectedRawResponseHash,
+        hasReasoning: hasReasoning,
         encryptedChunksDecrypted: encryptedChunkCount,
         hasPlaintextAssistantHistory: hasPlaintextAssistantHistory,
       );
@@ -4048,7 +4192,8 @@ class LLMService {
       final errorMessage = _formatDioException(e);
       throw Exception(errorMessage);
     } finally {
-      // 8. Always zero ephemeral session private key.
+      // 8. Always release per-request cancel token and zero ephemeral private key.
+      _releaseCancelToken(requestCancelToken);
       activeKeyPair.dispose();
     }
   }
@@ -4559,9 +4704,10 @@ class LLMService {
   }
 }
 
-/// Immutable per-request Venice E2EE verification snapshot (R3 / R14) so
+/// Immutable per-request Venice E2EE verification snapshot (R3 / R14 / E-9) so
 /// concurrent requests never overwrite each other's attestation, signing
-/// address, or request-hash binding.
+/// address, or request-hash binding, and decrypted plaintext is never retained
+/// on the Dart heap after streaming completes.
 class _VeniceRequestVerificationRecord {
   final int requestSeq;
   final String requestId;
@@ -4570,10 +4716,11 @@ class _VeniceRequestVerificationRecord {
   final VeniceAttestationResult attestation;
   final VeniceModelCapabilities? modelCapabilities;
   final String signingAddress;
-  final String expectedRequest;
-  final String expectedContent;
-  final String expectedReasoning;
-  final String expectedRawResponse;
+  final String expectedRequestHash;
+  final String expectedContentHash;
+  final String? expectedCombinedReasoningContentHash;
+  final String expectedRawResponseHash;
+  final bool hasReasoning;
   final int encryptedChunksDecrypted;
   final bool hasPlaintextAssistantHistory;
 
@@ -4585,10 +4732,11 @@ class _VeniceRequestVerificationRecord {
     required this.attestation,
     required this.modelCapabilities,
     required this.signingAddress,
-    required this.expectedRequest,
-    required this.expectedContent,
-    this.expectedReasoning = '',
-    required this.expectedRawResponse,
+    required this.expectedRequestHash,
+    required this.expectedContentHash,
+    this.expectedCombinedReasoningContentHash,
+    required this.expectedRawResponseHash,
+    required this.hasReasoning,
     required this.encryptedChunksDecrypted,
     required this.hasPlaintextAssistantHistory,
   });

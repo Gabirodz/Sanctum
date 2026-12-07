@@ -17,8 +17,10 @@ import 'package:native_tavern/data/models/live2d.dart';
 import 'package:native_tavern/data/models/rpg/rpg.dart';
 import 'package:native_tavern/core/flags/rpg_product_ui.dart';
 import 'package:native_tavern/core/utils/share_utils.dart';
+import 'package:native_tavern/core/security/vault_file_image_provider.dart';
+import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:native_tavern/core/security/vault_service.dart'
-    show InvalidVaultPassphraseException;
+    show InvalidVaultPassphraseException, vaultControllerProvider;
 import 'package:native_tavern/domain/services/chat_export_service.dart';
 import 'package:native_tavern/domain/services/llm_service.dart';
 import 'package:native_tavern/domain/services/markdown_hotkey_service.dart';
@@ -757,7 +759,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       final imageId = const Uuid().v4();
       final fileName = '$imageId.${result.format}';
       final filePath = p.join(imagesDir.path, fileName);
-      await File(filePath).writeAsBytes(imageBytes);
+      await VaultMediaCipher.instance.writeFile(File(filePath), imageBytes);
       attachments.add(
         ChatAttachment(
           id: imageId,
@@ -2198,9 +2200,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           final fileName = '${imageId}.${result.format}';
           final filePath = p.join(imagesDir.path, fileName);
 
-          // Save image to file
+          // Save image to file (encrypted at rest when vault is unlocked)
           final file = File(filePath);
-          await file.writeAsBytes(imageBytes);
+          await VaultMediaCipher.instance.writeFile(file, imageBytes);
 
           // Create attachment
           final attachment = ChatAttachment(
@@ -2719,7 +2721,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
               children: [
                 ClipRRect(
                   borderRadius: BorderRadius.circular(8),
-                  child: Image.file(
+                  child: vaultEncryptedImageFile(
                     File(attachment.path),
                     width: 80,
                     height: 80,
@@ -2960,9 +2962,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       final newFileName = '${uuid.v4()}$extension';
       final newPath = p.join(attachmentsDir.path, newFileName);
 
-      // Copy file
+      // Copy picked file encrypted at rest
       final bytes = await file.readAsBytes();
-      await File(newPath).writeAsBytes(bytes);
+      await VaultMediaCipher.instance.writeFile(File(newPath), bytes);
 
       // Get file info
       final fileInfo = await File(newPath).stat();
@@ -3132,6 +3134,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         title: l10n.encryptChatExportTitle,
         description: l10n.encryptChatExportDescription,
         confirmLabel: l10n.exportChat,
+        vaultController: ref.read(vaultControllerProvider),
       ),
     );
     if (passphrase == null || passphrase.isEmpty || !mounted) return;
@@ -3681,7 +3684,7 @@ class _MessageBubbleState extends State<_MessageBubble> {
             borderRadius: BorderRadius.circular(8),
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 250, maxHeight: 200),
-              child: Image.file(
+              child: vaultEncryptedImageFile(
                 File(attachments[0].path),
                 fit: BoxFit.cover,
                 errorBuilder: (context, error, stackTrace) => Container(
@@ -3711,7 +3714,7 @@ class _MessageBubbleState extends State<_MessageBubble> {
             onTap: () => _showImagePreview(attachment),
             child: ClipRRect(
               borderRadius: BorderRadius.circular(8),
-              child: Image.file(
+              child: vaultEncryptedImageFile(
                 File(attachment.path),
                 width: 80,
                 height: 80,
@@ -3747,7 +3750,7 @@ class _MessageBubbleState extends State<_MessageBubble> {
               child: InteractiveViewer(
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(12),
-                  child: Image.file(
+                  child: vaultEncryptedImageFile(
                     File(attachment.path),
                     errorBuilder: (context, error, stackTrace) => Container(
                       width: 200,

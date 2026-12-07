@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import 'package:native_tavern/core/security/bounded_zip.dart';
 import 'package:native_tavern/core/security/vault_key_derivation.dart';
+import 'package:native_tavern/core/security/vault_service.dart';
 import 'package:native_tavern/core/services/initialization_service.dart';
 import 'package:native_tavern/domain/services/backup_service.dart';
 import 'package:native_tavern/domain/services/cloud_backup_service.dart';
@@ -17,6 +18,7 @@ import 'package:native_tavern/l10n/generated/app_localizations.dart';
 import 'package:native_tavern/presentation/providers/backup_providers.dart';
 import 'package:native_tavern/presentation/providers/cloud_backup_providers.dart';
 import 'package:native_tavern/presentation/theme/app_theme.dart';
+import 'package:native_tavern/presentation/widgets/common/export_passphrase_dialogs.dart';
 
 /// Screen for managing backups (local + cloud)
 class BackupSettingsScreen extends ConsumerStatefulWidget {
@@ -1046,10 +1048,14 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
     BuildContext context, {
     required String title,
   }) {
+    final vaultController = ref.read(vaultControllerProvider);
     return showDialog<String>(
       context: context,
       barrierDismissible: false,
-      builder: (dialogContext) => _BackupPassphraseCreateDialog(title: title),
+      builder: (dialogContext) => _BackupPassphraseCreateDialog(
+        title: title,
+        vaultController: vaultController,
+      ),
     );
   }
 
@@ -1074,7 +1080,7 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
       final dbBackupService = DatabaseBackupService(db);
       final envelope = await dbBackupService.exportEncryptedBackup(passphrase);
       final stamp = DateFormat('yyyy-MM-dd_HH-mm-ss').format(DateTime.now());
-      final fileName = 'NativeTavern_backup_$stamp.ntb.enc';
+      final fileName = 'Sanctum_backup_$stamp.ntb.enc';
       final bytes = Uint8List.fromList(utf8.encode(envelope));
 
       final savedPath = await FilePicker.platform.saveFile(
@@ -1223,7 +1229,7 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-            'Selected file is not a valid NativeTavern encrypted backup (.ntb.enc).',
+            'Selected file is not a valid Sanctum encrypted backup (.ntb.enc).',
           ),
         ),
       );
@@ -1862,8 +1868,12 @@ class _GoogleDriveBackupTile extends StatelessWidget {
 /// Dialog for setting and confirming a backup encryption passphrase.
 class _BackupPassphraseCreateDialog extends StatefulWidget {
   final String title;
+  final VaultController? vaultController;
 
-  const _BackupPassphraseCreateDialog({required this.title});
+  const _BackupPassphraseCreateDialog({
+    required this.title,
+    this.vaultController,
+  });
 
   @override
   State<_BackupPassphraseCreateDialog> createState() =>
@@ -1878,6 +1888,7 @@ class _BackupPassphraseCreateDialogState
   final TextEditingController _confirmController = TextEditingController();
   bool _obscurePassphrase = true;
   bool _obscureConfirm = true;
+  bool _isChecking = false;
 
   String get _passphrase => _passphraseController.text;
   String get _confirm => _confirmController.text;
@@ -1904,9 +1915,34 @@ class _BackupPassphraseCreateDialogState
   bool get _hasMismatch => _confirm.isNotEmpty && _confirm != _passphrase;
 
   bool get _canSubmit =>
+      !_isChecking &&
       _passphrase.isNotEmpty &&
       _validationError == null &&
       _confirm == _passphrase;
+
+  Future<void> _handleSubmit() async {
+    if (!_canSubmit) return;
+    final candidate = _passphrase;
+    setState(() => _isChecking = true);
+    try {
+      final proceed = await confirmBackupPassphraseReuseIfNeeded(
+        context,
+        passphrase: candidate,
+        vaultController: widget.vaultController,
+        onProbeComplete: () {
+          if (mounted) setState(() => _isChecking = false);
+        },
+      );
+      if (!mounted) return;
+      if (proceed) {
+        Navigator.pop(context, candidate);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isChecking = false);
+      }
+    }
+  }
 
   @override
   void dispose() {
@@ -1980,13 +2016,18 @@ class _BackupPassphraseCreateDialogState
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(context),
+          onPressed: _isChecking ? null : () => Navigator.pop(context),
           child: Text(l10n.cancel),
         ),
         ElevatedButton(
-          onPressed:
-              _canSubmit ? () => Navigator.pop(context, _passphrase) : null,
-          child: Text(l10n.backup),
+          onPressed: _canSubmit ? _handleSubmit : null,
+          child: _isChecking
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : Text(l10n.backup),
         ),
       ],
     );

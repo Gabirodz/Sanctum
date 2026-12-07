@@ -1,7 +1,7 @@
 {
   "@@locale": "vi",
   
-  "appTitle": "NativeTavern",
+  "appTitle": "Sanctum",
   "home": "Trang chủ",
   "characters": "Nhân vật",
   "settings": "Cài đặt",
@@ -89,7 +89,7 @@
   "importChatHistory": "Nhập lịch sử trò chuyện từ tệp.",
   "supportedFormats": "Định dạng được hỗ trợ:",
   "jsonlSillyTavernFormat": "JSONL (định dạng SillyTavern)",
-  "jsonNativeTavernFormat": "JSON (định dạng NativeTavern)",
+  "jsonNativeTavernFormat": "JSON (định dạng Sanctum)",
   "importNote": "Lưu ý: Tin nhắn nhập sẽ được thêm vào cuộc trò chuyện hiện tại.",
   "chooseFile": "Chọn tệp",
   "noFileSelected": "Chưa chọn tệp hoặc định dạng không hợp lệ",
@@ -283,7 +283,7 @@
   "availableCommands": "Các lệnh có sẵn:",
   "commandHelp": "Nhập / để xem các lệnh có sẵn",
   "aiDataSharingTitle": "Chọn cách AI từ xa xử lý dữ liệu của bạn",
-  "aiDataSharingIntroduction": "NativeTavern ưu tiên xử lý cục bộ. Khi dùng tính năng AI từ xa, thiết bị này gửi dữ liệu cần thiết trực tiếp đến nhà cung cấp bạn đã cấu hình. NativeTavern không chuyển tiếp hay lưu các yêu cầu đó.",
+  "aiDataSharingIntroduction": "Sanctum ưu tiên xử lý cục bộ. Khi dùng tính năng AI từ xa, thiết bị này gửi dữ liệu cần thiết trực tiếp đến nhà cung cấp bạn đã cấu hình. Sanctum không chuyển tiếp hay lưu các yêu cầu đó.",
   "aiDataSharingDataTitle": "Dữ liệu có thể được gửi",
   "aiDataSharingDataTypes": "- Tin nhắn và lịch sử trò chuyện liên quan\n- Chỉ dẫn nhân vật, persona và hệ thống, lorebook, bộ nhớ và dữ liệu công cụ\n- Tài liệu dùng cho embedding\n- Prompt và hình ảnh dùng để tạo ảnh\n- Âm thanh và văn bản dùng cho tính năng giọng nói",
   "aiDataSharingRecipientsTitle": "Bên có thể nhận dữ liệu",

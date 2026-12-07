@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:archive/archive.dart';
 import 'package:flutter/foundation.dart';
 import 'package:native_tavern/core/security/bounded_zip.dart';
+import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:native_tavern/data/models/character.dart';
 import 'package:native_tavern/data/models/live2d.dart';
 import 'package:native_tavern/core/utils/path_utils.dart';
@@ -200,9 +201,15 @@ class ImportService {
     if (avatarData != null) {
       imageBytes = avatarData;
     } else if (character.assets?.avatarPath != null) {
-      final avatarFile = File(character.assets!.avatarPath!);
-      if (await avatarFile.exists()) {
-        imageBytes = await avatarFile.readAsBytes();
+      final avatarFile =
+          await _resolveContainedAvatarFile(character.assets!.avatarPath!);
+      if (avatarFile != null) {
+        final rawBytes = await BoundedZipReader.readFileWithCap(
+          avatarFile,
+          maxBytes: maxPngCardBytes,
+          label: 'Character avatar',
+        );
+        imageBytes = VaultMediaCipher.instance.decryptBytes(rawBytes);
       } else {
         // Create a default placeholder PNG
         imageBytes = _createPlaceholderPng();
@@ -235,14 +242,60 @@ class ImportService {
     if (avatarData != null) {
       archive.addFile(ArchiveFile('avatar.png', avatarData.length, avatarData));
     } else if (character.assets?.avatarPath != null) {
-      final avatarFile = File(character.assets!.avatarPath!);
-      if (await avatarFile.exists()) {
-        final bytes = await avatarFile.readAsBytes();
+      final avatarFile =
+          await _resolveContainedAvatarFile(character.assets!.avatarPath!);
+      if (avatarFile != null) {
+        final rawBytes = await BoundedZipReader.readFileWithCap(
+          avatarFile,
+          maxBytes: maxPngCardBytes,
+          label: 'Character avatar',
+        );
+        final bytes = VaultMediaCipher.instance.decryptBytes(rawBytes);
         archive.addFile(ArchiveFile('avatar.png', bytes.length, bytes));
       }
     }
 
     return Uint8List.fromList(encoder.encode(archive)!);
+  }
+
+  /// Resolves [rawAvatarPath] strictly inside `<_dataPath>/avatars`, rejecting
+  /// path traversal, paths outside the avatars directory, and escaping symlinks
+  /// (B-Missed-4).
+  Future<File?> _resolveContainedAvatarFile(String rawAvatarPath) async {
+    final trimmed = rawAvatarPath.trim();
+    if (trimmed.isEmpty || trimmed.contains('\x00')) {
+      return null;
+    }
+
+    final avatarDir = Directory(p.join(_dataPath, 'avatars'));
+    if (!avatarDir.existsSync()) {
+      return null;
+    }
+
+    final normalizedAvatarDir = p.canonicalize(avatarDir.path);
+    final candidatePath = p.isAbsolute(trimmed)
+        ? p.canonicalize(trimmed)
+        : p.canonicalize(p.join(_dataPath, trimmed));
+    if (!p.isWithin(normalizedAvatarDir, candidatePath)) {
+      return null;
+    }
+
+    final candidateFile = File(candidatePath);
+    if (!candidateFile.existsSync()) {
+      return null;
+    }
+
+    final resolvedAvatarDir = p.canonicalize(
+      await avatarDir.resolveSymbolicLinks(),
+    );
+    final resolvedFile = p.canonicalize(
+      await candidateFile.resolveSymbolicLinks(),
+    );
+    if (!p.isWithin(resolvedAvatarDir, resolvedFile)) {
+      return null;
+    }
+
+    return File(resolvedFile);
   }
 
   /// Export character to JSON
@@ -542,7 +595,7 @@ class ImportService {
     }
 
     final avatarPath = p.join(avatarDir.path, '$characterId.png');
-    await File(avatarPath).writeAsBytes(imageData);
+    await VaultMediaCipher.instance.writeFile(File(avatarPath), imageData);
 
     // Return relative path for storage (mobile-compatible)
     return await PathUtils.toRelativePath(avatarPath);

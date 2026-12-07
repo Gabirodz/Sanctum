@@ -1,10 +1,31 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
-/// Platform channel bridge for Android window security controls (`FLAG_SECURE`).
+/// Outcome of requesting Android device-credential authentication (PIN,
+/// pattern, password, or biometric) before a destructive action such as
+/// wiping the local vault (H7).
+enum DeviceCredentialAuthResult {
+  /// User successfully authenticated with device PIN, pattern, password, or
+  /// biometric.
+  authenticated,
+
+  /// The device has no screen lock configured (`KeyguardManager.isDeviceSecure`
+  /// is `false`), so device-credential auth cannot be enforced.
+  noDeviceLock,
+
+  /// Authentication was cancelled, failed, or errored on a device that supports
+  /// the check (fail closed).
+  cancelled,
+
+  /// Platform channel is unavailable (non-Android host or unmocked test).
+  unsupported,
+}
+
+/// Platform channel bridge for Android window security controls (`FLAG_SECURE`),
+/// monotonic boot time, on-device STT checks, and device-credential auth.
 ///
-/// Calls fail soft and return `false` on non-Android platforms or in test
-/// environments where no native channel handler is registered.
+/// Calls fail soft and return `false` / `unsupported` on non-Android platforms
+/// or in test environments where no native channel handler is registered.
 class AndroidSecurityChannel {
   /// Method channel name implemented on Android.
   static const String channelName = 'com.nativetavern/security';
@@ -21,6 +42,11 @@ class AndroidSecurityChannel {
   /// API 31+). System speech-to-text is refused unless this is `true`.
   static const String isOnDeviceSpeechRecognitionAvailableMethod =
       'isOnDeviceSpeechRecognitionAvailable';
+
+  /// Method name used to prompt for Android device credentials (PIN/pattern/
+  /// password/biometric) before destructive actions such as vault wipe (H7).
+  static const String authenticateDeviceCredentialsMethod =
+      'authenticateDeviceCredentials';
 
   /// Default shared channel instance.
   static const AndroidSecurityChannel instance = AndroidSecurityChannel();
@@ -93,6 +119,39 @@ class AndroidSecurityChannel {
       return null;
     } on PlatformException {
       return null;
+    }
+  }
+
+  /// Prompts the user to authenticate with their Android device credentials
+  /// (PIN, pattern, password, or biometric) before a destructive action (H7).
+  ///
+  /// Fails closed (`cancelled`) on platform errors when the handler exists, and
+  /// returns `unsupported` when no native handler is registered.
+  Future<DeviceCredentialAuthResult> authenticateDeviceCredentials({
+    required String title,
+    required String reason,
+  }) async {
+    if (kIsWeb) {
+      return DeviceCredentialAuthResult.unsupported;
+    }
+    try {
+      final result = await _channel.invokeMethod<String>(
+        authenticateDeviceCredentialsMethod,
+        <String, Object>{
+          'title': title,
+          'reason': reason,
+        },
+      );
+      return switch (result) {
+        'authenticated' => DeviceCredentialAuthResult.authenticated,
+        'noDeviceLock' => DeviceCredentialAuthResult.noDeviceLock,
+        'cancelled' => DeviceCredentialAuthResult.cancelled,
+        _ => DeviceCredentialAuthResult.cancelled,
+      };
+    } on MissingPluginException {
+      return DeviceCredentialAuthResult.unsupported;
+    } on PlatformException {
+      return DeviceCredentialAuthResult.cancelled;
     }
   }
 }

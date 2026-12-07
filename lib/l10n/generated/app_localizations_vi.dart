@@ -9,7 +9,7 @@ class AppLocalizationsVi extends AppLocalizations {
   AppLocalizationsVi([String locale = 'vi']) : super(locale);
 
   @override
-  String get appTitle => 'NativeTavern';
+  String get appTitle => 'Sanctum';
 
   @override
   String get home => 'Trang chủ';
@@ -305,7 +305,7 @@ class AppLocalizationsVi extends AppLocalizations {
   String get jsonlSillyTavernFormat => 'JSONL (định dạng SillyTavern)';
 
   @override
-  String get jsonNativeTavernFormat => 'JSON (định dạng NativeTavern)';
+  String get jsonNativeTavernFormat => 'JSON (định dạng Sanctum)';
 
   @override
   String get importNote =>
@@ -6522,7 +6522,7 @@ class AppLocalizationsVi extends AppLocalizations {
 
   @override
   String get aiDataSharingIntroduction =>
-      'NativeTavern ưu tiên xử lý cục bộ. Khi dùng tính năng AI từ xa, thiết bị này gửi dữ liệu cần thiết trực tiếp đến nhà cung cấp bạn đã cấu hình. NativeTavern không chuyển tiếp hay lưu các yêu cầu đó.';
+      'Sanctum ưu tiên xử lý cục bộ. Khi dùng tính năng AI từ xa, thiết bị này gửi dữ liệu cần thiết trực tiếp đến nhà cung cấp bạn đã cấu hình. Sanctum không chuyển tiếp hay lưu các yêu cầu đó.';
 
   @override
   String get aiDataSharingDataTitle => 'Dữ liệu có thể được gửi';
@@ -6602,5 +6602,5 @@ class AppLocalizationsVi extends AppLocalizations {
       'Could not decrypt the chat. The passphrase may be wrong or the file may be damaged.';
 
   @override
-  String get encryptedChatFormat => 'Encrypted NativeTavern chat (.ntc.enc)';
+  String get encryptedChatFormat => 'Encrypted Sanctum chat (.ntc.enc)';
 }

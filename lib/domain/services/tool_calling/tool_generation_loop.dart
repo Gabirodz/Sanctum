@@ -259,10 +259,11 @@ final class ToolGenerationLoop {
       LLMProvider.siliconFlow ||
       LLMProvider.moonshot ||
       LLMProvider.zai ||
-      LLMProvider.miniMax ||
-      LLMProvider.venice =>
+      LLMProvider.miniMax =>
         const OpenAiToolCallingAdapter(),
-      LLMProvider.ollama || LLMProvider.koboldCpp => null,
+      // Venice is always E2EE and disables unencrypted native tool calling (I-7);
+      // returning null lets the caller fall through to the encrypted stream.
+      LLMProvider.venice || LLMProvider.ollama || LLMProvider.koboldCpp => null,
     };
   }
 

@@ -1252,6 +1252,31 @@ void main() {
       expect(badMrtdEval.passed, isFalse);
       expect(badMrtdEval.measurementsPinnedAndVerified, isFalse);
 
+      // 2b. T-5: pins without MRTD (TDX-module or RTMR-only) never count as
+      // pinning the workload, even when they match the quote.
+      for (final pin in <VeniceEnclaveMeasurementPin>[
+        VeniceEnclaveMeasurementPin(
+          modelId: 'e2ee-qwen3-6-35b-a3b',
+          allowedMrSeam: <String>{'22' * 48},
+        ),
+        VeniceEnclaveMeasurementPin(
+          modelId: 'e2ee-qwen3-6-35b-a3b',
+          allowedRtmr0: <String>{'55' * 48},
+        ),
+      ]) {
+        expect(pin.hasAnyMeasurement, isFalse);
+        final eval = VeniceTeeService.evaluateE2eeAttestationPolicy(
+          att,
+          'e2ee-qwen3-6-35b-a3b',
+          trustedRootFingerprints: <String>{validChain.rootFingerprint},
+          verificationTime: testNow,
+          pinPolicy: VeniceAttestationPinPolicy(
+            measurementPins: <VeniceEnclaveMeasurementPin>[pin],
+          ),
+        );
+        expect(eval.measurementsPinnedAndVerified, isFalse);
+      }
+
       // 3. requireMeasurementPin=true with empty pins -> fails closed
       final reqPinEval = VeniceTeeService.evaluateE2eeAttestationPolicy(
         att,
@@ -1642,6 +1667,184 @@ void main() {
       expect(transient.verified, isFalse);
       expect(transient.status, VeniceSignatureStatus.error);
     });
+
+    test(
+      'verifyCompletionSignatureByHashes accepts Venice proxy-rewritten Phala and NEAR AI signatures while rejecting mismatched request/model/receipt',
+      () async {
+        final enclaveKey = VeniceE2eeCrypto.generateEphemeralKeyPair();
+        final rogueKey = VeniceE2eeCrypto.generateEphemeralKeyPair();
+        final enclaveAddr = VeniceE2eeCrypto.deriveSigningAddressFromKey(
+          enclaveKey.publicKeyHex,
+        )!;
+        final proxyReqHash = VeniceE2eeCrypto.sha256Hex('proxied-upstream-req');
+        final proxyRespHash = VeniceE2eeCrypto.sha256Hex('proxied-upstream-resp');
+        final clientReqHash = VeniceE2eeCrypto.sha256Hex('client-sent-req');
+        final clientRespHash = VeniceE2eeCrypto.sha256Hex('client-decrypted-resp');
+
+        late Map<String, dynamic> responsePayload;
+        final dio = Dio()
+          ..httpClientAdapter = _MockDioAdapter((options) {
+            return _jsonResponse(responsePayload);
+          });
+
+        // 1. Phala aci/1 proxy response: <reqHash>:<respHash> + receipt.event_log
+        final phalaText = '$proxyReqHash:$proxyRespHash';
+        responsePayload = <String, dynamic>{
+          'api_version': 'aci/1',
+          'text': phalaText,
+          'signature': _signEip191(phalaText, enclaveKey.privateKey),
+          'signing_address': '0x$enclaveAddr',
+          'model': 'e2ee-qwen-2-5-7b-p',
+          'requested_request_id': 'req_phala_1',
+          'tee_provider': 'phala',
+          'upstream_model': 'qwen/qwen-2.5-7b-instruct',
+          'receipt': {
+            'chat_id': 'req_phala_1',
+            'event_log': [
+              {'type': 'request.received', 'body_hash': 'sha256:$proxyReqHash'},
+              {'type': 'response.returned', 'body_hash': 'sha256:$proxyRespHash'},
+            ],
+          },
+        };
+        final phalaOk = await VeniceTeeService.verifyCompletionSignatureByHashes(
+          dio,
+          apiUrl: 'https://api.venice.ai/api/v1',
+          apiKey: 'test-key',
+          modelId: 'e2ee-qwen-2-5-7b-p',
+          requestId: 'req_phala_1',
+          expectedSigningAddress: enclaveAddr,
+          expectedRequestHash: clientReqHash,
+          expectedContentHash: clientRespHash,
+        );
+        expect(phalaOk.verified, isTrue);
+        expect(phalaOk.hashesVerifiedLocally, isFalse);
+
+        // 2. NEAR AI proxy response: <upstream_model>:<reqHash>:<respHash>
+        final nearText = 'z-ai/glm-5.3-flash:$proxyReqHash:$proxyRespHash';
+        responsePayload = <String, dynamic>{
+          'text': nearText,
+          'signature': _signEip191(nearText, enclaveKey.privateKey),
+          'signing_address': '0x$enclaveAddr',
+          'model': 'e2ee-glm-5-3-flash',
+          'requested_request_id': 'chatcmpl-near-1',
+          'tee_provider': 'near-ai',
+          'upstream_model': 'z-ai/glm-5.3-flash',
+        };
+        final nearOk = await VeniceTeeService.verifyCompletionSignatureByHashes(
+          dio,
+          apiUrl: 'https://api.venice.ai/api/v1',
+          apiKey: 'test-key',
+          modelId: 'e2ee-glm-5-3-flash',
+          requestId: 'chatcmpl-near-1',
+          expectedSigningAddress: enclaveAddr,
+          expectedRequestHash: clientReqHash,
+          expectedContentHash: clientRespHash,
+          expectedCombinedReasoningContentHash:
+              VeniceE2eeCrypto.sha256Hex('reason+content'),
+        );
+        expect(nearOk.verified, isTrue);
+        expect(nearOk.hashesVerifiedLocally, isFalse);
+        expect(nearOk.reasoningCoveredBySignature, isFalse);
+
+        // 3. Mismatched requested_request_id -> MUST FAIL
+        responsePayload['requested_request_id'] = 'chatcmpl-other';
+        final wrongReqId =
+            await VeniceTeeService.verifyCompletionSignatureByHashes(
+          dio,
+          apiUrl: 'https://api.venice.ai/api/v1',
+          apiKey: 'test-key',
+          modelId: 'e2ee-glm-5-3-flash',
+          requestId: 'chatcmpl-near-1',
+          expectedSigningAddress: enclaveAddr,
+          expectedRequestHash: clientReqHash,
+          expectedContentHash: clientRespHash,
+        );
+        expect(wrongReqId.verified, isFalse);
+        expect(wrongReqId.status, VeniceSignatureStatus.failed);
+
+        // 4. Mismatched upstream_model prefix in signed text -> MUST FAIL
+        final badPrefixText = 'wrong/model:$proxyReqHash:$proxyRespHash';
+        responsePayload = <String, dynamic>{
+          'text': badPrefixText,
+          'signature': _signEip191(badPrefixText, enclaveKey.privateKey),
+          'signing_address': '0x$enclaveAddr',
+          'model': 'e2ee-glm-5-3-flash',
+          'requested_request_id': 'chatcmpl-near-1',
+          'tee_provider': 'near-ai',
+          'upstream_model': 'z-ai/glm-5.3-flash',
+        };
+        final wrongPrefix =
+            await VeniceTeeService.verifyCompletionSignatureByHashes(
+          dio,
+          apiUrl: 'https://api.venice.ai/api/v1',
+          apiKey: 'test-key',
+          modelId: 'e2ee-glm-5-3-flash',
+          requestId: 'chatcmpl-near-1',
+          expectedSigningAddress: enclaveAddr,
+          expectedRequestHash: clientReqHash,
+          expectedContentHash: clientRespHash,
+        );
+        expect(wrongPrefix.verified, isFalse);
+        expect(wrongPrefix.status, VeniceSignatureStatus.failed);
+
+        // 5. Tampered Phala receipt.event_log hash -> MUST FAIL
+        responsePayload = <String, dynamic>{
+          'api_version': 'aci/1',
+          'text': phalaText,
+          'signature': _signEip191(phalaText, enclaveKey.privateKey),
+          'signing_address': '0x$enclaveAddr',
+          'model': 'e2ee-qwen-2-5-7b-p',
+          'requested_request_id': 'req_phala_1',
+          'tee_provider': 'phala',
+          'upstream_model': 'qwen/qwen-2.5-7b-instruct',
+          'receipt': {
+            'chat_id': 'req_phala_1',
+            'event_log': [
+              {'type': 'request.received', 'body_hash': 'sha256:${'0' * 64}'},
+              {'type': 'response.returned', 'body_hash': 'sha256:$proxyRespHash'},
+            ],
+          },
+        };
+        final badReceipt =
+            await VeniceTeeService.verifyCompletionSignatureByHashes(
+          dio,
+          apiUrl: 'https://api.venice.ai/api/v1',
+          apiKey: 'test-key',
+          modelId: 'e2ee-qwen-2-5-7b-p',
+          requestId: 'req_phala_1',
+          expectedSigningAddress: enclaveAddr,
+          expectedRequestHash: clientReqHash,
+          expectedContentHash: clientRespHash,
+        );
+        expect(badReceipt.verified, isFalse);
+
+        // 6. Rogue signer even with valid proxy metadata -> MUST FAIL
+        responsePayload['signature'] =
+            _signEip191(phalaText, rogueKey.privateKey);
+        responsePayload['receipt'] = {
+          'chat_id': 'req_phala_1',
+          'event_log': [
+            {'type': 'request.received', 'body_hash': 'sha256:$proxyReqHash'},
+            {'type': 'response.returned', 'body_hash': 'sha256:$proxyRespHash'},
+          ],
+        };
+        final rogue = await VeniceTeeService.verifyCompletionSignatureByHashes(
+          dio,
+          apiUrl: 'https://api.venice.ai/api/v1',
+          apiKey: 'test-key',
+          modelId: 'e2ee-qwen-2-5-7b-p',
+          requestId: 'req_phala_1',
+          expectedSigningAddress: enclaveAddr,
+          expectedRequestHash: clientReqHash,
+          expectedContentHash: clientRespHash,
+        );
+        expect(rogue.verified, isFalse);
+        expect(rogue.status, VeniceSignatureStatus.failed);
+
+        enclaveKey.dispose();
+        rogueKey.dispose();
+      },
+    );
 
     test('verifyNvidiaNras verifies ES384, ES256, and RS256 JWTs against JWKS and enforces clientNonce',
         () async {

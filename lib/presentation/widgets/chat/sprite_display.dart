@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:native_tavern/core/security/vault_file_image_provider.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:native_tavern/data/models/sprite.dart';
 import 'package:native_tavern/presentation/providers/sprite_providers.dart';
@@ -116,7 +117,7 @@ class _SpriteImageState extends State<_SpriteImage>
   Widget build(BuildContext context) {
     final file = File(widget.sprite.imagePath);
     
-    Widget imageWidget = Image.file(
+    Widget imageWidget = vaultEncryptedImageFile(
       file,
       width: widget.settings.size,
       height: widget.settings.size,
@@ -284,7 +285,7 @@ class CompactSpriteDisplay extends ConsumerWidget {
         final file = File(sprite.imagePath);
         return ClipRRect(
           borderRadius: BorderRadius.circular(8),
-          child: Image.file(
+          child: vaultEncryptedImageFile(
             file,
             width: size,
             height: size,
@@ -341,7 +342,7 @@ class SpritePreview extends StatelessWidget {
               children: [
                 ClipRRect(
                   borderRadius: BorderRadius.circular(8),
-                  child: Image.file(
+                  child: vaultEncryptedImageFile(
                     file,
                     width: size,
                     height: size,

@@ -6,7 +6,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:native_tavern/core/security/vault_service.dart'
-    show InvalidVaultPassphraseException;
+    show CallbackVaultController, InvalidVaultPassphraseException;
+import 'package:native_tavern/presentation/widgets/common/export_passphrase_dialogs.dart';
 import 'package:native_tavern/core/services/initialization_service.dart';
 import 'package:native_tavern/data/database/database.dart' show AppDatabase;
 import 'package:native_tavern/data/models/character.dart' as models;
@@ -319,5 +320,99 @@ void main() {
       expect(result, isNotNull);
       expect(result!.messages.single.content, 'Top secret message');
     });
+
+    testWidgets(
+      'R24: ExportPassphraseCreateDialog warns when passphrase matches vault and lets user change or proceed',
+      (tester) async {
+        const vaultPass = 'VaultReuseCheck!99';
+        const otherPass = 'SeparateBackup!42';
+        final vaultController = CallbackVaultController(
+          onMatchesVaultPassphrase: (candidate) async => candidate == vaultPass,
+        );
+        String? dialogResult;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => ElevatedButton(
+                  onPressed: () async {
+                    dialogResult = await showDialog<String>(
+                      context: context,
+                      barrierDismissible: false,
+                      builder: (_) => ExportPassphraseCreateDialog(
+                        title: 'Encrypt Export',
+                        description: 'Pick a passphrase.',
+                        confirmLabel: 'Export',
+                        vaultController: vaultController,
+                      ),
+                    );
+                  },
+                  child: const Text('Open'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Open'));
+        await tester.pumpAndSettle();
+
+        // Enter the vault passphrase -> warning appears.
+        await tester.enterText(
+          find.byKey(const Key('export-passphrase-field')),
+          vaultPass,
+        );
+        await tester.enterText(
+          find.byKey(const Key('export-passphrase-confirm-field')),
+          vaultPass,
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('export-passphrase-submit')));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const Key('backup-passphrase-vault-match-warning-dialog')),
+          findsOneWidget,
+        );
+
+        // Choosing "Choose Different" keeps the passphrase dialog open.
+        await tester.tap(find.byKey(const Key('backup-passphrase-reuse-change')));
+        await tester.pumpAndSettle();
+        expect(dialogResult, isNull);
+        expect(find.byKey(const Key('export-passphrase-field')), findsOneWidget);
+
+        // Re-submitting same passphrase and tapping "Continue Anyway" succeeds.
+        await tester.tap(find.byKey(const Key('export-passphrase-submit')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('backup-passphrase-reuse-continue')));
+        await tester.pumpAndSettle();
+        expect(dialogResult, vaultPass);
+
+        // Entering a distinct passphrase skips the warning completely.
+        dialogResult = null;
+        await tester.tap(find.text('Open'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const Key('export-passphrase-field')),
+          otherPass,
+        );
+        await tester.enterText(
+          find.byKey(const Key('export-passphrase-confirm-field')),
+          otherPass,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('export-passphrase-submit')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('backup-passphrase-vault-match-warning-dialog')),
+          findsNothing,
+        );
+        expect(dialogResult, otherPass);
+      },
+    );
   });
 }

@@ -9,6 +9,7 @@ import 'package:native_tavern/domain/models/tool_calling.dart';
 import 'package:native_tavern/domain/models/venice_e2ee.dart';
 import 'package:native_tavern/domain/services/llm_service.dart';
 import 'package:native_tavern/domain/services/tool_calling/openai_tool_calling_adapter.dart';
+import 'package:native_tavern/domain/services/tool_calling/tool_generation_loop.dart';
 import 'package:native_tavern/domain/services/venice/venice_e2ee_crypto.dart';
 import 'package:pointycastle/asn1.dart';
 import 'package:pointycastle/export.dart';
@@ -909,14 +910,23 @@ void main() {
             expect(VeniceE2eeCrypto.isValidEncryptedHex(m['content'] as String), isTrue);
           }
 
-          // Enclave decrypted system prompt, folded history containing assistant turn, and user turn.
-          expect(adapter.enclaveDecryptedMessages.length, 3);
-          expect(adapter.enclaveDecryptedMessages[0]['content'], secretSystem);
+          // Enclave decrypted a single merged system prompt (containing both
+          // system prompt and folded assistant history) plus the user turn so
+          // Venice's proxy never concatenates separate system ciphertexts.
           expect(
-            adapter.enclaveDecryptedMessages[1]['content'],
+            wireMsgs.where((m) => m['role'] == 'system').length,
+            1,
+          );
+          expect(adapter.enclaveDecryptedMessages.length, 2);
+          expect(
+            adapter.enclaveDecryptedMessages[0]['content'],
+            contains(secretSystem),
+          );
+          expect(
+            adapter.enclaveDecryptedMessages[0]['content'],
             contains('Assistant: $secretAssistant'),
           );
-          expect(adapter.enclaveDecryptedMessages[2]['content'], secretUser);
+          expect(adapter.enclaveDecryptedMessages[1]['content'], secretUser);
 
           // Full PCK chain verified + request-bound signature verified.
           final sec = service.veniceSecurityState.value;
@@ -932,13 +942,83 @@ void main() {
           // Zero plaintext in debug logs (R8: aggregate metadata only).
           final allLogs = capturedLogs.join('\n');
           expect(allLogs, contains('[E2EE]'));
-          expect(allLogs, contains('Messages: count=3'));
+          expect(allLogs, contains('Messages: count=2'));
           expect(allLogs, isNot(contains(secretSystem)));
           expect(allLogs, isNot(contains(secretAssistant)));
           expect(allLogs, isNot(contains(secretUser)));
         } finally {
           debugPrint = originalDebugPrint;
         }
+      },
+    );
+
+    test(
+      'R29: a trailing assistant prefill or partial reply is kept and continued, not dropped',
+      () async {
+        const priorAssistant = 'EARLIER_ASSISTANT_TURN_1';
+        const userTurn = 'USER_REQUEST_2';
+        const partial = 'PARTIAL_REPLY_PREFIX_3';
+        adapter.contentChunks = <String>['continuation'];
+
+        await service
+            .generateStreamWithReasoning(
+              const <Map<String, dynamic>>[
+                <String, dynamic>{'role': 'system', 'content': 'sys'},
+                <String, dynamic>{'role': 'assistant', 'content': priorAssistant},
+                <String, dynamic>{'role': 'user', 'content': userTurn},
+                <String, dynamic>{'role': 'assistant', 'content': partial},
+              ],
+              _veniceConfig(),
+            )
+            .toList();
+
+        final wire = adapter.lastCompletionWireBody!;
+        expect(wire, isNot(contains(partial)));
+        expect(wire, isNot(contains(userTurn)));
+
+        final decrypted = adapter.enclaveDecryptedMessages;
+        expect(decrypted, hasLength(2));
+        expect(decrypted[0]['role'], 'system');
+        // Earlier history is folded into the single merged system message;
+        // the partial reply is not in the history.
+        expect(decrypted[0]['content'], contains('sys'));
+        expect(decrypted[0]['content'], contains('Assistant: $priorAssistant'));
+        expect(decrypted[0]['content'], isNot(contains(partial)));
+        // The final user turn carries the user request and the partial reply
+        // with a continue-from-here instruction.
+        final finalUser = decrypted[1]['content']!;
+        expect(decrypted[1]['role'], 'user');
+        expect(finalUser, startsWith(userTurn));
+        expect(finalUser, contains('Continue it from exactly where it stops'));
+        expect(finalUser, endsWith(partial));
+        expect(finalUser, isNot(contains('Continue the conversation naturally')));
+      },
+    );
+
+    test(
+      'R29: continuing an assistant reply with no user turn after it',
+      () async {
+        const partial = 'ONLY_PARTIAL_REPLY_4';
+        adapter.contentChunks = <String>['more'];
+
+        await service
+            .generateStreamWithReasoning(
+              const <Map<String, dynamic>>[
+                <String, dynamic>{'role': 'user', 'content': 'hello'},
+                <String, dynamic>{'role': 'assistant', 'content': 'first'},
+                <String, dynamic>{'role': 'assistant', 'content': partial},
+              ],
+              _veniceConfig(),
+            )
+            .toList();
+
+        final finalUser = adapter.enclaveDecryptedMessages.last['content']!;
+        expect(finalUser, startsWith('Your reply so far is below.'));
+        expect(finalUser, endsWith(partial));
+        expect(
+          adapter.enclaveDecryptedMessages.first['content'],
+          allOf(contains('User: hello'), contains('Assistant: first')),
+        );
       },
     );
 
@@ -1544,5 +1624,183 @@ void main() {
         );
       },
     );
+
+    test(
+      'I-7: ToolGenerationLoop skips Venice instead of throwing e2ee_tools_disabled',
+      () {
+        expect(
+          ToolGenerationLoop.adapterForProvider(LLMProvider.venice),
+          isNull,
+        );
+      },
+    );
+
+    test(
+      'T-9: manual verifyVeniceEnclave for same model preserves unverified/failed response badge state',
+      () async {
+        final config = _veniceConfig();
+        await service.verifyVeniceEnclave(config);
+
+        // Simulate an earlier reply whose signature remained unverified/error.
+        service.veniceSecurityState.value =
+            service.veniceSecurityState.value.copyWith(
+          status: VeniceSecurityStatus.e2eeUnverifiedResponse,
+          lastRequestId: 'chatcmpl-unverified-1',
+          signatureStatus: VeniceSignatureStatus.error,
+          hasUnverifiedReasoning: true,
+        );
+
+        // Manual re-verify of the enclave for the SAME model must not clear
+        // the unverified-response status or request ID.
+        final reverify = await service.verifyVeniceEnclave(config);
+        expect(reverify.policyPassed, isTrue);
+        final afterSameModel = service.veniceSecurityState.value;
+        expect(
+          afterSameModel.status,
+          VeniceSecurityStatus.e2eeUnverifiedResponse,
+        );
+        expect(afterSameModel.lastRequestId, 'chatcmpl-unverified-1');
+        expect(afterSameModel.signatureStatus, VeniceSignatureStatus.error);
+        expect(afterSameModel.hasUnverifiedReasoning, isTrue);
+
+        // Switching to a different model DOES clear the previous model's
+        // signature state.
+        final otherModel = config.copyWith(model: 'e2ee-other-model');
+        final reverifyOther = await service.verifyVeniceEnclave(otherModel);
+        expect(reverifyOther.policyPassed, isTrue);
+        final afterOtherModel = service.veniceSecurityState.value;
+        expect(afterOtherModel.lastRequestId, isNull);
+        expect(afterOtherModel.signatureStatus, VeniceSignatureStatus.none);
+        expect(afterOtherModel.hasUnverifiedReasoning, isFalse);
+      },
+    );
+
+    test(
+      'E-6: concurrent Venice requests receive distinct CancelTokens and cancelActiveRequest cancels all',
+      () async {
+        final completer1 = Completer<void>();
+        final completer2 = Completer<void>();
+        final seenCancelTokens = <CancelToken>[];
+        final startedBoth = Completer<void>();
+
+        final customDio = Dio();
+        customDio.httpClientAdapter = _DelegatingCancelAdapter(
+          inner: adapter,
+          onCompletionsRequest: (options, cancelFuture) async {
+            final token = options.cancelToken!;
+            seenCancelTokens.add(token);
+            if (seenCancelTokens.length == 2 && !startedBoth.isCompleted) {
+              startedBoth.complete();
+            }
+            final gate =
+                seenCancelTokens.length == 1 ? completer1 : completer2;
+            await Future.any<void>(<Future<void>>[
+              gate.future,
+              if (cancelFuture != null) cancelFuture,
+            ]);
+            throw DioException.requestCancelled(
+              requestOptions: options,
+              reason: 'cancelled',
+            );
+          },
+        );
+
+        final concurrentService = LLMService(
+          dio: customDio,
+          veniceTrustedRootFingerprints: <String>{
+            adapter.testRootFingerprint,
+          },
+          veniceVerificationClock: () => DateTime.utc(2026, 6, 1),
+        );
+
+        final config = _veniceConfig();
+        await concurrentService.fetchVeniceModelCapabilities(config);
+
+        final req1 = concurrentService
+            .generateStreamWithReasoning(
+              const <Map<String, dynamic>>[
+                <String, dynamic>{'role': 'user', 'content': 'First'},
+              ],
+              config,
+            )
+            .toList()
+            .then<Object?>((v) => v, onError: (Object e) => e);
+        final req2 = concurrentService
+            .generateStreamWithReasoning(
+              const <Map<String, dynamic>>[
+                <String, dynamic>{'role': 'user', 'content': 'Second'},
+              ],
+              config,
+            )
+            .toList()
+            .then<Object?>((v) => v, onError: (Object e) => e);
+
+        await startedBoth.future.timeout(const Duration(seconds: 5));
+        expect(seenCancelTokens, hasLength(2));
+        expect(identical(seenCancelTokens[0], seenCancelTokens[1]), isFalse);
+
+        concurrentService.cancelActiveRequest();
+        expect(seenCancelTokens[0].isCancelled, isTrue);
+        expect(seenCancelTokens[1].isCancelled, isTrue);
+
+        if (!completer1.isCompleted) completer1.complete();
+        if (!completer2.isCompleted) completer2.complete();
+        await Future.wait(<Future<Object?>>[req1, req2]);
+      },
+    );
+
+    test(
+      'E-9: hash-only verification record supports verifyLastVeniceSignature re-check',
+      () async {
+        final config = _veniceConfig();
+        final chunks = await service
+            .generateStreamWithReasoning(
+              const <Map<String, dynamic>>[
+                <String, dynamic>{'role': 'user', 'content': 'Hash check'},
+              ],
+              config,
+            )
+            .toList();
+        expect(chunks.map((c) => c.content).join(), isNotEmpty);
+
+        // Manual re-verify uses the stored hash-only record.
+        final recheck = await service.verifyLastVeniceSignature(config);
+        expect(recheck.verified, isTrue);
+        expect(recheck.status, VeniceSignatureStatus.verified);
+      },
+    );
+
+    test('T-7: Venice attestation cache TTL is 60 seconds', () {
+      expect(LLMService.veniceAttestationTtl, const Duration(seconds: 60));
+    });
   });
+}
+
+class _DelegatingCancelAdapter implements HttpClientAdapter {
+  final HttpClientAdapter inner;
+  final Future<ResponseBody> Function(
+    RequestOptions options,
+    Future<void>? cancelFuture,
+  ) onCompletionsRequest;
+
+  _DelegatingCancelAdapter({
+    required this.inner,
+    required this.onCompletionsRequest,
+  });
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) {
+    if (options.path.endsWith('/chat/completions') &&
+        options.method == 'POST') {
+      return onCompletionsRequest(options, cancelFuture);
+    }
+    return inner.fetch(options, requestStream, cancelFuture);
+  }
+
+  @override
+  void close({bool force = false}) => inner.close(force: force);
 }

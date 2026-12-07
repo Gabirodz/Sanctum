@@ -1,7 +1,67 @@
 import 'package:flutter/material.dart';
 import 'package:native_tavern/core/security/vault_key_derivation.dart';
+import 'package:native_tavern/core/security/vault_service.dart';
 import 'package:native_tavern/presentation/theme/app_theme.dart';
 import 'package:native_tavern/l10n/generated/app_localizations.dart';
+
+/// Checks whether [passphrase] matches the local vault passphrase via
+/// [vaultController]. When it matches, shows a warning dialog allowing the user
+/// to pick a different passphrase (`false`) or proceed anyway (`true`) (R24).
+Future<bool> confirmBackupPassphraseReuseIfNeeded(
+  BuildContext context, {
+  required String passphrase,
+  required VaultController? vaultController,
+  VoidCallback? onProbeComplete,
+}) async {
+  if (vaultController == null || passphrase.isEmpty) {
+    onProbeComplete?.call();
+    return true;
+  }
+  bool matches = false;
+  try {
+    matches = await vaultController.matchesVaultPassphrase(passphrase);
+  } catch (_) {
+    onProbeComplete?.call();
+    return true;
+  }
+  onProbeComplete?.call();
+  if (!matches || !context.mounted) {
+    return !matches;
+  }
+
+  final proceed = await showDialog<bool>(
+    context: context,
+    barrierDismissible: false,
+    builder: (dialogContext) => AlertDialog(
+      key: const Key('backup-passphrase-vault-match-warning-dialog'),
+      icon: const Icon(
+        Icons.warning_amber_rounded,
+        color: Colors.amber,
+        size: 32,
+      ),
+      title: const Text('Same as Vault Passphrase'),
+      content: const Text(
+        'This passphrase is the same as your local vault passphrase.\n\n'
+        'Using a separate passphrase for backups limits the impact if either '
+        'passphrase is compromised. Would you like to choose a different '
+        'passphrase, or continue anyway?',
+      ),
+      actions: [
+        TextButton(
+          key: const Key('backup-passphrase-reuse-continue'),
+          onPressed: () => Navigator.of(dialogContext).pop(true),
+          child: const Text('Continue Anyway'),
+        ),
+        FilledButton(
+          key: const Key('backup-passphrase-reuse-change'),
+          onPressed: () => Navigator.of(dialogContext).pop(false),
+          child: const Text('Choose Different'),
+        ),
+      ],
+    ),
+  );
+  return proceed == true;
+}
 
 /// Asks for a new passphrase (entered twice) used to encrypt an export.
 /// Pops with the passphrase, or null when cancelled.
@@ -9,12 +69,14 @@ class ExportPassphraseCreateDialog extends StatefulWidget {
   final String title;
   final String description;
   final String confirmLabel;
+  final VaultController? vaultController;
 
   const ExportPassphraseCreateDialog({
     super.key,
     required this.title,
     required this.description,
     required this.confirmLabel,
+    this.vaultController,
   });
 
   @override
@@ -28,6 +90,7 @@ class _ExportPassphraseCreateDialogState
   final TextEditingController _confirmController = TextEditingController();
   bool _obscurePassphrase = true;
   bool _obscureConfirm = true;
+  bool _isChecking = false;
 
   String get _passphrase => _passphraseController.text;
   String get _confirm => _confirmController.text;
@@ -46,9 +109,34 @@ class _ExportPassphraseCreateDialogState
   bool get _hasMismatch => _confirm.isNotEmpty && _confirm != _passphrase;
 
   bool get _canSubmit =>
+      !_isChecking &&
       _passphrase.isNotEmpty &&
       _validationError == null &&
       _confirm == _passphrase;
+
+  Future<void> _handleSubmit() async {
+    if (!_canSubmit) return;
+    final candidate = _passphrase;
+    setState(() => _isChecking = true);
+    try {
+      final proceed = await confirmBackupPassphraseReuseIfNeeded(
+        context,
+        passphrase: candidate,
+        vaultController: widget.vaultController,
+        onProbeComplete: () {
+          if (mounted) setState(() => _isChecking = false);
+        },
+      );
+      if (!mounted) return;
+      if (proceed) {
+        Navigator.pop(context, candidate);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isChecking = false);
+      }
+    }
+  }
 
   @override
   void dispose() {
@@ -77,6 +165,7 @@ class _ExportPassphraseCreateDialogState
             TextField(
               key: const Key('export-passphrase-field'),
               controller: _passphraseController,
+              enabled: !_isChecking,
               obscureText: _obscurePassphrase,
               autocorrect: false,
               enableSuggestions: false,
@@ -102,6 +191,7 @@ class _ExportPassphraseCreateDialogState
             TextField(
               key: const Key('export-passphrase-confirm-field'),
               controller: _confirmController,
+              enabled: !_isChecking,
               obscureText: _obscureConfirm,
               autocorrect: false,
               enableSuggestions: false,
@@ -126,14 +216,19 @@ class _ExportPassphraseCreateDialogState
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(context),
+          onPressed: _isChecking ? null : () => Navigator.pop(context),
           child: Text(l10n.cancel),
         ),
         ElevatedButton(
           key: const Key('export-passphrase-submit'),
-          onPressed:
-              _canSubmit ? () => Navigator.pop(context, _passphrase) : null,
-          child: Text(widget.confirmLabel),
+          onPressed: _canSubmit ? _handleSubmit : null,
+          child: _isChecking
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : Text(widget.confirmLabel),
         ),
       ],
     );

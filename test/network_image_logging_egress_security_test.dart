@@ -431,6 +431,60 @@ void main() {
       expect(okClient.lastRequest?.followRedirects, isFalse);
     });
 
+    test('N-8: remote image fetches are recorded in the external-call audit log',
+        () async {
+      final audit = MemoryExternalCallAuditRepository();
+      SafeNetworkImageProvider.auditSink = audit;
+      addTearDown(() => SafeNetworkImageProvider.auditSink = null);
+      final publicDns = (String _) async => [InternetAddress('93.184.216.34')];
+
+      await SafeNetworkImageProvider(
+        'https://cdn.example/ok.png?token=secret',
+        httpClient: _FakeHttpClient(
+          statusCode: HttpStatus.ok,
+          bodyBytes: _valid1x1Png,
+        ),
+        dnsLookup: publicDns,
+      ).fetchValidatedBytes();
+
+      await expectLater(
+        SafeNetworkImageProvider(
+          'https://cdn.example/missing.png',
+          httpClient: _FakeHttpClient(
+            statusCode: HttpStatus.notFound,
+            bodyBytes: const [],
+          ),
+          dnsLookup: publicDns,
+        ).fetchValidatedBytes(),
+        throwsA(anything),
+      );
+
+      // Rejected before any network access: not an external call.
+      await expectLater(
+        const SafeNetworkImageProvider('http://cdn.example/a.png')
+            .fetchValidatedBytes(),
+        throwsA(isA<UnsafeRemoteUrlException>()),
+      );
+
+      final records = await audit.readRecent();
+      expect(records, hasLength(2));
+      expect(records.every((r) => r.targetDomain == 'cdn.example'), isTrue);
+      expect(
+        records.every(
+          (r) => r.capabilityId == SafeNetworkImageProvider.auditCapabilityId,
+        ),
+        isTrue,
+      );
+      expect(
+        records.map((r) => r.outcome).toSet(),
+        {ExternalCallOutcome.succeeded, ExternalCallOutcome.failed},
+      );
+      expect(
+        records.map((r) => r.toJson().toString()).join(),
+        isNot(contains('token=secret')),
+      );
+    });
+
     testWidgets(
       'ChatBackgroundWidget and BackgroundPreview respect blockRemoteImages and use SafeNetworkImageProvider',
       (tester) async {

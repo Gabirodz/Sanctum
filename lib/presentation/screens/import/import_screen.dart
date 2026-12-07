@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:native_tavern/core/security/vault_file_image_provider.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:file_picker/file_picker.dart';
@@ -1238,7 +1239,7 @@ class _CharacterPreview extends StatelessWidget {
                     child: character.assets?.avatarPath != null
                         ? ClipRRect(
                             borderRadius: BorderRadius.circular(12),
-                            child: Image.file(
+                            child: vaultEncryptedImageFile(
                               File(character.assets!.avatarPath!),
                               fit: BoxFit.cover,
                             ),

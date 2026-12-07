@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:ui';
 import 'package:flutter/material.dart';
+import 'package:native_tavern/core/security/vault_file_image_provider.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/security/endpoint_security_policy.dart';
 import '../../../core/security/safe_network_image_provider.dart';
@@ -345,7 +346,7 @@ class BackgroundPreview extends StatelessWidget {
             future: PathUtils.toAbsolutePath(background.imagePath!),
             builder: (context, snapshot) {
               if (snapshot.hasData) {
-                return Image.file(
+                return vaultEncryptedImageFile(
                   File(snapshot.data!),
                   fit: BoxFit.cover,
                   errorBuilder: (_, __, ___) => Container(color: Colors.grey[800]),

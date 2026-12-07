@@ -1280,7 +1280,7 @@ void main() {
         // Even with 0ms monotonic/wall-clock delta on resume, UI is ALREADY locked.
         tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
         await tester.pumpAndSettle();
-        expect(find.text('Unlock NativeTavern Vault'), findsOneWidget);
+        expect(find.text('Unlock Sanctum Vault'), findsOneWidget);
         expect(find.text('BG_TIMER_UNLOCKED'), findsNothing);
       },
     );
@@ -1435,11 +1435,197 @@ void main() {
 
         // Resume -> must lock using the proactively captured synchronous baseline!
         tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-        await _waitForFinder(tester, find.text('Unlock NativeTavern Vault'));
+        await _waitForFinder(tester, find.text('Unlock Sanctum Vault'));
         await tester.pumpAndSettle();
 
-        expect(find.text('Unlock NativeTavern Vault'), findsOneWidget);
+        expect(find.text('Unlock Sanctum Vault'), findsOneWidget);
         expect(find.text('PROACTIVE_RT_UNLOCKED'), findsNothing);
+      },
+    );
+  });
+
+  group('H7: Device-credential authentication before vault wipe', () {
+    test('AndroidSecurityChannel.authenticateDeviceCredentials maps outcomes and fails closed on errors',
+        () async {
+      const channel = MethodChannel(AndroidSecurityChannel.channelName);
+      String? mockResponse;
+      bool throwPlatformError = false;
+      bool throwMissingPlugin = false;
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        if (call.method ==
+            AndroidSecurityChannel.authenticateDeviceCredentialsMethod) {
+          if (throwMissingPlugin) {
+            throw MissingPluginException();
+          }
+          if (throwPlatformError) {
+            throw PlatformException(code: 'AUTH_ERROR');
+          }
+          return mockResponse;
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null);
+      });
+
+      const security = AndroidSecurityChannel();
+      mockResponse = 'authenticated';
+      expect(
+        await security.authenticateDeviceCredentials(
+          title: 'Confirm',
+          reason: 'Wipe',
+        ),
+        DeviceCredentialAuthResult.authenticated,
+      );
+
+      mockResponse = 'noDeviceLock';
+      expect(
+        await security.authenticateDeviceCredentials(
+          title: 'Confirm',
+          reason: 'Wipe',
+        ),
+        DeviceCredentialAuthResult.noDeviceLock,
+      );
+
+      mockResponse = 'cancelled';
+      expect(
+        await security.authenticateDeviceCredentials(
+          title: 'Confirm',
+          reason: 'Wipe',
+        ),
+        DeviceCredentialAuthResult.cancelled,
+      );
+
+      mockResponse = 'unexpected';
+      expect(
+        await security.authenticateDeviceCredentials(
+          title: 'Confirm',
+          reason: 'Wipe',
+        ),
+        DeviceCredentialAuthResult.cancelled,
+      );
+
+      throwPlatformError = true;
+      expect(
+        await security.authenticateDeviceCredentials(
+          title: 'Confirm',
+          reason: 'Wipe',
+        ),
+        DeviceCredentialAuthResult.cancelled,
+      );
+
+      throwPlatformError = false;
+      throwMissingPlugin = true;
+      expect(
+        await security.authenticateDeviceCredentials(
+          title: 'Confirm',
+          reason: 'Wipe',
+        ),
+        DeviceCredentialAuthResult.unsupported,
+      );
+    });
+
+    testWidgets(
+      'VaultGateApp aborts wipe and preserves vault when device credential auth is cancelled, and wipes when authenticated',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1000, 1400);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+        const channel = MethodChannel(AndroidSecurityChannel.channelName);
+        var authOutcome = 'cancelled';
+        var authCalls = 0;
+
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, (call) async {
+          if (call.method ==
+              AndroidSecurityChannel.authenticateDeviceCredentialsMethod) {
+            authCalls++;
+            return authOutcome;
+          }
+          if (call.method == AndroidSecurityChannel.setFlagSecureMethod) {
+            return true;
+          }
+          return null;
+        });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(channel, null);
+        });
+
+        final tempDir = Directory.systemTemp.createTempSync('vault_h7_wipe_');
+        addTearDown(() {
+          if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+        });
+        SharedPreferences.setMockInitialValues(<String, Object>{
+          'builtin_worldinfos_loaded': true,
+        });
+        final prefs = await SharedPreferences.getInstance();
+        final fakeCipher = _RenameAwareFakeCipher();
+        final vaultService = VaultService(
+          tempDir.path,
+          databaseOpener: fakeCipher.open,
+          prefs: prefs,
+          kdfIterations: testIterations,
+        );
+
+        VaultController? capturedController;
+        await tester.pumpWidget(
+          VaultGateApp(
+            vaultService: vaultService,
+            prefs: prefs,
+            unlockedAppBuilder: (_) => MaterialApp(
+              home: Scaffold(
+                body: Consumer(
+                  builder: (context, ref, _) {
+                    capturedController = ref.watch(vaultControllerProvider);
+                    return const Text('H7_UNLOCKED');
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.enterText(
+          find.byKey(const Key('vault-passphrase-field')),
+          'DeviceLockGuard!2026',
+        );
+        await tester.enterText(
+          find.byKey(const Key('vault-confirm-field')),
+          'DeviceLockGuard!2026',
+        );
+        await tester.tap(find.byKey(const Key('vault-ack-checkbox')));
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('vault-submit-button')));
+        await tester.pump();
+        await _waitForFinder(tester, find.text('H7_UNLOCKED'));
+        await tester.pumpAndSettle();
+
+        expect(capturedController, isNotNull);
+        expect(vaultService.vaultFile.existsSync(), isTrue);
+
+        // 1. Cancelled device auth MUST abort wipe and preserve vault files.
+        await expectLater(
+          capturedController!.wipeVault(),
+          throwsA(isA<VaultWipeCancelledException>()),
+        );
+        expect(authCalls, 1);
+        expect(vaultService.vaultFile.existsSync(), isTrue);
+        expect(find.text('H7_UNLOCKED'), findsOneWidget);
+
+        // 2. Successful device auth proceeds with wipe cleanly.
+        authOutcome = 'authenticated';
+        await tester.runAsync(() => capturedController!.wipeVault());
+        await tester.pumpAndSettle();
+        expect(authCalls, 2);
+        expect(vaultService.vaultFile.existsSync(), isFalse);
       },
     );
   });

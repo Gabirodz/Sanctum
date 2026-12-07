@@ -20,7 +20,7 @@ LAN `http://` policy was not decided by the user. The implemented default is: bl
 
 Five subagents worked in parallel on disjoint files. Each ran its own test files and reported them passing. No full-suite run has happened.
 
-1. **Shared policy**: [endpoint_security_policy.dart](../lib/core/security/endpoint_security_policy.dart) has `EndpointSecurityPolicy`, `LanHttpAllowlistStore`, `CleartextHttpBlockedException`, `UnsafeRemoteUrlException` and `fetchPublicHttpsBytes`. Written by the coordinator.
+1. **Shared policy**: [endpoint_security_policy.dart](../../../lib/core/security/endpoint_security_policy.dart) has `EndpointSecurityPolicy`, `LanHttpAllowlistStore`, `CleartextHttpBlockedException`, `UnsafeRemoteUrlException` and `fetchPublicHttpsBytes`. Written by the coordinator.
 2. **Backup / restore** (S1, S2, S3, S4, S28, S29): `database_backup_service.dart`, `cloud_backup_service.dart`, `sprite_service.dart`, `tts_service.dart`, `ai_preset_providers.dart`, `ai_presets_screen.dart`, `settings_providers.dart`, `chat_export_service.dart`, `prompt_manager_screen.dart` and the three backup UI files. New test: `test/backup_restore_security_test.dart`.
 3. **Venice attestation** (S6, S15, S16, S27, T-6): `venice_e2ee.dart`, new `venice_tofu_pin_store.dart`, `venice_tee_service.dart`, `llm_service.dart`, `venice_security_providers.dart`, `venice_security_inspector_sheet.dart`. New test: `test/venice_tofu_and_qe_identity_test.dart`.
    - Intel TD_QE identity was fetched from Intel PCS on 2026-12-06: mrsigner `dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c5`, isvprodid 2, minimum isvsvn enforced = 1 (latest published is 4).

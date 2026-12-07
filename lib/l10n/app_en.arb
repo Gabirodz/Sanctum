@@ -1,6 +1,6 @@
 {
   "@@locale": "en",
-  "appTitle": "NativeTavern",
+  "appTitle": "Sanctum",
   "@appTitle": {
     "description": "The application title"
   },
@@ -420,9 +420,9 @@
   "@jsonlSillyTavernFormat": {
     "description": "JSONL SillyTavern format description"
   },
-  "jsonNativeTavernFormat": "JSON (NativeTavern format)",
+  "jsonNativeTavernFormat": "JSON (Sanctum format)",
   "@jsonNativeTavernFormat": {
-    "description": "JSON NativeTavern format description"
+    "description": "JSON Sanctum format description"
   },
   "importNote": "Note: Imported messages will be added to the current chat.",
   "@importNote": {
@@ -6321,18 +6321,18 @@
   "@chatWithName": {"placeholders": {"name": {"type": "String"}}},
   "noValidCharactersInGroup": "No valid characters in group",
   "aiDataSharingTitle": "Choose how remote AI handles your data",
-  "aiDataSharingIntroduction": "NativeTavern is local-first. When you use a remote AI feature, this device sends the required data directly to the provider you configured. NativeTavern does not proxy or store those requests.",
+  "aiDataSharingIntroduction": "Sanctum stores all your data locally on this device with no Sanctum cloud servers. It does not bundle a built-in on-device LLM; when you chat, this device sends requests directly to the remote AI provider or self-hosted server (such as Ollama or KoboldCpp) that you configure.",
   "aiDataSharingDataTitle": "Data that may be sent",
   "aiDataSharingDataTypes": "- Your messages and relevant chat history\n- Character, persona and system instructions, lorebook, memory and tool inputs\n- Documents used for embeddings\n- Prompts and images used for image generation\n- Audio and text used for speech features",
   "aiDataSharingRecipientsTitle": "Who may receive it",
-  "aiDataSharingRecipients": "Depending on your configuration: Anthropic, an OAI Compatible endpoint you configure, OpenRouter, Google Gemini, DeepSeek, Alibaba Qwen, SiliconFlow, Moonshot/Kimi, Z.AI, MiniMax, Cohere, ElevenLabs, Azure Speech, Volcengine, NovelAI, Pollinations, or another custom endpoint you enter.",
+  "aiDataSharingRecipients": "Depending on your configuration: Venice AI (End-to-End Encrypted), Anthropic, an OAI Compatible endpoint you configure, OpenRouter, Google Gemini, DeepSeek, Alibaba Qwen, SiliconFlow, Moonshot/Kimi, Z.AI, MiniMax, Cohere, ElevenLabs, Azure Speech, Volcengine, NovelAI, Pollinations, or another custom endpoint you enter.",
   "aiDataSharingControlTitle": "Your choice",
-  "aiDataSharingControlDescription": "Remote providers process data under their own privacy policies. Your API credentials stay on this device except when used to authenticate directly with the selected provider. You can change this choice in Settings at any time. Local AI endpoints remain available without consent.",
+  "aiDataSharingControlDescription": "Remote providers process data under their own privacy policies. Your API credentials stay on this device except when used to authenticate directly with the selected provider. You can change this choice in Settings at any time. Choosing \"Local / LAN servers only\" blocks remote cloud APIs while still allowing self-hosted servers on localhost or your local network (e.g. Ollama, KoboldCpp).",
   "allowRemoteAi": "Allow remote AI",
-  "useLocalAiOnly": "Use local AI only",
+  "useLocalAiOnly": "Local / LAN servers only",
   "aiDataSharingSettingsTitle": "Remote AI data sharing",
   "aiDataSharingAllowedDescription": "Allowed for providers and endpoints you configure",
-  "aiDataSharingLocalOnlyDescription": "Blocked; local AI endpoints remain available",
+  "aiDataSharingLocalOnlyDescription": "Blocked; self-hosted localhost / LAN endpoints remain available",
   "plaintextChatExportWarning": "JSON and JSONL exports are not encrypted. Anyone who gets the file, or any app or cloud folder it is shared to, can read the whole conversation. Use Encrypted to protect it with a passphrase.",
   "@plaintextChatExportWarning": {
     "description": "Warning shown in the chat export dialog before a plaintext export"
@@ -6383,7 +6383,7 @@
   "@encryptedChatImportFailed": {
     "description": "Error when an encrypted chat import cannot be decrypted"
   },
-  "encryptedChatFormat": "Encrypted NativeTavern chat (.ntc.enc)",
+  "encryptedChatFormat": "Encrypted Sanctum chat (.ntc.enc)",
   "@encryptedChatFormat": {
     "description": "Supported import format line for encrypted chats"
   }

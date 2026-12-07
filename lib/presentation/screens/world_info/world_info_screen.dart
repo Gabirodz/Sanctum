@@ -701,7 +701,7 @@ class _WorldInfoCard extends StatelessWidget {
         worldInfo,
         shareFile: (file) => SharePlus.instance.share(ShareParams(
           files: [XFile(file.path)],
-          subject: 'NativeTavern World Info: ${worldInfo.name}',
+          subject: 'Sanctum World Info: ${worldInfo.name}',
           sharePositionOrigin: shareOrigin,
         )),
       );

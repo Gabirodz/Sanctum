@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:native_tavern/core/security/vault_key_derivation.dart';
+import 'package:native_tavern/core/security/vault_service.dart';
 import 'package:native_tavern/core/services/initialization_service.dart';
 import 'package:native_tavern/domain/services/cloud_backup_service.dart';
 import 'package:native_tavern/domain/services/database_backup_service.dart';
@@ -9,6 +10,7 @@ import 'package:native_tavern/domain/services/google_drive_service.dart';
 import 'package:native_tavern/l10n/generated/app_localizations.dart';
 import 'package:native_tavern/presentation/providers/cloud_backup_providers.dart';
 import 'package:native_tavern/presentation/theme/app_theme.dart';
+import 'package:native_tavern/presentation/widgets/common/export_passphrase_dialogs.dart';
 
 /// Screen for cloud backup settings (Google Drive & iCloud)
 class CloudBackupScreen extends ConsumerWidget {
@@ -538,13 +540,18 @@ class CloudBackupScreen extends ConsumerWidget {
   }
 
   Future<String?> _promptCreateBackupPassphrase(
-    BuildContext context, {
+    BuildContext context,
+    WidgetRef ref, {
     required String title,
   }) {
+    final vaultController = ref.read(vaultControllerProvider);
     return showDialog<String>(
       context: context,
       barrierDismissible: false,
-      builder: (_) => _CloudBackupPassphraseDialog(title: title),
+      builder: (_) => _CloudBackupPassphraseDialog(
+        title: title,
+        vaultController: vaultController,
+      ),
     );
   }
 
@@ -552,6 +559,7 @@ class CloudBackupScreen extends ConsumerWidget {
     final l10n = AppLocalizations.of(context);
     final passphrase = await _promptCreateBackupPassphrase(
       context,
+      ref,
       title: 'Encrypt iCloud Backup',
     );
     if (passphrase == null || passphrase.isEmpty || !context.mounted) return;
@@ -657,7 +665,8 @@ class CloudBackupScreen extends ConsumerWidget {
           // Get database service
           final db = ref.read(databaseProvider);
           final dbBackupService = DatabaseBackupService(db);
-          final localData = await dbBackupService.exportAllData();
+          final localData =
+              await dbBackupService.exportAllData(advanceSequence: false);
 
           final result = await ref
               .read(cloudBackupOperationProvider.notifier)
@@ -768,6 +777,7 @@ class CloudBackupScreen extends ConsumerWidget {
     final l10n = AppLocalizations.of(context);
     final passphrase = await _promptCreateBackupPassphrase(
       context,
+      ref,
       title: 'Encrypt Google Drive Backup',
     );
     if (passphrase == null || passphrase.isEmpty || !context.mounted) return;
@@ -812,7 +822,8 @@ class CloudBackupScreen extends ConsumerWidget {
           // Get database service
           final db = ref.read(databaseProvider);
           final dbBackupService = DatabaseBackupService(db);
-          final localData = await dbBackupService.exportAllData();
+          final localData =
+              await dbBackupService.exportAllData(advanceSequence: false);
 
           final result = await ref
               .read(cloudBackupOperationProvider.notifier)
@@ -1086,8 +1097,12 @@ class _GoogleDriveBackupTile extends StatelessWidget {
 /// Dialog for creating and confirming an encryption passphrase for cloud backups.
 class _CloudBackupPassphraseDialog extends StatefulWidget {
   final String title;
+  final VaultController? vaultController;
 
-  const _CloudBackupPassphraseDialog({required this.title});
+  const _CloudBackupPassphraseDialog({
+    required this.title,
+    this.vaultController,
+  });
 
   @override
   State<_CloudBackupPassphraseDialog> createState() =>
@@ -1101,6 +1116,7 @@ class _CloudBackupPassphraseDialogState
   final TextEditingController _confirmController = TextEditingController();
   bool _obscurePassphrase = true;
   bool _obscureConfirm = true;
+  bool _isChecking = false;
 
   String get _passphrase => _passphraseController.text;
   String get _confirm => _confirmController.text;
@@ -1127,9 +1143,34 @@ class _CloudBackupPassphraseDialogState
   bool get _hasMismatch => _confirm.isNotEmpty && _confirm != _passphrase;
 
   bool get _canSubmit =>
+      !_isChecking &&
       _passphrase.isNotEmpty &&
       _validationError == null &&
       _confirm == _passphrase;
+
+  Future<void> _handleSubmit() async {
+    if (!_canSubmit) return;
+    final candidate = _passphrase;
+    setState(() => _isChecking = true);
+    try {
+      final proceed = await confirmBackupPassphraseReuseIfNeeded(
+        context,
+        passphrase: candidate,
+        vaultController: widget.vaultController,
+        onProbeComplete: () {
+          if (mounted) setState(() => _isChecking = false);
+        },
+      );
+      if (!mounted) return;
+      if (proceed) {
+        Navigator.pop(context, candidate);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isChecking = false);
+      }
+    }
+  }
 
   @override
   void dispose() {
@@ -1204,13 +1245,18 @@ class _CloudBackupPassphraseDialogState
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(context),
+          onPressed: _isChecking ? null : () => Navigator.pop(context),
           child: Text(l10n.cancel),
         ),
         ElevatedButton(
-          onPressed:
-              _canSubmit ? () => Navigator.pop(context, _passphrase) : null,
-          child: Text(l10n.backup),
+          onPressed: _canSubmit ? _handleSubmit : null,
+          child: _isChecking
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : Text(l10n.backup),
         ),
       ],
     );

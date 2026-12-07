@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:ui';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:native_tavern/data/models/bookmark.dart';
 import 'package:native_tavern/data/models/chat.dart';
 import 'package:native_tavern/data/models/operation_log.dart';
@@ -2637,7 +2638,7 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
       try {
         final file = File(attachment.path);
         if (file.existsSync()) {
-          final bytes = file.readAsBytesSync();
+          final bytes = VaultMediaCipher.instance.readFileSync(file);
           final base64Data = base64Encode(bytes);
           final mimeType = attachment.mimeType ?? 'image/jpeg';
 

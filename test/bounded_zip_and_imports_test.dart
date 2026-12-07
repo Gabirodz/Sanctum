@@ -5,6 +5,7 @@ import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:native_tavern/core/security/bounded_zip.dart';
+import 'package:native_tavern/data/models/character.dart';
 import 'package:native_tavern/domain/services/cloud_backup_service.dart';
 import 'package:native_tavern/domain/services/data_bank_ingestion_service.dart';
 import 'package:native_tavern/domain/services/encrypted_backup_crypto.dart';
@@ -309,6 +310,74 @@ void main() {
         ),
         throwsA(isA<BoundedZipException>()),
       );
+    });
+
+    test('B-Missed-4: ImportService export paths confine avatarPath to avatars directory', () async {
+      final rootDir = await Directory.systemTemp.createTemp('import_avatar_');
+      addTearDown(() => rootDir.delete(recursive: true));
+      final dataDir = Directory(p.join(rootDir.path, 'data'));
+      final avatarsDir = Directory(p.join(dataDir.path, 'avatars'));
+      await avatarsDir.create(recursive: true);
+
+      // Secret file outside avatars directory.
+      final secretFile = File(p.join(dataDir.path, 'vault.sqlite'));
+      final secretBytes = Uint8List.fromList('TOP-SECRET-VAULT-DATA'.codeUnits);
+      await secretFile.writeAsBytes(secretBytes);
+
+      // Valid avatar inside avatars directory.
+      final validAvatar = File(p.join(avatarsDir.path, 'hero.png'));
+      final validBytes = Uint8List.fromList(<int>[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xDE, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+        0x44, 0xAE, 0x42, 0x60, 0x82,
+      ]);
+      await validAvatar.writeAsBytes(validBytes);
+
+      final service = ImportService(dataDir.path);
+      final now = DateTime.utc(2026, 12, 6);
+
+      Character charWithAvatar(String avatarPath) => Character(
+            id: 'c1',
+            name: 'Hero',
+            assets: CharacterAssets(avatarPath: avatarPath),
+            createdAt: now,
+            modifiedAt: now,
+          );
+
+      // 1. Traversal and outside absolute paths are rejected in exportToCharX
+      //    (no avatar.png entry containing secret bytes) and exportToPng.
+      for (final badPath in <String>[
+        '../data/vault.sqlite',
+        'avatars/../vault.sqlite',
+        'vault.sqlite',
+        secretFile.path,
+      ]) {
+        final charx = await service.exportToCharX(charWithAvatar(badPath), null);
+        final decoded = ZipDecoder().decodeBytes(charx);
+        expect(
+          decoded.files.any((f) => f.name == 'avatar.png'),
+          isFalse,
+          reason: 'Rejected avatarPath "$badPath" must not be packed into CharX',
+        );
+
+        final png = await service.exportToPng(charWithAvatar(badPath), null);
+        expect(
+          String.fromCharCodes(png),
+          isNot(contains('TOP-SECRET-VAULT-DATA')),
+          reason: 'Rejected avatarPath "$badPath" must not leak into PNG export',
+        );
+      }
+
+      // 2. Relative path inside avatars/ succeeds.
+      final validCharx =
+          await service.exportToCharX(charWithAvatar('avatars/hero.png'), null);
+      final validArchive = ZipDecoder().decodeBytes(validCharx);
+      final avatarEntry =
+          validArchive.files.firstWhere((f) => f.name == 'avatar.png');
+      expect(avatarEntry.content, equals(validBytes));
     });
   });
 }

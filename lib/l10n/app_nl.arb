@@ -1,7 +1,7 @@
 {
   "@@locale": "nl",
   
-  "appTitle": "NativeTavern",
+  "appTitle": "Sanctum",
   "home": "Home",
   "characters": "Personages",
   "settings": "Instellingen",
@@ -89,7 +89,7 @@
   "importChatHistory": "Importeer chatgeschiedenis uit bestand",
   "supportedFormats": "Ondersteunde formaten:",
   "jsonlSillyTavernFormat": "JSONL (SillyTavern-formaat)",
-  "jsonNativeTavernFormat": "JSON (NativeTavern-formaat)",
+  "jsonNativeTavernFormat": "JSON (Sanctum-formaat)",
   "importNote": "Opmerking: Geïmporteerde berichten worden toegevoegd aan de huidige chat.",
   "chooseFile": "Kies Bestand",
   "noFileSelected": "Geen bestand geselecteerd of ongeldig formaat",
@@ -283,7 +283,7 @@
   "availableCommands": "Beschikbare commando's:",
   "commandHelp": "Typ / om beschikbare commando's te zien",
   "aiDataSharingTitle": "Kies hoe externe AI je gegevens verwerkt",
-  "aiDataSharingIntroduction": "NativeTavern werkt lokaal waar mogelijk. Bij gebruik van externe AI stuurt dit apparaat de benodigde gegevens rechtstreeks naar de ingestelde provider. NativeTavern leidt die verzoeken niet door en slaat ze niet op.",
+  "aiDataSharingIntroduction": "Sanctum werkt lokaal waar mogelijk. Bij gebruik van externe AI stuurt dit apparaat de benodigde gegevens rechtstreeks naar de ingestelde provider. Sanctum leidt die verzoeken niet door en slaat ze niet op.",
   "aiDataSharingDataTitle": "Gegevens die kunnen worden verzonden",
   "aiDataSharingDataTypes": "- Je berichten en relevante chatgeschiedenis\n- Personage-, persona- en systeeminstructies, lorebook, geheugen en toolinvoer\n- Documenten voor embeddings\n- Prompts en afbeeldingen voor beeldgeneratie\n- Audio en tekst voor spraakfuncties",
   "aiDataSharingRecipientsTitle": "Mogelijke ontvangers",
