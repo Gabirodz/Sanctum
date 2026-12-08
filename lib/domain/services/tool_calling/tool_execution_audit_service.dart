@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:native_tavern/domain/models/built_in_tool.dart';
 import 'package:native_tavern/domain/models/tool_calling.dart';
 import 'package:path/path.dart' as p;
@@ -108,10 +109,20 @@ final class FileToolExecutionAuditRepository
     implements ToolExecutionAuditRepository {
   static const _relativePath = 'audit/tool_executions.jsonl';
 
+  /// Hard size and entry caps for log rotation (matching external-call audit).
+  static const int defaultMaxFileBytes = 1024 * 1024; // 1 MiB
+  static const int defaultMaxEntries = 2000;
+
   final String dataPath;
+  final int maxFileBytes;
+  final int maxEntries;
   Future<void> _writeTail = Future<void>.value();
 
-  FileToolExecutionAuditRepository({required this.dataPath});
+  FileToolExecutionAuditRepository({
+    required this.dataPath,
+    this.maxFileBytes = defaultMaxFileBytes,
+    this.maxEntries = defaultMaxEntries,
+  });
 
   File get _file => File(p.join(dataPath, _relativePath));
 
@@ -119,15 +130,74 @@ final class FileToolExecutionAuditRepository
   Future<void> record(ToolExecutionAuditRecord record) {
     final operation = _writeTail.then((_) async {
       final file = _file;
+      final String encoded;
+      try {
+        encoded = VaultMediaCipher.instance.encryptAuditLine(
+          jsonEncode(record.toJson()),
+        );
+      } on VaultMediaLockedException {
+        return; // Vault locked mid-call: drop rather than write plaintext.
+      }
       await file.parent.create(recursive: true);
       await file.writeAsString(
-        '${jsonEncode(record.toJson())}\n',
+        '$encoded\n',
         mode: FileMode.append,
         flush: true,
       );
+      await _rotateIfNeeded(file);
     });
     _writeTail = operation.catchError((Object _) {});
     return operation;
+  }
+
+  Future<void> _rotateIfNeeded(File file) async {
+    if (!file.existsSync()) return;
+    final length = await file.length();
+    if (length <= maxFileBytes) return;
+
+    final lines = await _readBoundedTailLines(file, maxBytes: maxFileBytes * 2);
+    final keepTarget = (maxEntries ~/ 2).clamp(1, maxEntries);
+    final kept = <String>[];
+    var keptBytes = 0;
+    final halfByteBudget = (maxFileBytes ~/ 2).clamp(256, maxFileBytes);
+
+    for (final line in lines.reversed) {
+      if (line.trim().isEmpty) continue;
+      final lineBytes = utf8.encode(line).length + 1;
+      if (kept.length >= keepTarget || keptBytes + lineBytes > halfByteBudget) {
+        break;
+      }
+      kept.add(line);
+      keptBytes += lineBytes;
+    }
+
+    final rotatedContent =
+        kept.isEmpty ? '' : '${kept.reversed.join('\n')}\n';
+    final tempFile = File('${file.path}.tmp');
+    await tempFile.writeAsString(rotatedContent, flush: true);
+    await tempFile.rename(file.path);
+  }
+
+  Future<List<String>> _readBoundedTailLines(
+    File file, {
+    required int maxBytes,
+  }) async {
+    final length = await file.length();
+    if (length <= 0) return const [];
+    final startOffset = length > maxBytes ? length - maxBytes : 0;
+    final raf = await file.open(mode: FileMode.read);
+    try {
+      await raf.setPosition(startOffset);
+      final bytes = await raf.read(length - startOffset);
+      final decoded = utf8.decode(bytes, allowMalformed: true);
+      final lines = const LineSplitter().convert(decoded);
+      if (startOffset > 0 && lines.isNotEmpty) {
+        return lines.sublist(1);
+      }
+      return lines;
+    } finally {
+      await raf.close();
+    }
   }
 
   @override
@@ -137,14 +207,17 @@ final class FileToolExecutionAuditRepository
     final file = _file;
     if (!file.existsSync()) return const [];
 
+    final lines = await _readBoundedTailLines(file, maxBytes: maxFileBytes * 2);
     final records = <ToolExecutionAuditRecord>[];
-    for (final line in (await file.readAsLines()).reversed) {
+    for (final line in lines.reversed) {
       if (records.length >= limit) break;
       if (line.trim().isEmpty) continue;
+      final decrypted = VaultMediaCipher.instance.decryptAuditLine(line);
+      if (decrypted == null) continue;
       try {
         records.add(
           ToolExecutionAuditRecord.fromJson(
-            jsonDecode(line) as Map<String, dynamic>,
+            jsonDecode(decrypted) as Map<String, dynamic>,
           ),
         );
       } on FormatException {

@@ -3,6 +3,7 @@ import 'package:drift/drift.dart';
 import 'package:flutter/foundation.dart';
 import 'package:native_tavern/core/security/vault_key_derivation.dart';
 import 'package:native_tavern/core/security/vault_media_cipher.dart';
+import 'package:native_tavern/domain/services/venice/venice_intel_crl_service.dart';
 import 'package:native_tavern/data/database/database.dart';
 import 'package:native_tavern/domain/services/database_backup_v15_adapter.dart';
 import 'package:native_tavern/domain/services/encrypted_backup_crypto.dart';
@@ -73,7 +74,8 @@ class DatabaseBackupService {
             .where(
               (g) =>
                   g.key != backupSequenceStateKey &&
-                  g.key != VaultMediaCipher.mediaKeyStateKey,
+                  g.key != VaultMediaCipher.mediaKeyStateKey &&
+                  g.key != VeniceIntelCrlStore.globalStateKey,
             )
             .map((g) => _redactGlobalStateSecrets(g.toJson()))
             .toList(),
@@ -116,18 +118,24 @@ class DatabaseBackupService {
         );
   }
 
+  /// Upper bound for an accepted backup sequence. A crafted backup with a huge
+  /// value (e.g. 2^63-1) would otherwise overflow the next increment and
+  /// silently disable rollback detection (B-9).
+  static const int _maxBackupSequence = 1 << 40;
+
   static int? _extractBackupSequence(Map<String, dynamic> data) {
     final raw = data['backupSequence'] ??
         (data['data'] is Map ? (data['data'] as Map)['backupSequence'] : null);
-    if (raw is int && raw > 0) return raw;
-    if (raw is num && raw.toInt() > 0 && raw == raw.toInt()) {
-      return raw.toInt();
+    int? value;
+    if (raw is int) {
+      value = raw;
+    } else if (raw is num && raw.isFinite && raw == raw.toInt()) {
+      value = raw.toInt();
+    } else if (raw is String) {
+      value = int.tryParse(raw.trim());
     }
-    if (raw is String) {
-      final parsed = int.tryParse(raw.trim());
-      if (parsed != null && parsed > 0) return parsed;
-    }
-    return null;
+    if (value == null || value <= 0 || value > _maxBackupSequence) return null;
+    return value;
   }
 
   /// Exports all database data inside an authenticated AES-256-GCM encrypted
@@ -566,6 +574,35 @@ class DatabaseBackupService {
     return map;
   }
 
+  /// Drops restored attachment entries whose path contains traversal segments
+  /// or does not live inside an expected `attachments/` or `chat_images/`
+  /// subdirectory (UC2-1).
+  static String? _sanitizeRestoredAttachmentsJson(String? rawJson) {
+    if (rawJson == null || rawJson.trim().isEmpty) return rawJson;
+    try {
+      final decoded = jsonDecode(rawJson);
+      if (decoded is! List) return '[]';
+      final kept = <dynamic>[];
+      for (final item in decoded) {
+        if (item is! Map) continue;
+        final pathValue = item['path']?.toString().trim() ?? '';
+        if (pathValue.isEmpty) continue;
+        final normalized = pathValue.replaceAll('\\', '/');
+        final segments = normalized.split('/');
+        if (segments.any((s) => s == '..')) continue;
+        final inAllowedDir = normalized.contains('/attachments/') ||
+            normalized.startsWith('attachments/') ||
+            normalized.contains('/chat_images/') ||
+            normalized.startsWith('chat_images/');
+        if (!inAllowedDir) continue;
+        kept.add(item);
+      }
+      return jsonEncode(kept);
+    } catch (_) {
+      return '[]';
+    }
+  }
+
   /// Safely parse a DateTime from various formats (String or int timestamp)
   DateTime? _parseDateTime(dynamic value) {
     if (value == null) return null;
@@ -918,23 +955,35 @@ class DatabaseBackupService {
         }
       }
 
+      final rawAttachments = json['attachmentsJson'] ?? json['attachments_json'];
+      final sanitizedAttachmentsJson = _sanitizeRestoredAttachmentsJson(
+        rawAttachments is String ? rawAttachments : null,
+      );
+      final sanitizedJson = <String, dynamic>{
+        ...json,
+        if (json.containsKey('attachmentsJson'))
+          'attachmentsJson': sanitizedAttachmentsJson,
+        if (json.containsKey('attachments_json'))
+          'attachments_json': sanitizedAttachmentsJson,
+      };
+
       final existing = await (_db.select(_db.messages)
             ..where((t) => t.id.equals(id)))
           .getSingleOrNull();
 
       try {
         if (existing == null) {
-          await _db.into(_db.messages).insert(Message.fromJson(json));
+          await _db.into(_db.messages).insert(Message.fromJson(sanitizedJson));
           added++;
         } else if (mode == ImportMode.replace) {
           await (_db.update(_db.messages)..where((t) => t.id.equals(id)))
-              .write(Message.fromJson(json).toCompanion(true));
+              .write(Message.fromJson(sanitizedJson).toCompanion(true));
           updated++;
         } else if (mode == ImportMode.merge) {
           final backupTime = _parseDateTime(json['timestamp']);
           if (backupTime != null && backupTime.isAfter(existing.timestamp)) {
             await (_db.update(_db.messages)..where((t) => t.id.equals(id)))
-                .write(Message.fromJson(json).toCompanion(true));
+                .write(Message.fromJson(sanitizedJson).toCompanion(true));
             updated++;
           } else {
             skipped++;
@@ -1184,7 +1233,10 @@ class DatabaseBackupService {
             if (providerDiffers) 'model': existing.model,
           };
         } else {
-          json = {...json, 'apiKey': null};
+          // UC2-7: When endpoint import is disabled, never insert new untrusted
+          // llm_configs rows carrying attacker-chosen endpoints or providers.
+          skipped++;
+          continue;
         }
       } else if (existing?.apiKey != null && json['apiKey'] == null) {
         final incomingProvider = json['provider']?.toString();

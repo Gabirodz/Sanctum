@@ -454,9 +454,23 @@ class _RpgStateDraft {
         'Cannot execute dice expression `${spec.expression}`.',
       );
     }
-    final count = int.parse(match.group(1)!);
-    final sides = int.parse(match.group(2)!);
-    final modifier = int.tryParse(match.group(3) ?? '') ?? 0;
+    final count = int.tryParse(match.group(1)!);
+    final sides = int.tryParse(match.group(2)!);
+    final modifier =
+        match.group(3) == null ? 0 : int.tryParse(match.group(3)!);
+    if (count == null ||
+        sides == null ||
+        modifier == null ||
+        count < 1 ||
+        count > 100 ||
+        sides < 2 ||
+        sides > 10000 ||
+        modifier.abs() > 10000) {
+      throw RpgRuleViolation(
+        'invalid_dice_expression',
+        'Dice expression `${spec.expression}` exceeds allowed bounds.',
+      );
+    }
     final values = <int>[];
     for (var index = 0; index < count; index++) {
       randomState = _nextRandomState(randomState);

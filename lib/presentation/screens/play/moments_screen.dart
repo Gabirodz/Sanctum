@@ -2,6 +2,8 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:native_tavern/core/security/safe_network_image_provider.dart';
+import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:native_tavern/core/security/vault_file_image_provider.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -805,7 +807,9 @@ class _MomentPhotoPreviewState extends State<_MomentPhotoPreview> {
           return;
         }
       }
-      await Gal.putImage(widget.image.path, album: 'Sanctum').timeout(
+      final decryptedBytes =
+          await VaultMediaCipher.instance.readFile(widget.image);
+      await Gal.putImageBytes(decryptedBytes, album: 'Sanctum').timeout(
         const Duration(seconds: 15),
       );
       if (context.mounted) {
@@ -867,8 +871,8 @@ class _SquareAvatar extends StatelessWidget {
         errorBuilder: (_, __, ___) => _Initial(initial),
       );
     } else if (safeRemoteUrl != null) {
-      child = Image.network(
-        safeRemoteUrl,
+      child = Image(
+        image: SafeNetworkImageProvider(safeRemoteUrl),
         fit: BoxFit.cover,
         errorBuilder: (_, __, ___) => _Initial(initial),
       );

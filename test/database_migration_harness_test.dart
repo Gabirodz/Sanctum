@@ -304,7 +304,14 @@ void main() {
       expected.tables['global_states']!.map((row) => row['key']),
       ['active_config'],
     );
-    expect(actual.tables['global_states'], isEmpty);
+    // B-9: a restore advances the local vault_backup_sequence to the
+    // backup's sequence; that bookkeeping row is expected.
+    expect(
+      (actual.tables['global_states']! as List)
+          .map((row) => (row as Map)['key'])
+          .where((key) => key != DatabaseBackupService.backupSequenceStateKey),
+      isEmpty,
+    );
     Map<String, Object?> withoutGlobalStates(Map<String, Object?> tables) =>
         Map<String, Object?>.of(tables)..remove('global_states');
     expect(

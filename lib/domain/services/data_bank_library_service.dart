@@ -2,8 +2,10 @@
 // ignore_for_file: avoid_slow_async_io
 
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:native_tavern/data/models/data_bank.dart';
 import 'package:native_tavern/domain/repositories/data_bank_repository.dart';
 import 'package:native_tavern/domain/services/data_bank_ingestion_service.dart';
@@ -178,6 +180,59 @@ final class FileDataBankManagedFileStore implements DataBankManagedFileStore {
     DataBankIdFactory? idFactory,
   }) : _idFactory = idFactory ?? const Uuid().v4;
 
+  static final RegExp _safeSegmentPattern = RegExp(r'^[A-Za-z0-9._-]+$');
+
+  static String _validateStorageSegment(String segment, String label) {
+    final trimmed = segment.trim();
+    if (trimmed.isEmpty ||
+        trimmed == '.' ||
+        trimmed == '..' ||
+        trimmed.contains('..') ||
+        trimmed.contains('/') ||
+        trimmed.contains('\\') ||
+        !_safeSegmentPattern.hasMatch(trimmed)) {
+      throw ArgumentError.value(segment, label, 'Unsafe storage identifier.');
+    }
+    return trimmed;
+  }
+
+  Directory _containedDocumentDir(String documentId) {
+    final safeDocId = _validateStorageSegment(documentId, 'documentId');
+    final rootPath = path.normalize(root.absolute.path);
+    final targetPath = path.normalize(path.join(rootPath, safeDocId));
+    if (!path.isWithin(rootPath, targetPath)) {
+      throw ArgumentError.value(
+        documentId,
+        'documentId',
+        'Document directory escapes Data Bank storage root.',
+      );
+    }
+    return Directory(targetPath);
+  }
+
+  Directory _containedVersionDir(String documentId, String versionId) {
+    final docDir = _containedDocumentDir(documentId);
+    final safeVerId = _validateStorageSegment(versionId, 'versionId');
+    final docPath = path.normalize(docDir.absolute.path);
+    final targetPath = path.normalize(path.join(docPath, safeVerId));
+    if (!path.isWithin(docPath, targetPath)) {
+      throw ArgumentError.value(
+        versionId,
+        'versionId',
+        'Version directory escapes Data Bank document directory.',
+      );
+    }
+    return Directory(targetPath);
+  }
+
+  static int _maxAllowedSourceBytesForExtension(String extension) {
+    return switch (extension.toLowerCase()) {
+      '.pdf' => DataBankIngestionService.defaultMaxPdfDocumentBytes,
+      '.epub' => DataBankIngestionService.defaultMaxEpubCompressedBytes,
+      _ => DataBankIngestionService.defaultMaxTextDocumentBytes,
+    };
+  }
+
   @override
   Future<DataBankManagedSource> storeSource({
     required File source,
@@ -190,32 +245,42 @@ final class FileDataBankManagedFileStore implements DataBankManagedFileStore {
         'Source file does not exist: ${source.path}',
       );
     }
-    final versionDirectory = Directory(
-      path.join(root.path, documentId, versionId),
-    );
-    await versionDirectory.create(recursive: true);
     final extension = path.extension(source.path).toLowerCase();
+    final maxBytes = _maxAllowedSourceBytesForExtension(extension);
+    final declaredLength = await source.length();
+    if (declaredLength > maxBytes) {
+      throw DataBankIngestionException(
+        DataBankIngestionFailureCode.corruptDocument,
+        'Source file exceeds the maximum allowed size of $maxBytes bytes.',
+      );
+    }
+    final versionDirectory = _containedVersionDir(documentId, versionId);
+    await versionDirectory.create(recursive: true);
     final destination = File(
       path.join(versionDirectory.path, 'source$extension'),
     );
-    final temporary = File('${destination.path}.importing');
-    try {
-      await source.openRead().pipe(temporary.openWrite());
-      if (await destination.exists()) await destination.delete();
-      await temporary.rename(destination.path);
-      final digest = await sha256.bind(destination.openRead()).first;
-      return DataBankManagedSource(
-        file: destination,
-        byteSize: await destination.length(),
-        contentHash: DataBankContentHash(
-          algorithm: DataBankHashAlgorithm.sha256,
-          digest: digest.toString(),
-        ),
-      );
-    } catch (_) {
-      if (await temporary.exists()) await temporary.delete();
-      rethrow;
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in source.openRead()) {
+      if (builder.length + chunk.length > maxBytes) {
+        throw DataBankIngestionException(
+          DataBankIngestionFailureCode.corruptDocument,
+          'Source file exceeds the maximum allowed size of $maxBytes bytes.',
+        );
+      }
+      builder.add(chunk);
     }
+    final plaintextBytes = builder.takeBytes();
+    final digest = sha256.convert(plaintextBytes);
+    // UC2-3: Store Data Bank source files encrypted at rest via VaultMediaCipher.
+    await VaultMediaCipher.instance.writeFile(destination, plaintextBytes);
+    return DataBankManagedSource(
+      file: destination,
+      byteSize: plaintextBytes.length,
+      contentHash: DataBankContentHash(
+        algorithm: DataBankHashAlgorithm.sha256,
+        digest: digest.toString(),
+      ),
+    );
   }
 
   @override
@@ -223,7 +288,7 @@ final class FileDataBankManagedFileStore implements DataBankManagedFileStore {
     required String documentId,
     required String versionId,
   }) async {
-    final directory = Directory(path.join(root.path, documentId, versionId));
+    final directory = _containedVersionDir(documentId, versionId);
     if (!await directory.exists()) return null;
     await for (final entry in directory.list()) {
       if (entry is File &&
@@ -237,7 +302,7 @@ final class FileDataBankManagedFileStore implements DataBankManagedFileStore {
 
   @override
   Future<List<String>> listManagedPaths(String documentId) async {
-    final directory = Directory(path.join(root.path, documentId));
+    final directory = _containedDocumentDir(documentId);
     if (!await directory.exists()) return const [];
     final paths = <String>[];
     await for (final entry in directory.list(recursive: true)) {
@@ -249,14 +314,15 @@ final class FileDataBankManagedFileStore implements DataBankManagedFileStore {
 
   @override
   Future<DataBankStagedFileDeletion> stageDeletion(String documentId) async {
-    final original = Directory(path.join(root.path, documentId));
+    final safeDocId = _validateStorageSegment(documentId, 'documentId');
+    final original = _containedDocumentDir(safeDocId);
     if (!await original.exists()) {
       return DataBankStagedFileDeletion._(null, null);
     }
     final trash = Directory(path.join(root.path, '.trash'));
     await trash.create(recursive: true);
     final staged = Directory(
-      path.join(trash.path, '$documentId-${_idFactory()}'),
+      path.join(trash.path, '$safeDocId-${_idFactory()}'),
     );
     await original.rename(staged.path);
     return DataBankStagedFileDeletion._(original, staged);

@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:file_picker/file_picker.dart';
+import 'dart:convert';
 import 'dart:io';
+import 'package:native_tavern/core/security/bounded_zip.dart';
 import 'package:native_tavern/data/models/regex_script.dart';
 import 'package:native_tavern/domain/services/regex_service.dart';
 import 'package:native_tavern/presentation/providers/regex_providers.dart';
@@ -378,11 +380,30 @@ class RegexSettingsScreen extends ConsumerWidget {
         type: FileType.custom,
         allowedExtensions: ['json'],
         allowMultiple: false,
+        withData: false,
       );
 
-      if (result != null && result.files.single.path != null) {
-        final file = File(result.files.single.path!);
-        final jsonContent = await file.readAsString();
+      if (result != null && result.files.isNotEmpty) {
+        const maxRegexImportBytes = 2 * 1024 * 1024;
+        final picked = result.files.single;
+        final String jsonContent;
+        if (picked.path != null) {
+          final bytes = await BoundedZipReader.readFileWithCap(
+            File(picked.path!),
+            maxBytes: maxRegexImportBytes,
+            label: 'regex scripts',
+          );
+          jsonContent = utf8.decode(bytes);
+        } else if (picked.bytes != null) {
+          if (picked.bytes!.length > maxRegexImportBytes) {
+            throw const FormatException(
+              'Regex script file exceeds the maximum allowed size (2 MiB).',
+            );
+          }
+          jsonContent = utf8.decode(picked.bytes!);
+        } else {
+          return;
+        }
 
         final count = await ref
             .read(globalRegexScriptsProvider.notifier)

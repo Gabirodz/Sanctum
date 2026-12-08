@@ -1,5 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/vault_secret_settings_store.dart';
+import 'package:native_tavern/core/services/initialization_service.dart';
+import 'package:native_tavern/data/database/database.dart' hide Character;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../data/models/chat_statistics.dart';
 import '../../data/models/chat.dart';
@@ -14,22 +18,38 @@ const _appStatsKey = 'app_statistics';
 /// Key prefix for chat statistics
 const _chatStatsPrefix = 'chat_stats_';
 
+AppDatabase? _tryWatchStatsDb(Ref ref) {
+  try {
+    return ref.watch(databaseProvider);
+  } on UnimplementedError {
+    return null;
+  }
+}
+
 /// Provider for app-wide statistics
 final appStatisticsProvider = StateNotifierProvider<AppStatisticsNotifier, AppStatistics>((ref) {
   final prefs = ref.watch(sharedPreferencesProvider);
-  return AppStatisticsNotifier(prefs);
+  return AppStatisticsNotifier(prefs, db: _tryWatchStatsDb(ref));
 });
 
-/// Notifier for app statistics
+/// Notifier for app statistics (stored in SQLCipher vault, UC2-3)
 class AppStatisticsNotifier extends StateNotifier<AppStatistics> {
   final SharedPreferences _prefs;
+  final AppDatabase? _db;
 
-  AppStatisticsNotifier(this._prefs) : super(const AppStatistics()) {
-    _load();
+  AppStatisticsNotifier(this._prefs, {AppDatabase? db})
+      : _db = db,
+        super(const AppStatistics()) {
+    unawaited(_load());
   }
 
-  void _load() {
-    final json = _prefs.getString(_appStatsKey);
+  Future<void> _load() async {
+    final json = await VaultSecretSettingsStore.readVaultString(
+      storageKey: _appStatsKey,
+      db: _db,
+      prefs: _prefs,
+    );
+    if (!mounted) return;
     if (json != null) {
       try {
         state = AppStatistics.fromJson(jsonDecode(json) as Map<String, dynamic>);
@@ -37,16 +57,21 @@ class AppStatisticsNotifier extends StateNotifier<AppStatistics> {
         // Ignore parse errors, use default
       }
     }
-    
+
     // Set first used date if not set
     if (state.appFirstUsed == null) {
       state = state.copyWith(appFirstUsed: DateTime.now());
-      _save();
+      await _save();
     }
   }
 
   Future<void> _save() async {
-    await _prefs.setString(_appStatsKey, jsonEncode(state.toJson()));
+    await VaultSecretSettingsStore.writeVaultString(
+      storageKey: _appStatsKey,
+      value: jsonEncode(state.toJson()),
+      db: _db,
+      prefs: _prefs,
+    );
   }
 
   /// Record a new generation
@@ -99,21 +124,28 @@ class AppStatisticsNotifier extends StateNotifier<AppStatistics> {
 /// Provider for chat-specific statistics
 final chatStatisticsProvider = StateNotifierProviderFamily<ChatStatisticsNotifier, ChatStatistics, String>((ref, chatId) {
   final prefs = ref.watch(sharedPreferencesProvider);
-  return ChatStatisticsNotifier(prefs, chatId);
+  return ChatStatisticsNotifier(prefs, chatId, db: _tryWatchStatsDb(ref));
 });
 
-/// Notifier for chat statistics
+/// Notifier for chat statistics (stored in SQLCipher vault, UC2-3)
 class ChatStatisticsNotifier extends StateNotifier<ChatStatistics> {
   final SharedPreferences _prefs;
+  final AppDatabase? _db;
   final String _chatId;
 
-  ChatStatisticsNotifier(this._prefs, this._chatId) 
-      : super(ChatStatistics(chatId: _chatId)) {
-    _load();
+  ChatStatisticsNotifier(this._prefs, this._chatId, {AppDatabase? db})
+      : _db = db,
+        super(ChatStatistics(chatId: _chatId)) {
+    unawaited(_load());
   }
 
-  void _load() {
-    final json = _prefs.getString('$_chatStatsPrefix$_chatId');
+  Future<void> _load() async {
+    final json = await VaultSecretSettingsStore.readVaultString(
+      storageKey: '$_chatStatsPrefix$_chatId',
+      db: _db,
+      prefs: _prefs,
+    );
+    if (!mounted) return;
     if (json != null) {
       try {
         state = ChatStatistics.fromJson(jsonDecode(json) as Map<String, dynamic>);
@@ -124,7 +156,12 @@ class ChatStatisticsNotifier extends StateNotifier<ChatStatistics> {
   }
 
   Future<void> _save() async {
-    await _prefs.setString('$_chatStatsPrefix$_chatId', jsonEncode(state.toJson()));
+    await VaultSecretSettingsStore.writeVaultString(
+      storageKey: '$_chatStatsPrefix$_chatId',
+      value: jsonEncode(state.toJson()),
+      db: _db,
+      prefs: _prefs,
+    );
   }
 
   /// Record a new message

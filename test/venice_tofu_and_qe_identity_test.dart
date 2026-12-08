@@ -361,6 +361,7 @@ class _ConfigurableVeniceAdapter implements HttpClientAdapter {
   int mrtdByte = 0x44;
   int rtmr1Byte = 0x66;
   bool bindWrongKeyAddressInQuote = false;
+  String? fixedCompletionId;
   List<String> reasoningChunks = <String>[];
   List<String> contentChunks = <String>['Hello from Venice enclave!'];
   _SigCoverageMode sigCoverageMode = _SigCoverageMode.contentOnly;
@@ -462,11 +463,12 @@ class _ConfigurableVeniceAdapter implements HttpClientAdapter {
       final clientPub =
           options.headers['X-Venice-TEE-Client-Pub-Key']?.toString() ?? '';
       final sse = StringBuffer();
+      final completionId = fixedCompletionId ?? 'chatcmpl-s16-$chatCompletionRequests';
       for (final r in reasoningChunks) {
         final enc = VeniceE2eeCrypto.encryptMessage(r, clientPub);
         sse.writeln(
           'data: ${jsonEncode(<String, dynamic>{
-            'id': 'chatcmpl-s16-1',
+            'id': completionId,
             'choices': <Map<String, dynamic>>[
               <String, dynamic>{
                 'delta': <String, dynamic>{'reasoning_content': enc},
@@ -479,7 +481,7 @@ class _ConfigurableVeniceAdapter implements HttpClientAdapter {
         final enc = VeniceE2eeCrypto.encryptMessage(c, clientPub);
         sse.writeln(
           'data: ${jsonEncode(<String, dynamic>{
-            'id': 'chatcmpl-s16-1',
+            'id': completionId,
             'choices': <Map<String, dynamic>>[
               <String, dynamic>{
                 'delta': <String, dynamic>{'content': enc},
@@ -1478,5 +1480,105 @@ void main() {
         findsOneWidget,
       );
     });
+
+    test('F-1 / F-4: rejects duplicate SSE completion ID replay and isolates endpoints on switch',
+        () async {
+      final adapter = _ConfigurableVeniceAdapter()
+        ..fixedCompletionId = 'chatcmpl-reused-1';
+      addTearDown(adapter.dispose);
+      final service = LLMService(
+        dio: Dio()..httpClientAdapter = adapter,
+        veniceTrustedRootFingerprints: <String>{adapter.rootFingerprint},
+        veniceVerificationClock: () => testNow,
+      );
+
+      // 1. First completion with id 'chatcmpl-reused-1' succeeds.
+      final first = await service.generateWithReasoning(
+        const <Map<String, dynamic>>[
+          <String, dynamic>{'role': 'user', 'content': 'Turn 1'},
+        ],
+        _veniceConfig,
+      );
+      expect(first.content, 'Hello from Venice enclave!');
+
+      // 2. Second completion reusing the same SSE id fails closed.
+      await expectLater(
+        service
+            .generateStreamWithReasoning(
+              const <Map<String, dynamic>>[
+                <String, dynamic>{'role': 'user', 'content': 'Turn 2'},
+              ],
+              _veniceConfig,
+            )
+            .toList(),
+        throwsA(
+          isA<VeniceE2eeSecurityException>().having(
+            (e) => e.code,
+            'code',
+            'duplicate_completion_id',
+          ),
+        ),
+      );
+      expect(service.veniceSecurityState.value.status, VeniceSecurityStatus.failed);
+
+      // 3. F-4: Switching to a different endpoint with the same model clears
+      //    previous failure & records so verifyVeniceEnclave succeeds and
+      //    verifyLastVeniceSignature refuses to call the old endpoint.
+      final altConfig = _veniceConfig.copyWith(
+        apiUrl: 'https://alt.venice.example/api/v1',
+        apiKey: 'alt-endpoint-key',
+      );
+      final altAtt = await service.verifyVeniceEnclave(altConfig);
+      expect(altAtt.policyPassed, isTrue);
+      expect(
+        service.veniceSecurityState.value.status,
+        VeniceSecurityStatus.e2eeVerified,
+      );
+      expect(
+        service.veniceSecurityState.value.signatureStatus,
+        VeniceSignatureStatus.none,
+      );
+
+      final sigCheck = await service.verifyLastVeniceSignature(altConfig);
+      expect(sigCheck.verified, isFalse);
+      expect(sigCheck.status, VeniceSignatureStatus.error);
+    });
+
+    testWidgets(
+      'F-1 UI regression: VeniceSecurityStatus.failed is never masked by unbound-signature amber badge',
+      (tester) async {
+        final service = LLMService();
+        service.veniceSecurityState.value = VeniceConnectionSecurityState(
+          status: VeniceSecurityStatus.failed,
+          modelId: 'e2ee-qwen3-6-35b-a3b',
+          signatureStatus: VeniceSignatureStatus.verified,
+          lastSignatureVerification: VeniceSignatureVerificationResult(
+            requestId: 'chatcmpl-proxy-1',
+            verified: true,
+            status: VeniceSignatureStatus.verified,
+            hashesVerifiedLocally: false,
+            verifiedAt: testNow,
+          ),
+          errorMessage: 'Attestation quote rejected',
+          updatedAt: testNow,
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              llmServiceProvider.overrideWithValue(service),
+              veniceActiveLlmConfigProvider.overrideWithValue(_veniceConfig),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.darkTheme,
+              home: const Scaffold(body: Center(child: VeniceSecurityBadge())),
+            ),
+          ),
+        );
+
+        expect(find.text('E2EE Failed'), findsOneWidget);
+        expect(find.text('Signed (Unbound)'), findsNothing);
+      },
+    );
   });
 }

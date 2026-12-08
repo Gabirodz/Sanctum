@@ -676,6 +676,62 @@ class VeniceAttestationPinPolicy {
   }
 }
 
+/// X.509 PCK certificate-chain metadata extracted locally from a TDX quote
+/// for Intel PCS PCK CRL & Root CA CRL revocation verification (H1 / R2 / S6).
+class IntelPckChainCrlInfo {
+  /// Normalized lowercase hex serial number of the Leaf PCK certificate.
+  final String leafSerialHex;
+
+  /// Normalized lowercase hex serial number of the PCK Intermediate CA cert.
+  final String intermediateSerialHex;
+
+  /// `'processor'` or `'platform'`, inferred from the PCK Intermediate CA CN.
+  final String? pckCaType;
+
+  /// Exact DER-encoded Subject DN of the PCK Intermediate CA certificate
+  /// (must match the PCK CRL's `issuer` DN).
+  final Uint8List intermediateSubjectDer;
+
+  /// Exact DER-encoded Issuer DN of the PCK Intermediate CA certificate
+  /// (equals the Intel SGX Root CA's Subject DN; must match the Root CA CRL's
+  /// `issuer` DN).
+  final Uint8List intermediateIssuerDer;
+
+  /// Uncompressed EC public key bytes of the PCK Intermediate CA certificate.
+  final Uint8List? intermediateEcPublicKeyBytes;
+
+  /// EC curve OID of the PCK Intermediate CA certificate (e.g., P-256).
+  final String? intermediateEcCurveOid;
+
+  /// Uncompressed EC public key bytes of the trusted Root CA certificate.
+  final Uint8List? rootEcPublicKeyBytes;
+
+  /// EC curve OID of the trusted Root CA certificate (e.g., P-256).
+  final String? rootEcCurveOid;
+
+  /// Whether the PCK Intermediate CA certificate asserts `keyUsage.cRLSign`
+  /// (or has no keyUsage extension restricting it).
+  final bool intermediateCanSignCrl;
+
+  /// Whether the trusted Root CA certificate asserts `keyUsage.cRLSign`
+  /// (or has no keyUsage extension restricting it).
+  final bool rootCanSignCrl;
+
+  const IntelPckChainCrlInfo({
+    required this.leafSerialHex,
+    required this.intermediateSerialHex,
+    required this.pckCaType,
+    required this.intermediateSubjectDer,
+    required this.intermediateIssuerDer,
+    this.intermediateEcPublicKeyBytes,
+    this.intermediateEcCurveOid,
+    this.rootEcPublicKeyBytes,
+    this.rootEcCurveOid,
+    this.intermediateCanSignCrl = true,
+    this.rootCanSignCrl = true,
+  });
+}
+
 /// Client-side parsed Intel TDX Quote (v4, or v5 with TDX 1.0 / 1.5 TD report)
 /// including its signature block and local ECDSA/QE/PCK verification results.
 class ParsedTdxQuote {
@@ -765,6 +821,9 @@ class ParsedTdxQuote {
   /// Human-readable error from local quote cryptographic verification, if any.
   final String? cryptoVerificationError;
 
+  /// Extracted X.509 PCK chain serials & issuer keys for Intel PCS CRL checks.
+  final IntelPckChainCrlInfo? pckChainCrlInfo;
+
   const ParsedTdxQuote({
     required this.version,
     required this.attestationKeyType,
@@ -803,6 +862,7 @@ class ParsedTdxQuote {
     this.qeIsvSvn,
     this.qeDebugMode,
     this.cryptoVerificationError,
+    this.pckChainCrlInfo,
   });
 
   /// Returns true when the TD debug bit (bit 0 of the first byte of
@@ -880,6 +940,16 @@ class VeniceAttestationResult {
   final VeniceEnclaveMeasurements? tofuPinnedMeasurements;
   final VeniceEnclaveMeasurements? tofuObservedMeasurements;
 
+  /// Intel PCS PCK CRL & Root CA CRL revocation check status:
+  /// - `true`: both CRLs verified locally and neither leaf nor intermediate cert
+  ///   is revoked.
+  /// - `false`: a certificate is revoked or CRL verification failed (fail-closed).
+  /// - `null`: CRL check was not evaluated (e.g., synthetic test root).
+  final bool? intelCrlChecked;
+  final bool intelCrlFromCache;
+  final DateTime? intelCrlNextUpdate;
+  final String? intelCrlCaType;
+
   final bool policyPassed;
   final List<String> policyFailures;
   final DateTime fetchedAt;
@@ -910,6 +980,10 @@ class VeniceAttestationResult {
     this.tofuStatus = VeniceTofuPinStatus.none,
     this.tofuPinnedMeasurements,
     this.tofuObservedMeasurements,
+    this.intelCrlChecked,
+    this.intelCrlFromCache = false,
+    this.intelCrlNextUpdate,
+    this.intelCrlCaType,
     this.policyPassed = false,
     this.policyFailures = const <String>[],
     required this.fetchedAt,
@@ -947,6 +1021,10 @@ class VeniceAttestationResult {
     VeniceEnclaveMeasurements? tofuPinnedMeasurements,
     VeniceEnclaveMeasurements? tofuObservedMeasurements,
     bool clearTofuMeasurements = false,
+    bool? intelCrlChecked,
+    bool? intelCrlFromCache,
+    DateTime? intelCrlNextUpdate,
+    String? intelCrlCaType,
     bool? policyPassed,
     List<String>? policyFailures,
     DateTime? fetchedAt,
@@ -984,6 +1062,10 @@ class VeniceAttestationResult {
       tofuObservedMeasurements: clearTofuMeasurements
           ? null
           : (tofuObservedMeasurements ?? this.tofuObservedMeasurements),
+      intelCrlChecked: intelCrlChecked ?? this.intelCrlChecked,
+      intelCrlFromCache: intelCrlFromCache ?? this.intelCrlFromCache,
+      intelCrlNextUpdate: intelCrlNextUpdate ?? this.intelCrlNextUpdate,
+      intelCrlCaType: intelCrlCaType ?? this.intelCrlCaType,
       policyPassed: policyPassed ?? this.policyPassed,
       policyFailures: policyFailures ?? this.policyFailures,
       fetchedAt: fetchedAt ?? this.fetchedAt,

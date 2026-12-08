@@ -252,6 +252,20 @@ class VectorStorageSettingsScreen extends ConsumerWidget {
                 ? () async {
                     final messenger = ScaffoldMessenger.of(context);
                     final l10n = AppLocalizations.of(context);
+                    final embedder = ref.read(embeddingServiceProvider);
+                    if (isRemoteEmbeddingSettings(settings, embedder) &&
+                        isVeniceE2eeActive(chatConfig)) {
+                      final confirmed = await confirmVenicePlaintextEgress(
+                        context,
+                        featureName:
+                            'Embeddings / RAG (${settings.embeddingProvider.displayName})',
+                        destinationLabel:
+                            settings.embeddingEndpoint?.isNotEmpty == true
+                                ? settings.embeddingEndpoint
+                                : settings.embeddingProvider.displayName,
+                      );
+                      if (!confirmed || !context.mounted) return;
+                    }
                     try {
                       final count = await ref.read(embedCollectionProvider)(
                           settings.activeCollectionId!);

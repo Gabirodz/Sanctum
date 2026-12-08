@@ -1,11 +1,22 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import 'package:native_tavern/core/security/vault_secret_settings_store.dart';
+import 'package:native_tavern/core/services/initialization_service.dart';
+import 'package:native_tavern/data/database/database.dart';
 import 'package:uuid/uuid.dart';
 import 'package:native_tavern/data/models/regex_script.dart';
 import 'package:native_tavern/domain/services/regex_service.dart';
 
 const _uuid = Uuid();
+
+AppDatabase? _tryWatchDb(Ref ref) {
+  try {
+    return ref.watch(databaseProvider);
+  } on UnimplementedError {
+    return null;
+  }
+}
 
 /// Provider for the regex service singleton
 final regexServiceProvider = Provider<RegexService>((ref) {
@@ -14,21 +25,27 @@ final regexServiceProvider = Provider<RegexService>((ref) {
 
 /// Provider for global regex scripts
 final globalRegexScriptsProvider = StateNotifierProvider<GlobalRegexScriptsNotifier, List<RegexScript>>((ref) {
-  return GlobalRegexScriptsNotifier();
+  return GlobalRegexScriptsNotifier(db: _tryWatchDb(ref));
 });
 
-/// Notifier for managing global regex scripts
+/// Notifier for managing global regex scripts (stored in SQLCipher vault, UC2-3)
 class GlobalRegexScriptsNotifier extends StateNotifier<List<RegexScript>> {
   static const _storageKey = 'global_regex_scripts';
-  
-  GlobalRegexScriptsNotifier() : super([]) {
+  final AppDatabase? _db;
+
+  GlobalRegexScriptsNotifier({AppDatabase? db})
+      : _db = db,
+        super([]) {
     _loadScripts();
   }
 
   Future<void> _loadScripts() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final jsonStr = prefs.getString(_storageKey);
+      final jsonStr = await VaultSecretSettingsStore.readVaultString(
+        storageKey: _storageKey,
+        db: _db,
+      );
+      if (!mounted) return;
       if (jsonStr != null) {
         final decoded = jsonDecode(jsonStr);
         if (decoded is List) {
@@ -36,17 +53,24 @@ class GlobalRegexScriptsNotifier extends StateNotifier<List<RegexScript>> {
         }
       }
     } catch (e) {
-      print('Error loading regex scripts: $e');
+      if (kDebugMode) {
+        debugPrint('Error loading regex scripts: $e');
+      }
     }
   }
 
   Future<void> _saveScripts() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
       final json = jsonEncode(state.map((s) => s.toJson()).toList());
-      await prefs.setString(_storageKey, json);
+      await VaultSecretSettingsStore.writeVaultString(
+        storageKey: _storageKey,
+        value: json,
+        db: _db,
+      );
     } catch (e) {
-      print('Error saving regex scripts: $e');
+      if (kDebugMode) {
+        debugPrint('Error saving regex scripts: $e');
+      }
     }
   }
 
@@ -148,15 +172,18 @@ class GlobalRegexScriptsNotifier extends StateNotifier<List<RegexScript>> {
 
 /// Provider for character-specific regex scripts
 final characterRegexScriptsProvider = StateNotifierProvider.family<CharacterRegexScriptsNotifier, List<RegexScript>, String>((ref, characterId) {
-  return CharacterRegexScriptsNotifier(characterId);
+  return CharacterRegexScriptsNotifier(characterId, db: _tryWatchDb(ref));
 });
 
-/// Notifier for managing character-specific regex scripts
+/// Notifier for managing character-specific regex scripts (stored in SQLCipher vault, UC2-3)
 class CharacterRegexScriptsNotifier extends StateNotifier<List<RegexScript>> {
   final String characterId;
+  final AppDatabase? _db;
   late final Future<void> _loadFuture;
-  
-  CharacterRegexScriptsNotifier(this.characterId) : super([]) {
+
+  CharacterRegexScriptsNotifier(this.characterId, {AppDatabase? db})
+      : _db = db,
+        super([]) {
     _loadFuture = _loadScripts();
   }
 
@@ -164,8 +191,11 @@ class CharacterRegexScriptsNotifier extends StateNotifier<List<RegexScript>> {
 
   Future<void> _loadScripts() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final jsonStr = prefs.getString(_storageKey);
+      final jsonStr = await VaultSecretSettingsStore.readVaultString(
+        storageKey: _storageKey,
+        db: _db,
+      );
+      if (!mounted) return;
       if (jsonStr != null) {
         final decoded = jsonDecode(jsonStr);
         if (decoded is List) {
@@ -173,17 +203,24 @@ class CharacterRegexScriptsNotifier extends StateNotifier<List<RegexScript>> {
         }
       }
     } catch (e) {
-      print('Error loading character regex scripts: $e');
+      if (kDebugMode) {
+        debugPrint('Error loading character regex scripts: $e');
+      }
     }
   }
 
   Future<void> _saveScripts() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
       final json = jsonEncode(state.map((s) => s.toJson()).toList());
-      await prefs.setString(_storageKey, json);
+      await VaultSecretSettingsStore.writeVaultString(
+        storageKey: _storageKey,
+        value: json,
+        db: _db,
+      );
     } catch (e) {
-      print('Error saving character regex scripts: $e');
+      if (kDebugMode) {
+        debugPrint('Error saving character regex scripts: $e');
+      }
     }
   }
 
@@ -260,7 +297,7 @@ final combinedRegexScriptsProvider = Provider.family<List<RegexScript>, String?>
 
 /// Provider for regex settings
 final regexSettingsProvider = StateNotifierProvider<RegexSettingsNotifier, RegexSettings>((ref) {
-  return RegexSettingsNotifier();
+  return RegexSettingsNotifier(db: _tryWatchDb(ref));
 });
 
 /// Regex feature settings
@@ -320,18 +357,24 @@ class RegexSettings {
   }
 }
 
-/// Notifier for regex settings
+/// Notifier for regex settings (stored in SQLCipher vault, UC2-3)
 class RegexSettingsNotifier extends StateNotifier<RegexSettings> {
   static const _storageKey = 'regex_settings';
-  
-  RegexSettingsNotifier() : super(const RegexSettings()) {
+  final AppDatabase? _db;
+
+  RegexSettingsNotifier({AppDatabase? db})
+      : _db = db,
+        super(const RegexSettings()) {
     _loadSettings();
   }
 
   Future<void> _loadSettings() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final jsonStr = prefs.getString(_storageKey);
+      final jsonStr = await VaultSecretSettingsStore.readVaultString(
+        storageKey: _storageKey,
+        db: _db,
+      );
+      if (!mounted) return;
       if (jsonStr != null) {
         final decoded = jsonDecode(jsonStr);
         if (decoded is Map<String, dynamic>) {
@@ -339,16 +382,23 @@ class RegexSettingsNotifier extends StateNotifier<RegexSettings> {
         }
       }
     } catch (e) {
-      print('Error loading regex settings: $e');
+      if (kDebugMode) {
+        debugPrint('Error loading regex settings: $e');
+      }
     }
   }
 
   Future<void> _saveSettings() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_storageKey, jsonEncode(state.toJson()));
+      await VaultSecretSettingsStore.writeVaultString(
+        storageKey: _storageKey,
+        value: jsonEncode(state.toJson()),
+        db: _db,
+      );
     } catch (e) {
-      print('Error saving regex settings: $e');
+      if (kDebugMode) {
+        debugPrint('Error saving regex settings: $e');
+      }
     }
   }
 

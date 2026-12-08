@@ -19,7 +19,18 @@ class MacroService {
   int _recursionDepth = 0;
   static const int _maxRecursionDepth = 10;
 
-  MacroService(this.context);
+  /// Hard cap on macro expansion output length to prevent Billion-Laughs OOM (UC3-2).
+  static const int maxExpandedLength = 512 * 1024;
+  static const int _maxDiceCount = 1000;
+  static const int _maxDiceSides = 1000000;
+  static const int _maxRandomSpan = 0xFFFFFFFF;
+
+  /// Whether `{{$var}}` global variable reads and writes are allowed (UC3-3).
+  /// Defaults to `false` so untrusted imported character cards and lorebooks
+  /// cannot silently exfiltrate or mutate global variables across chats.
+  final bool allowGlobalVariables;
+
+  MacroService(this.context, {this.allowGlobalVariables = false});
 
   /// Process all macros in the given text
   String process(String text) {
@@ -70,137 +81,80 @@ class MacroService {
     return result;
   }
   
-  /// Process {{char}} and related character macros
+  /// Process {{char}} and related character macros in a single non-cascading pass
+  /// with an output cap so chained macros cannot trigger exponential OOM (UC3-2).
   String _processCharacterMacros(String text) {
-    String result = text;
-    
-    // {{char}} - Character's name
-    result = result.replaceAll(
-      RegExp(r'\{\{char\}\}', caseSensitive: false),
-      context.characterName,
-    );
-    
-    // {{charname}} - Same as {{char}}
-    result = result.replaceAll(
-      RegExp(r'\{\{charname\}\}', caseSensitive: false),
-      context.characterName,
-    );
-    
-    // {{charVersion}}, {{char_version}} or {{version}} - version field
-    result = result.replaceAll(
-      RegExp(r'\{\{charVersion\}\}', caseSensitive: false),
-      context.characterVersion,
-    );
-    result = result.replaceAll(
-      RegExp(r'\{\{char_version\}\}', caseSensitive: false),
-      context.characterVersion,
-    );
-    result = result.replaceAll(
-      RegExp(r'\{\{version\}\}', caseSensitive: false),
-      context.characterVersion,
-    );
-    
-    // {{description}} - Character's description
-    result = result.replaceAll(
-      RegExp(r'\{\{description\}\}', caseSensitive: false),
-      context.characterDescription,
-    );
-    
-    // {{personality}} - Character's personality
-    result = result.replaceAll(
-      RegExp(r'\{\{personality\}\}', caseSensitive: false),
-      context.characterPersonality,
-    );
-    
-    // {{scenario}} - Character's scenario
-    result = result.replaceAll(
-      RegExp(r'\{\{scenario\}\}', caseSensitive: false),
-      context.characterScenario,
-    );
-    
-    // {{greeting::N}} or {{charFirstMessage::N}} - indexed greeting
-    // (0 = main greeting, 1+ = alternate greetings)
-    result = _replaceAllWithCallback(
-      result,
-      RegExp(r'\{\{(?:greeting|charFirstMessage)::(\d+)\}\}',
-          caseSensitive: false),
-      (match) {
-        final index = int.parse(match.group(1)!);
-        if (index == 0) return context.characterFirstMessage;
-        final alternates = context.alternateGreetings;
-        if (index - 1 < alternates.length) return alternates[index - 1];
-        return '';
-      },
+    final pattern = RegExp(
+      r'\{\{(?:'
+      r'(?:greeting|charFirstMessage)::(\d+)|'
+      r'char|charname|charVersion|char_version|version|'
+      r'description|personality|scenario|'
+      r'first_mes|greeting|charFirstMessage|'
+      r'mes_example|mesExamples|examples|'
+      r'system_prompt|char_system_prompt|charPrompt|'
+      r'post_history_instructions|jailbreak|charJailbreak|'
+      r'group'
+      r')\}\}',
+      caseSensitive: false,
     );
 
-    // {{first_mes}}, {{greeting}} or {{charFirstMessage}} - first message
-    result = result.replaceAll(
-      RegExp(r'\{\{first_mes\}\}', caseSensitive: false),
-      context.characterFirstMessage,
-    );
-    result = result.replaceAll(
-      RegExp(r'\{\{greeting\}\}', caseSensitive: false),
-      context.characterFirstMessage,
-    );
-    result = result.replaceAll(
-      RegExp(r'\{\{charFirstMessage\}\}', caseSensitive: false),
-      context.characterFirstMessage,
-    );
-    
-    // {{mes_example}}, {{mesExamples}} or {{examples}} - example dialogues
-    result = result.replaceAll(
-      RegExp(r'\{\{mes_example\}\}', caseSensitive: false),
-      context.characterExamples,
-    );
-    result = result.replaceAll(
-      RegExp(r'\{\{mesExamples\}\}', caseSensitive: false),
-      context.characterExamples,
-    );
-    result = result.replaceAll(
-      RegExp(r'\{\{examples\}\}', caseSensitive: false),
-      context.characterExamples,
-    );
-
-    // {{system_prompt}}, {{char_system_prompt}} or {{charPrompt}}
-    result = result.replaceAll(
-      RegExp(r'\{\{system_prompt\}\}', caseSensitive: false),
-      context.characterSystemPrompt,
-    );
-    result = result.replaceAll(
-      RegExp(r'\{\{char_system_prompt\}\}', caseSensitive: false),
-      context.characterSystemPrompt,
-    );
-    result = result.replaceAll(
-      RegExp(r'\{\{charPrompt\}\}', caseSensitive: false),
-      context.characterSystemPrompt,
-    );
-
-    // {{post_history_instructions}} - Character's post-history instructions
-    result = result.replaceAll(
-      RegExp(r'\{\{post_history_instructions\}\}', caseSensitive: false),
-      context.postHistoryInstructions,
-    );
-
-    // {{jailbreak}} or {{charJailbreak}} - Alias for post_history_instructions
-    result = result.replaceAll(
-      RegExp(r'\{\{jailbreak\}\}', caseSensitive: false),
-      context.postHistoryInstructions,
-    );
-    result = result.replaceAll(
-      RegExp(r'\{\{charJailbreak\}\}', caseSensitive: false),
-      context.postHistoryInstructions,
-    );
-
-    // {{group}} - Comma-separated group member names
-    // (or character name outside of groups)
-    result = result.replaceAll(
-      RegExp(r'\{\{group\}\}', caseSensitive: false),
-      context.groupCharacterNames.isNotEmpty
-          ? context.groupCharacterNames.join(', ')
-          : context.characterName,
-    );
-
-    return result;
+    final buffer = StringBuffer();
+    var lastEnd = 0;
+    for (final match in pattern.allMatches(text)) {
+      buffer.write(text.substring(lastEnd, match.start));
+      final rawToken = match.group(0)!;
+      final indexedGreeting = match.group(1);
+      final String replacement;
+      if (indexedGreeting != null) {
+        final index = int.tryParse(indexedGreeting);
+        if (index == null || index < 0) {
+          replacement = '';
+        } else if (index == 0) {
+          replacement = context.characterFirstMessage;
+        } else {
+          final alternates = context.alternateGreetings;
+          replacement =
+              (index - 1 < alternates.length) ? alternates[index - 1] : '';
+        }
+      } else {
+        final name =
+            rawToken.substring(2, rawToken.length - 2).toLowerCase();
+        replacement = switch (name) {
+          'char' || 'charname' => context.characterName,
+          'charversion' || 'char_version' || 'version' =>
+            context.characterVersion,
+          'description' => context.characterDescription,
+          'personality' => context.characterPersonality,
+          'scenario' => context.characterScenario,
+          'first_mes' || 'greeting' || 'charfirstmessage' =>
+            context.characterFirstMessage,
+          'mes_example' || 'mesexamples' || 'examples' =>
+            context.characterExamples,
+          'system_prompt' || 'char_system_prompt' || 'charprompt' =>
+            context.characterSystemPrompt,
+          'post_history_instructions' || 'jailbreak' || 'charjailbreak' =>
+            context.postHistoryInstructions,
+          'group' => context.groupCharacterNames.isNotEmpty
+              ? context.groupCharacterNames.join(', ')
+              : context.characterName,
+          _ => rawToken,
+        };
+      }
+      if (buffer.length + replacement.length > maxExpandedLength) {
+        final remaining = maxExpandedLength - buffer.length;
+        if (remaining > 0) {
+          buffer.write(replacement.substring(0, remaining));
+        }
+        return buffer.toString();
+      }
+      buffer.write(replacement);
+      lastEnd = match.end;
+    }
+    buffer.write(text.substring(lastEnd));
+    final out = buffer.toString();
+    return out.length > maxExpandedLength
+        ? out.substring(0, maxExpandedLength)
+        : out;
   }
   
   /// Process time and date macros
@@ -344,10 +298,15 @@ class MacroService {
       result,
       RegExp(r'\{\{random::(\d+)::(\d+)\}\}', caseSensitive: false),
       (match) {
-        final min = int.parse(match.group(1)!);
-        final max = int.parse(match.group(2)!);
+        final min = int.tryParse(match.group(1)!);
+        final max = int.tryParse(match.group(2)!);
+        if (min == null || max == null) return '0';
         if (min >= max) return min.toString();
-        return (min + _random.nextInt(max - min + 1)).toString();
+        final span = max - min + 1;
+        if (span <= 0 || span > _maxRandomSpan) {
+          return (min + _random.nextInt(_maxRandomSpan)).toString();
+        }
+        return (min + _random.nextInt(span)).toString();
       },
     );
     
@@ -356,10 +315,15 @@ class MacroService {
       result,
       RegExp(r'\{\{roll::(\d*)d(\d+)\}\}', caseSensitive: false),
       (match) {
-        final count = match.group(1)!.isEmpty ? 1 : int.parse(match.group(1)!);
-        final sides = int.parse(match.group(2)!);
-        if (sides <= 0) return '0';
-        
+        final rawCount = match.group(1)!;
+        final parsedCount = rawCount.isEmpty ? 1 : int.tryParse(rawCount);
+        final parsedSides = int.tryParse(match.group(2)!);
+        if (parsedCount == null || parsedSides == null || parsedSides <= 0) {
+          return '0';
+        }
+        final count = parsedCount.clamp(0, _maxDiceCount);
+        final sides = parsedSides.clamp(1, _maxDiceSides);
+
         int total = 0;
         for (int i = 0; i < count; i++) {
           total += _random.nextInt(sides) + 1;
@@ -510,6 +474,7 @@ class MacroService {
   String? _readVariable(String name, {required bool global}) {
     final vars = VariablesService.instance;
     if (global) {
+      if (!allowGlobalVariables) return null;
       if (!vars.existsGlobalVariable(name)) return null;
       return vars.getGlobalVariable(name)?.toString() ?? '';
     }
@@ -523,6 +488,7 @@ class MacroService {
   void _writeVariable(String name, String value, {required bool global}) {
     final vars = VariablesService.instance;
     if (global) {
+      if (!allowGlobalVariables) return;
       // Fire-and-forget persistence
       vars.setGlobalVariable(name, value);
     } else if (context.chatId.isNotEmpty) {
@@ -635,22 +601,7 @@ class MacroService {
       },
     );
 
-    // {{if::condition::then}} - Simple if
-    result = _replaceAllWithCallback(
-      result,
-      RegExp(r'\{\{if::([^:]*?)::([^}]*?)\}\}', caseSensitive: false),
-      (match) {
-        final condition = match.group(1)!.trim();
-        final thenValue = match.group(2)!;
-
-        if (_evaluateCondition(condition)) {
-          return thenValue;
-        }
-        return '';
-      },
-    );
-
-    // {{if::condition::then::else}} - If-else
+    // {{if::condition::then::else}} - If-else (must run BEFORE 2-arg form, BUG-6)
     result = _replaceAllWithCallback(
       result,
       RegExp(r'\{\{if::([^:]*?)::([^:]*?)::([^}]*?)\}\}', caseSensitive: false),
@@ -663,6 +614,21 @@ class MacroService {
           return thenValue;
         }
         return elseValue;
+      },
+    );
+
+    // {{if::condition::then}} - Simple if
+    result = _replaceAllWithCallback(
+      result,
+      RegExp(r'\{\{if::([^:]*?)::([^}]*?)\}\}', caseSensitive: false),
+      (match) {
+        final condition = match.group(1)!.trim();
+        final thenValue = match.group(2)!;
+
+        if (_evaluateCondition(condition)) {
+          return thenValue;
+        }
+        return '';
       },
     );
 
@@ -752,10 +718,18 @@ class MacroService {
     condition = condition.trim();
     if (condition.isEmpty) return false;
 
-    // Check for negation
-    if (condition.startsWith('!')) {
-      return !_evaluateCondition(condition.substring(1).trim());
+    // Iterative negation avoids stack overflow on deeply chained `!!!!...` (UC3-2).
+    var negated = false;
+    while (condition.startsWith('!')) {
+      negated = !negated;
+      condition = condition.substring(1).trim();
     }
+    if (condition.isEmpty) return negated ? true : false;
+    final raw = _evaluateUnnegatedCondition(condition);
+    return negated ? !raw : raw;
+  }
+
+  bool _evaluateUnnegatedCondition(String condition) {
 
     // Check for explicit comparison operators
     for (final op in const ['==', '!=']) {

@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:ui';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:native_tavern/core/security/safe_network_image_provider.dart';
 import 'package:native_tavern/core/security/vault_file_image_provider.dart';
 import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -489,7 +490,10 @@ class _BackgroundSettingsScreenState
           fit: StackFit.expand,
           children: [
             if (previewBackground.type != BackgroundType.none)
-              _BackgroundPreviewFull(background: previewBackground)
+              _BackgroundPreviewFull(
+                background: previewBackground,
+                blockRemoteImages: appearance.blockRemoteImages,
+              )
             else
               Container(
                 color: AppTheme.darkBackground,
@@ -1032,8 +1036,12 @@ class _GalleryImage {
 
 class _BackgroundPreviewFull extends StatelessWidget {
   final ChatBackground background;
+  final bool blockRemoteImages;
 
-  const _BackgroundPreviewFull({required this.background});
+  const _BackgroundPreviewFull({
+    required this.background,
+    this.blockRemoteImages = true,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -1083,9 +1091,9 @@ class _BackgroundPreviewFull extends StatelessWidget {
             alignment: alignment,
             errorBuilder: (_, __, ___) => Container(color: Colors.grey[800]),
           );
-        } else if (background.imageUrl != null) {
-          rawImage = Image.network(
-            background.imageUrl!,
+        } else if (background.imageUrl != null && !blockRemoteImages) {
+          rawImage = Image(
+            image: SafeNetworkImageProvider(background.imageUrl!.trim()),
             fit: boxFit,
             alignment: alignment,
             errorBuilder: (_, __, ___) => Container(color: Colors.grey[800]),

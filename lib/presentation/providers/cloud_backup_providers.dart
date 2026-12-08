@@ -645,15 +645,18 @@ class CloudBackupOperationNotifier
         requireEncryption: true,
       );
 
-      // Let user pick destination
+      // Let user pick destination (file_picker 10.x requires `bytes:` on Android/iOS, BUG-5)
+      final isMobile = Platform.isAndroid || Platform.isIOS;
+      final bytes = isMobile ? await tempFile.readAsBytes() : null;
       final result = await FilePicker.platform.saveFile(
         dialogTitle: 'Save encrypted backup to Google Drive or other location',
         fileName: tempFile.uri.pathSegments.last,
         type: FileType.any,
+        bytes: bytes,
       );
 
       if (result != null) {
-        final destFile = await tempFile.copy(result);
+        final destFile = isMobile ? File(result) : await tempFile.copy(result);
 
         state = state.copyWith(
           isLoading: false,
@@ -786,7 +789,13 @@ class CloudBackupOperationNotifier
       final mediaMeta = backupData['media'];
       final mediaName =
           mediaMeta is Map ? mediaMeta['fileName'] as String? : null;
-      if (mediaName != null && mediaName.endsWith('.ntm')) {
+      final isSafeCompanionName = mediaName != null &&
+          mediaName.endsWith('.ntm') &&
+          !mediaName.contains('/') &&
+          !mediaName.contains('\\') &&
+          !mediaName.contains('..') &&
+          mediaName.trim() == mediaName;
+      if (isSafeCompanionName) {
         final resolvedMediaFile = selectedMediaFile ??
             File('${file.parent.path}${Platform.pathSeparator}$mediaName');
         if (await resolvedMediaFile.exists()) {

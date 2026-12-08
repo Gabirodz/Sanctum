@@ -188,9 +188,11 @@ class WorldInfoRepository {
     List<String>? secondaryKeys,
     String? comment,
     models.WorldInfoPosition? position,  // SillyTavern default is 0 (before)
+    bool enabled = true,
     bool? constant,
     bool? selective,
     int? insertionOrder,
+    bool caseSensitive = false,
     int depth = 4,
   }) async {
     final id = _uuid.v4();
@@ -214,11 +216,11 @@ class WorldInfoRepository {
       secondaryKeys: Value(jsonEncode(secondaryKeys ?? [])),
       content: Value(content),
       comment: Value(comment ?? ''),
-      enabled: const Value(true),
+      enabled: Value(enabled),
       constant: Value(actualConstant),
       selective: Value(actualSelective),
       insertionOrder: Value(actualInsertionOrder),
-      caseSensitive: const Value(false),
+      caseSensitive: Value(caseSensitive),
       matchWholeWords: const Value(false),
       useGroupScoring: const Value(false),
       automationId: const Value(''),

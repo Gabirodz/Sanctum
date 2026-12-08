@@ -1,4 +1,8 @@
+import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/vault_secret_settings_store.dart';
+import 'package:native_tavern/core/services/initialization_service.dart';
+import 'package:native_tavern/data/database/database.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../data/models/quick_reply.dart';
 import 'settings_providers.dart';
@@ -8,19 +12,33 @@ const String _quickReplyConfigKey = 'quick_reply_config';
 /// Provider for quick reply configuration
 final quickReplyConfigProvider = StateNotifierProvider<QuickReplyConfigNotifier, QuickReplyConfig>((ref) {
   final prefs = ref.watch(sharedPreferencesProvider);
-  return QuickReplyConfigNotifier(prefs);
+  AppDatabase? db;
+  try {
+    db = ref.watch(databaseProvider);
+  } on UnimplementedError {
+    db = null;
+  }
+  return QuickReplyConfigNotifier(prefs, db: db);
 });
 
-/// Notifier for managing quick reply configuration
+/// Notifier for managing quick reply configuration (stored in SQLCipher vault, UC2-3)
 class QuickReplyConfigNotifier extends StateNotifier<QuickReplyConfig> {
   final SharedPreferences _prefs;
+  final AppDatabase? _db;
 
-  QuickReplyConfigNotifier(this._prefs) : super(QuickReplyConfig.defaultConfig) {
-    _loadConfig();
+  QuickReplyConfigNotifier(this._prefs, {AppDatabase? db})
+      : _db = db,
+        super(QuickReplyConfig.defaultConfig) {
+    unawaited(_loadConfig());
   }
 
-  void _loadConfig() {
-    final jsonString = _prefs.getString(_quickReplyConfigKey);
+  Future<void> _loadConfig() async {
+    final jsonString = await VaultSecretSettingsStore.readVaultString(
+      storageKey: _quickReplyConfigKey,
+      db: _db,
+      prefs: _prefs,
+    );
+    if (!mounted) return;
     if (jsonString != null) {
       try {
         state = QuickReplyConfig.fromJsonString(jsonString);
@@ -30,12 +48,17 @@ class QuickReplyConfigNotifier extends StateNotifier<QuickReplyConfig> {
       }
     } else {
       // First time - save default config
-      _saveConfig();
+      await _saveConfig();
     }
   }
 
   Future<void> _saveConfig() async {
-    await _prefs.setString(_quickReplyConfigKey, state.toJsonString());
+    await VaultSecretSettingsStore.writeVaultString(
+      storageKey: _quickReplyConfigKey,
+      value: state.toJsonString(),
+      db: _db,
+      prefs: _prefs,
+    );
   }
 
   /// Add a new quick reply

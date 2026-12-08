@@ -119,7 +119,7 @@ class Live2DService {
           '${definition.modelDirectory}${definition.modelFileName}',
         ),
       Live2DModelSource.appData || Live2DModelSource.fileSystem => await File(
-          p.join(modelDirectory, definition.modelFileName),
+          _resolveContainedModelFile(modelDirectory, definition.modelFileName),
         ).readAsString(),
     };
     final manifest = parseManifest(jsonText);
@@ -144,7 +144,9 @@ class Live2DService {
             ),
           Live2DModelSource.appData ||
           Live2DModelSource.fileSystem =>
-            await File(p.join(modelDirectory, motion.file)).readAsString(),
+            await File(
+              _resolveContainedModelFile(modelDirectory, motion.file),
+            ).readAsString(),
         };
         final root = jsonDecode(jsonText) as Map<String, dynamic>;
         final meta = root['Meta'] as Map<String, dynamic>? ?? const {};
@@ -172,8 +174,10 @@ class Live2DService {
     if (atlasFileName == null || atlasFileName.isEmpty) {
       throw const FormatException('The Spine model is missing its atlas file.');
     }
-    final atlasPath = p.join(modelDirectory, atlasFileName);
-    final skeletonPath = p.join(modelDirectory, definition.modelFileName);
+    final atlasPath =
+        _resolveContainedModelFile(modelDirectory, atlasFileName);
+    final skeletonPath =
+        _resolveContainedModelFile(modelDirectory, definition.modelFileName);
     final textures = parseSpineAtlasTexturePaths(
       await File(atlasPath).readAsString(),
     );
@@ -371,7 +375,8 @@ class Live2DService {
             await rootBundle.load('${definition.modelDirectory}$file');
           case Live2DModelSource.appData:
           case Live2DModelSource.fileSystem:
-            if (!File(p.join(modelDirectory, file)).existsSync()) {
+            if (!File(_resolveContainedModelFile(modelDirectory, file))
+                .existsSync()) {
               missing.add(file);
             }
         }
@@ -382,15 +387,55 @@ class Live2DService {
     return missing;
   }
 
+  String _resolveContainedModelFile(String modelDirectory, String relativePath) {
+    final trimmed = relativePath.trim();
+    if (trimmed.isEmpty || p.isAbsolute(trimmed)) {
+      throw FormatException('Invalid Live2D/Spine asset path: $relativePath');
+    }
+    final normalizedRoot = p.normalize(p.absolute(modelDirectory));
+    final candidate = p.normalize(p.join(normalizedRoot, trimmed));
+    if (!p.isWithin(normalizedRoot, candidate)) {
+      throw FormatException(
+        'Live2D/Spine asset path escapes model directory: $relativePath',
+      );
+    }
+    return candidate;
+  }
+
   String _resolveModelDirectory(Live2DModelDefinition definition) {
-    if (definition.source != Live2DModelSource.appData) {
-      return definition.modelDirectory;
-    }
     final root = dataPath;
-    if (root == null || root.isEmpty) {
-      throw StateError('A data path is required for imported Live2D models.');
+    if (definition.source == Live2DModelSource.appData) {
+      if (root == null || root.isEmpty) {
+        throw StateError('A data path is required for imported Live2D models.');
+      }
+      final modelsRoot = p.normalize(p.join(p.absolute(root), 'live2d_models'));
+      final rawDir = definition.modelDirectory.trim();
+      if (rawDir.isEmpty || p.isAbsolute(rawDir)) {
+        throw FormatException(
+          'Live2D model directory must be a relative path under live2d_models.',
+        );
+      }
+      final candidate = p.normalize(p.join(p.absolute(root), rawDir));
+      if (!p.isWithin(modelsRoot, candidate)) {
+        throw FormatException(
+          'Live2D model directory escapes live2d_models: $rawDir',
+        );
+      }
+      return candidate;
     }
-    return p.join(root, definition.modelDirectory);
+    if (definition.source == Live2DModelSource.fileSystem &&
+        root != null &&
+        root.isNotEmpty) {
+      final modelsRoot = p.normalize(p.join(p.absolute(root), 'live2d_models'));
+      final candidate = p.normalize(p.absolute(definition.modelDirectory));
+      if (!p.isWithin(modelsRoot, candidate)) {
+        throw FormatException(
+          'External fileSystem Live2D directory is not permitted outside live2d_models.',
+        );
+      }
+      return candidate;
+    }
+    return definition.modelDirectory;
   }
 
   String _motionName(String file, String group, int index) {

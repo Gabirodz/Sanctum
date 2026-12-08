@@ -100,6 +100,70 @@ class VaultSecretSettingsStore {
     await resolvedPrefs.setString(storageKey, jsonEncode(scrubbed));
   }
 
+  /// Reads a sensitive UTF-8 string (JSON object, list, or ID) stored in the
+  /// encrypted [db] (`global_states`) so user-authored prompts, variables,
+  /// quick replies, regex rules, themes, backgrounds, and per-chat stats never
+  /// sit in plaintext [SharedPreferences] (UC2-3).
+  ///
+  /// When [db] is unavailable (isolated unit tests), falls back to [prefs].
+  static Future<String?> readVaultString({
+    required String storageKey,
+    AppDatabase? db,
+    SharedPreferences? prefs,
+  }) async {
+    if (db != null) {
+      try {
+        final row = await (db.select(db.globalStates)
+              ..where((t) => t.key.equals(storageKey)))
+            .getSingleOrNull();
+        if (row != null) {
+          if (prefs != null && prefs.containsKey(storageKey)) {
+            await prefs.remove(storageKey);
+          }
+          return row.value;
+        }
+      } catch (e) {
+        if (kDebugMode) {
+          debugPrint('[VaultSecretStore] Failed reading $storageKey from DB: $e');
+        }
+      }
+      // Best-effort one-time pickup if a legacy prefs key exists.
+      final resolvedPrefs = prefs ?? await SharedPreferences.getInstance();
+      final legacy = resolvedPrefs.getString(storageKey);
+      if (legacy != null) {
+        await _writeDbRow(db, storageKey, legacy);
+        await resolvedPrefs.remove(storageKey);
+        return legacy;
+      }
+      return null;
+    }
+
+    final resolvedPrefs = prefs ?? await SharedPreferences.getInstance();
+    return resolvedPrefs.getString(storageKey);
+  }
+
+  /// Writes a sensitive UTF-8 string exclusively to the encrypted [db]
+  /// (`global_states`) when available and removes any plaintext copy from
+  /// [SharedPreferences] (UC2-3).
+  static Future<void> writeVaultString({
+    required String storageKey,
+    required String value,
+    AppDatabase? db,
+    SharedPreferences? prefs,
+  }) async {
+    if (db != null) {
+      await _writeDbRow(db, storageKey, value);
+      final resolvedPrefs = prefs ?? await SharedPreferences.getInstance();
+      if (resolvedPrefs.containsKey(storageKey)) {
+        await resolvedPrefs.remove(storageKey);
+      }
+      return;
+    }
+
+    final resolvedPrefs = prefs ?? await SharedPreferences.getInstance();
+    await resolvedPrefs.setString(storageKey, value);
+  }
+
   /// Removes [storageKey] from both encrypted [db] and [SharedPreferences].
   static Future<void> remove({
     required String storageKey,
@@ -132,11 +196,34 @@ class VaultSecretSettingsStore {
           value.map((k, v) => MapEntry(k.toString(), v)),
           secretFields,
         );
+      } else if (value is List) {
+        result[entry.key] = _scrubList(value, secretFields);
       } else {
         result[entry.key] = value;
       }
     }
     return result;
+  }
+
+  static List<dynamic> _scrubList(
+    List<dynamic> list,
+    Set<String> secretFields,
+  ) {
+    return list.map((item) {
+      if (item is Map<String, dynamic>) {
+        return scrubSecrets(item, secretFields);
+      }
+      if (item is Map) {
+        return scrubSecrets(
+          item.map((k, v) => MapEntry(k.toString(), v)),
+          secretFields,
+        );
+      }
+      if (item is List) {
+        return _scrubList(item, secretFields);
+      }
+      return item;
+    }).toList();
   }
 
   static Future<void> _writeDbRow(

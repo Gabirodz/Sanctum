@@ -2,8 +2,10 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/venice_egress_guard.dart';
 import 'package:native_tavern/domain/services/stt_service.dart';
 import 'package:native_tavern/l10n/generated/app_localizations.dart';
+import 'package:native_tavern/presentation/providers/settings_providers.dart';
 import 'package:native_tavern/presentation/providers/stt_providers.dart';
 
 class ChatVoiceInputButton extends ConsumerStatefulWidget {
@@ -26,6 +28,7 @@ class _ChatVoiceInputButtonState extends ConsumerState<ChatVoiceInputButton> {
   int? _sessionId;
   int? _handledTerminalSequence;
   bool _pressHeld = false;
+  STTProvider? _confirmedVeniceRemoteSttProvider;
   STTService? _service;
 
   @override
@@ -79,6 +82,25 @@ class _ChatVoiceInputButtonState extends ConsumerState<ChatVoiceInputButton> {
 
   Future<void> _start() async {
     if (_pressHeld) return;
+    final settings = ref.read(sttSettingsProvider);
+    final isRemoteStt = settings.provider != STTProvider.system &&
+        !isLoopbackEndpointUrl(settings.apiEndpoint);
+    if (isRemoteStt &&
+        isVeniceE2eeActive(ref.read(llmConfigProvider)) &&
+        _confirmedVeniceRemoteSttProvider != settings.provider) {
+      if (!mounted) return;
+      final confirmed = await confirmVenicePlaintextEgress(
+        context,
+        featureName: 'Remote Speech-to-Text (${settings.provider.displayName})',
+        destinationLabel: settings.apiEndpoint?.isNotEmpty == true
+            ? settings.apiEndpoint
+            : settings.provider.displayName,
+      );
+      if (!confirmed || !mounted) return;
+      _confirmedVeniceRemoteSttProvider = settings.provider;
+      // Do not immediately record after a modal tap; let the user press-and-hold.
+      return;
+    }
     _pressHeld = true;
     _originalDraft = widget.controller.text;
     _handledTerminalSequence = null;

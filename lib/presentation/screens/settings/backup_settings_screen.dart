@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
+import 'package:native_tavern/core/security/safe_network_image_provider.dart';
 import 'package:native_tavern/core/security/bounded_zip.dart';
 import 'package:native_tavern/core/security/vault_key_derivation.dart';
 import 'package:native_tavern/core/security/vault_service.dart';
@@ -312,7 +313,7 @@ class _BackupSettingsScreenState extends ConsumerState<BackupSettingsScreen> {
                             leading: userInfo['photoUrl'] != null
                                 ? CircleAvatar(
                                     backgroundImage:
-                                        NetworkImage(userInfo['photoUrl']!),
+                                        SafeNetworkImageProvider(userInfo['photoUrl']!),
                                   )
                                 : const CircleAvatar(child: Icon(Icons.person)),
                             title:

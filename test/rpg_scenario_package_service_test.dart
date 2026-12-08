@@ -95,11 +95,16 @@ void main() {
         '${_minimalYaml}extra: &payload [1, 2]\ncopy: *payload\n',
         fileName: 'unsafe.yaml',
       );
+      final dotAlias = service.importText(
+        '${_minimalYaml}extra: &.a [1, 2]\ncopy: *.a\n',
+        fileName: 'unsafe_dot.yaml',
+      );
 
       expect(executable.issues.map((issue) => issue.code),
           contains('unsafe_property'));
       expect(alias.issues.single.code, 'unsafe_yaml_feature');
       expect(alias.issues.single.line, isNotNull);
+      expect(dotAlias.issues.single.code, 'unsafe_yaml_feature');
     });
 
     test('enforces byte, depth, and collection limits before conversion', () {

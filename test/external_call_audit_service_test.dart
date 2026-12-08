@@ -200,7 +200,7 @@ void main() {
         dio.post<void>('http://api.example.com/v1/chat'),
         throwsA(
           isA<DioException>()
-              .having((e) => e.type, 'type', DioExceptionType.cancel)
+              .having((e) => e.type, 'type', DioExceptionType.unknown)
               .having(
                 (e) => e.error,
                 'cleartext error',
@@ -217,7 +217,7 @@ void main() {
         dio.post<void>('http://192.168.1.20:11434/api/chat'),
         throwsA(
           isA<DioException>()
-              .having((e) => e.type, 'type', DioExceptionType.cancel)
+              .having((e) => e.type, 'type', DioExceptionType.unknown)
               .having(
                 (e) => e.error,
                 'cleartext error',

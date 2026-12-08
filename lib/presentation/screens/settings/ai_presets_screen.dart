@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:native_tavern/core/security/bounded_zip.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:native_tavern/core/utils/share_utils.dart';
@@ -346,17 +347,29 @@ class AIPresetsScreen extends ConsumerWidget {
       final result = await FilePicker.platform.pickFiles(
         type: FileType.custom,
         allowedExtensions: ['json'],
+        withData: false,
       );
 
       if (result == null || result.files.isEmpty) return;
 
+      const maxPresetImportBytes = 2 * 1024 * 1024;
       final file = result.files.first;
       String jsonString;
 
-      if (file.bytes != null) {
+      if (file.path != null) {
+        final bytes = await BoundedZipReader.readFileWithCap(
+          File(file.path!),
+          maxBytes: maxPresetImportBytes,
+          label: 'AI preset',
+        );
+        jsonString = utf8.decode(bytes);
+      } else if (file.bytes != null) {
+        if (file.bytes!.length > maxPresetImportBytes) {
+          throw const FormatException(
+            'AI preset file exceeds the maximum allowed size (2 MiB).',
+          );
+        }
         jsonString = utf8.decode(file.bytes!);
-      } else if (file.path != null) {
-        jsonString = await File(file.path!).readAsString();
       } else {
         throw Exception('Could not read file');
       }

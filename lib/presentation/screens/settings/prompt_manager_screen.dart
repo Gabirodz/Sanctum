@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:native_tavern/core/security/bounded_zip.dart';
 import 'package:native_tavern/core/utils/share_utils.dart';
 import 'package:native_tavern/data/models/prompt_manager.dart';
 import 'package:native_tavern/presentation/providers/prompt_manager_providers.dart';
@@ -272,17 +273,29 @@ class PromptManagerScreen extends ConsumerWidget {
       final result = await FilePicker.platform.pickFiles(
         type: FileType.custom,
         allowedExtensions: ['json'],
+        withData: false,
       );
 
       if (result == null || result.files.isEmpty) return;
 
+      const maxPromptPresetBytes = 2 * 1024 * 1024;
       final file = result.files.first;
       String jsonString;
 
-      if (file.bytes != null) {
+      if (file.path != null) {
+        final bytes = await BoundedZipReader.readFileWithCap(
+          File(file.path!),
+          maxBytes: maxPromptPresetBytes,
+          label: 'prompt preset',
+        );
+        jsonString = utf8.decode(bytes);
+      } else if (file.bytes != null) {
+        if (file.bytes!.length > maxPromptPresetBytes) {
+          throw const FormatException(
+            'Prompt preset file exceeds the maximum allowed size (2 MiB).',
+          );
+        }
         jsonString = utf8.decode(file.bytes!);
-      } else if (file.path != null) {
-        jsonString = await File(file.path!).readAsString();
       } else {
         throw Exception('Could not read file');
       }
@@ -292,6 +305,37 @@ class PromptManagerScreen extends ConsumerWidget {
       // Check if it's a valid preset format
       if (json['sections'] != null ||
           json['format'] == 'native_tavern_prompt_preset') {
+        final presetName =
+            (json['name'] ?? json['preset_name'] ?? file.name).toString();
+        final sectionCount =
+            json['sections'] is List ? (json['sections'] as List).length : 0;
+        if (!context.mounted) return;
+        // UC3-6: Require explicit confirmation before overwriting active system
+        // prompts / jailbreak sections with an imported preset.
+        final confirmed = await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('Import & Apply Prompt Preset?'),
+            content: Text(
+              'Preset "$presetName" ($sectionCount sections) will be saved and '
+              'applied, replacing your active prompt order and system/jailbreak '
+              'prompt overrides.\n\n'
+              'Only import prompt presets from sources you trust.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(dialogContext).pop(true),
+                child: const Text('Import & Apply'),
+              ),
+            ],
+          ),
+        );
+        if (confirmed != true || !context.mounted) return;
+
         // Import as preset
         final preset =
             await ref.read(customPresetsProvider.notifier).importPreset(json);

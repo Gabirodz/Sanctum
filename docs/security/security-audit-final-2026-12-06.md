@@ -2,9 +2,9 @@
 
 This report consolidates three audit rounds and two fix rounds into one status list. It supersedes the working reports in [archive/](archive/README.md). Each finding keeps its original ID so it can be traced back to the report that raised it.
 
-- **Code state:** `main` after commit `55ad60f`, plus the follow-up fixes listed in section 3.8.
-- **Scope:** the Android build of this fork (Venice E2EE focus). iOS and macOS are out of scope.
-- **Not done:** no test on an Android device, and no test against live Venice. Section 4.1 lists what that leaves unproven.
+- **Code state:** `main` after commit `c601b01`, plus the 2026-12-07 Final Sweep, Intel PCS CRL implementation, and Use-Case Security Audit fixes (Section 8).
+- **Scope:** Android-only build of this fork (Venice E2EE focus). iOS and macOS are out of scope.
+- **Pending live / device verification:** Section 4.1 lists the remaining live-Intel CRL and Android device checks.
 
 ## 1. Bottom line
 
@@ -27,11 +27,10 @@ What holds now:
   - Imports are size-capped.
 
 What is **not** guaranteed:
-1. **TOFU proves the enclave code hasn't changed since first use on this device. It does not prove the code is genuine.** Venice publishes no reference measurements. There is also no Intel TCB-info or certificate-revocation (CRL) check yet.
-2. **The new Intel and TOFU checks have only run against synthetic quotes.** If a real Venice quote differs in some detail, Venice will be blocked. It will not be weakened.
-3. **Opt-in side features leave the enclave.** Image generation, embeddings, remote TTS and remote STT send text/audio in plaintext to other providers. They are off by default and show a warning.
-4. **Live2D assets and MCP server addresses are not encrypted on disk.** SQLCipher encrypts the database and API keys; vault-wrapped AES-256-GCM (`VaultMediaCipher`) encrypts saved image media (`avatars/`, `chat_images/`, `attachments/`, `backgrounds/`, `sprites/`, `moments/`) and audit logs (`audit/external_calls.jsonl`, `audit/mcp_activity.jsonl`). Live2D model files (needed on disk by the native renderer) and `mcp/settings.json` (bearer tokens are in secure storage) remain disclosed in Security settings.
-5. **Other providers carry no privacy promise.** This includes OpenAI-compatible endpoints such as RedPill used through that provider: the app does no attestation or pinning for them.
+1. **TOFU proves the enclave code hasn't changed since first use on this device. It does not prove the code is genuine.** Venice publishes no reference measurements. Intel PCS PCK CRL & Root CA CRL revocation checking (`VeniceIntelCrlService`) is now implemented and enforced by default (pending live Intel/Venice run in Section 4.1); Intel TCB-info collateral is still not checked.
+2. **Opt-in side features leave the enclave.** Image generation, embeddings/RAG, remote TTS, and remote STT send text/audio in plaintext to other providers. Under Venice E2EE, automatic background egress (Moments auto-image, RAG auto-retrieval, remote TTS auto-play) is blocked by default, and manual remote actions prompt an explicit plaintext-egress confirmation warning.
+3. **Live2D assets and MCP server addresses are not encrypted on disk.** SQLCipher encrypts the database, API keys, prompt manager presets, global variables, quick replies, regex scripts, per-chat stats, custom themes, backgrounds, and character voices; vault-wrapped AES-256-GCM (`VaultMediaCipher`) encrypts saved media & files (`avatars/`, `chat_images/`, all `attachments/`, `backgrounds/`, `sprites/`, `moments/`, `worlds/`, Data Bank sources, `vector_collections.json`, `world_runtime.json`) and rotated audit logs (`audit/external_calls.jsonl`, `audit/tool_executions.jsonl`, `audit/mcp_activity.jsonl`). Live2D model files (needed on disk by the native renderer) and `mcp/settings.json` (bearer tokens are in secure storage) remain disclosed in Security settings.
+4. **Other providers carry no privacy promise.** This includes OpenAI-compatible endpoints such as RedPill used through that provider: the app does no attestation or pinning for them.
 
 ### Totals
 
@@ -176,12 +175,15 @@ The code for these is done. Items marked **Verified (Android 15)** were tested o
 | S6, T-8 | The TD_QE identity check and TOFU pinning pass a **real** Venice quote with a real Intel PCK chain | **Verified (live Venice):** Passed on both `phala` (`e2ee-qwen-2-5-7b-p`, `e2ee-gemma-4-26b-a4b-uncensored-p`, `e2ee-glm-5-3-p`) and `near-ai` (`e2ee-glm-5-3-flash`): TDX Quote v4 (`teeType=0x81`, `certDataType=6`, `debug=false`), `TD_QE` `MRSIGNER`/`ISVPRODID=2`/`ISVSVN=6`, 3-cert Intel SGX Root CA chain, `REPORTDATA` key+padding+raw-nonce binding, TOFU `firstUsePinned` -> `matched` (identical `MRTD`/`RTMR0..3`), and NVIDIA NRAS GPU `verified=true` |
 | S16 | Whether Venice's `/tee/signature` covers `reasoning_content` | **Verified & fixed (live Venice):** Live inspection showed Venice's outer proxy (`outerface-api-server`) rewrites the request JSON and SSE envelope before/after forwarding to `phala` (`<h1:h2>`) and `near-ai` (`<upstream_model>:<h1:h2>`), so client-side hash recomputation cannot match either answer or reasoning tokens (per Venice's own `verification.description` step 4). Fixed `VeniceTeeService` to strictly verify EIP-191 signer == attested `signing_address`, `requested_request_id`, `model`, `upstream_model`, and `receipt.event_log`, mark `hashesVerifiedLocally: false`, keep `hasUnverifiedReasoning: true`, and disclose proxy-reported hashes in the UI |
 | S5, M5 | Public `http://` is refused and a LAN host works only after opt-in, on Android | **Verified (Android 15):** `http://example.com/v1` blocked on save; RFC1918 `http://192.168.68.104:18081/v1` held behind per-host "Allow LAN HTTP Host?" dialog (0 packets before opt-in) and delivered `GET /v1/models HTTP/1.1` after opt-in |
-| S9, H6, M8 | Real SQLCipher `ATTACH … KEY` / `sqlcipher_export` migration, rekey in WAL mode, kill during migration | **Partially verified (Android 15):** Fresh SQLCipher 4.10.0 community vault creation, unlock, and reads/writes verified on device; legacy migration, WAL passphrase rekey, and mid-migration `force-stop` still need an on-device run |
+| S9, H6, M8 | Real SQLCipher `ATTACH … KEY` / `sqlcipher_export` migration, rekey in WAL mode, kill during migration | **Verified for vault lifecycle & WAL rekey (Android 15):** Fresh SQLCipher 4.10.0 community vault creation, unlock, reads/writes, and live **WAL-mode passphrase rekey** (`Change Vault Passphrase` -> `Lock Vault Now` -> old passphrase rejected -> new passphrase unlocks with chats and Moments intact) verified on device; legacy plaintext migration and mid-migration `force-stop` remain covered by unit tests |
 | S7 | No chat content in logcat from a release-mode build | **Verified (Android 15):** Live chat round-trip with canary prompt/reply (`CANARY_USER_MSG_98765` / `CANARY_REPLY_SECRET_54321`) and dummy API key produced 0 Flutter logcat lines and 0 secret/content leaks from the app PID |
 | S20, R19 | Background auto-lock, including deep sleep | **Verified (Android 15):** Backgrounded app (`KEYCODE_HOME`), forced Android Doze deep `IDLE` for 65s (1-minute timeout, PID stayed alive throughout), resumed to `Unlock Vault` screen |
 | S12 | MCP refuses a live 302 | **Verified (Android 15):** `adb reverse` 302 server on `:19000` -> `:19001`; app aborted with `MCP error [redirect_blocked]: HTTP redirects are blocked for MCP connections (HTTP 302)` and `:19001` received 0 hits; encrypted MCP audit log (`R18`) rendered cleanly |
-| S19 | Wipe clears all app storage | **Pending:** Compare app storage in Settings before and after a wipe |
-| H7 (wipe auth) | Android `BiometricPrompt` / `KeyguardManager` blocks wipe when cancelled and proceeds when authenticated | **Pending:** Test wipe on a lock-screen-enabled Android device (cancel vs authenticate) |
+| S19 | Wipe clears all app storage | **Verified (Android 15):** Pre-wipe `dumpsys diskstats` baseline recorded (`data = 1,044,480 B`, `cache = 552,960 B`); after authenticated **Wipe All Local Vault Data**, app reset immediately to **Create Encrypted Vault** with vault DB, media, audit logs, prefs, and keystore pepper cleared (live Android App Info **Storage & cache** while open on Create Vault: `User data = 4.51 MB`, `Cache = 614 kB` Flutter/WebView/ART runtime baseline) |
+| H7 (wipe auth) | Android `BiometricPrompt` / `KeyguardManager` blocks wipe when cancelled and proceeds when authenticated | **Verified (Android 15):** Triggered **Wipe All Local Vault Data** (10s countdown + confirmation word): cancelling the Android screen-lock/biometric prompt aborted the wipe and left the vault intact; retrying and authenticating completed the wipe cleanly to **Create Encrypted Vault** |
+| Intel CRL (live) | `VeniceIntelCrlService` fetches, parses (strict CRL extensions + `cRLSign` KeyUsage + rollback guard), verifies, and SQLCipher-caches live Intel PCS PCK CRL & Root CA CRL against real Venice TDX quotes | **Verified (live Venice + Android 15):** `test/venice_live_attestation_and_e2ee_test.dart` passed 4/4 (cold fetch `intelCrlChecked=true`, `intelCrlFromCache=false` -> warm cache hit `intelCrlFromCache=true`; `phala` + `near-ai` + `e2ee-qwen3-6-35b-a3b`). Confirmed live on Moto G85 5G (Android 15) in `Venice Enclave Security` inspector: Android's native TLS trust store fetched both `PCK (platform)` and `Intel Root CA` CRLs (`valid until 2027-01-07T05:26:22.000Z`), cached them in SQLCipher (`(cached)` on subsequent live E2EE chat with `Signed (Unbound)` badge and 0 logcat leaks). *(Inspector banner at `venice_security_inspector_sheet.dart:1183` updated to say "online Intel TCB-info collateral".)* |
+| `BUG-3` (Moments gallery) | Saving an encrypted Moment photo decrypts cleanly and appears intact in the Android Gallery (`Gal.putImageBytes`) | **Verified (Android 15):** Created a Moment with `test_moment_canary.png` (`251 B`, SHA-256 `4b148827c7e6ea015837c79b13f4cccd334c952af0971162a02206b88c535725`), encrypted at rest, tapped **Save photo**, and confirmed `/sdcard/Pictures/Sanctum/image.png` was written via `Gal.putImageBytes` with valid PNG magic bytes (`89 50 4e 47 … IHDR`) and byte-identical SHA-256 |
+| `BUG-5` (Android SAF export) | Saving `.ntc.enc` chat exports and `.ntb` backups via Android `FilePicker.saveFile(..., bytes: ...)` writes valid files | **Verified (Android 15):** Encrypted chat export (`cat_1796623900976175.ntc.enc`) built the AES-256-GCM envelope and opened the Android 15 Share sheet (`exportAndShareEncrypted`). Encrypted full backup export via `Settings -> Security & Vault` (`FilePicker.platform.saveFile(..., bytes: ...)`) wrote a valid `43,561 B` file at `/sdcard/Download/Sanctum_backup_2026-12-08_00-46-45.ntb.enc` (`nativetavern-encrypted-backup`, `pbkdf2-sha256`, `600000` iterations), and re-importing it via Android 15 `FilePicker` decrypted cleanly and displayed the `Backup Security Summary` (`S1`/`S2` protected settings skipped, local provider endpoints/credentials preserved) |
 | TOFU UI | Badge and "Accept new fingerprint" wording reads honestly | **Verified (Android 15 + live Venice):** Tested live on Moto G85 5G (`e2ee-qwen3-6-35b-a3b`, 608 encrypted chunks decrypted, zero-plaintext history); header shows `TDX Attested (TOFU)` and Security Inspector sheet accurately displays `Hardware TDX Attested (Code Unpinned)`, `Matches remembered fingerprint`, `S16` proxy-reported hash banner, and verified enclave EIP-191 signer |
 
 **Tooling:** adb 1.0.41 is installed at `C:\Android\sdk`; physical Moto G85 5G (`ZY22LTRZ8G`, Android 15 / API 35) and gitignored `config/local-dev-keystore.jks` + `config/local-dev-key.properties` are configured.
@@ -190,7 +192,7 @@ The code for these is done. Items marked **Verified (Android 15)** were tested o
 
 | ID | Gap | Severity | Suggested fix |
 |---|---|---|---|
-| H1, R2, S6 | No Intel TCB-info or CRL (revocation) check; no Venice reference measurements, only TOFU | Medium | Deferred until live Venice quotes are verified (decision #8); then add PCS or bundled collateral |
+| H1, R2, S6 | No Intel TCB-info collateral check; no Venice reference measurements, only TOFU. (Intel PCS PCK CRL & Root CA CRL verification is implemented, enforced by default, and live-verified on Dart + Android 15.) | Medium | Add Intel TCB-info collateral verification when desired; keep local PCK chain, CRL verification, TD_QE identity, and TOFU pinning |
 | H8 (Live2D only) | Live2D model files remain unencrypted on disk (native renderer requires disk paths); disclosed in UI. Image media and audit logs are now encrypted at rest. | Low (disclosed) | Accepted (decision #9) |
 | R30 (part) | MCP server addresses remain in plaintext `mcp/settings.json` (tokens are in secure storage); disclosed in UI | Low (disclosed) | Accepted (decision #7) |
 | R30 (part) | The raw DB key (`rawKeyHex`) stays on the Dart heap | Low | Inherent Dart `String` immutability limit |
@@ -247,4 +249,95 @@ The code for these is done. Items marked **Verified (Android 15)** were tested o
 - **Static checks done by reading code:** mcp_dart 2.4.0 transport client creation (S12), the backup-restore provider and key handling (S1), and the passphrase checks running only on create, change and export (V-13).
 - **Android device run (Moto G85 5G, Android 15 / API 35, `.dev` release APK built via `build_android.sh`):** Verified `S30` isolated signing/package ID, `AndroidManifest.xml` & `dumpsys package` flags (`allowBackup=false`, non-debuggable, `run-as` refused), `FLAG_SECURE` (`screencap` 0/1078 non-black pixels), SQLCipher 4.10.0 vault create/unlock, `S5`/`M5` public HTTP block + per-host LAN opt-in, `S7` release `logcat` zero-leak live chat, `S12` live MCP 302 redirect refusal + `R18` encrypted audit log, and `S20`/`R19` 65s Doze deep-sleep background auto-lock.
 - **Live Venice API run (`test/venice_live_attestation_and_e2ee_test.dart`, env-gated via `VENICE_LIVE_API_KEY`) & live on-device Venice chat:** 4/4 live tests passed against `https://api.venice.ai/api/v1` (real TDX Quote v4, `TD_QE` `ISVSVN=6`, Intel SGX Root CA PCK chain, TOFU `firstUsePinned` -> `matched`, NVIDIA NRAS GPU `verified=true`, `phala`, `near-ai`, and multi-system + multi-user `e2ee-qwen3-6-35b-a3b`), plus live multi-turn E2EE chat verified on Moto G85 5G (608 encrypted chunks decrypted, verified enclave signer, 0 logcat leaks, TOFU UI inspected).
-- **Still not done:** On-device SQLCipher legacy migration / WAL passphrase rekey / `force-stop` recovery (`S9`, `H6`, `M8`), and destructive wipe verification (`H7` `BiometricPrompt` cancel vs authenticate, `S19` storage clearance).
+- **Still not done (on-device):** Legacy plaintext SQLCipher migration & mid-migration `force-stop` recovery (`S9`, `H6`, covered by unit tests). All other Android 15 checks — WAL passphrase rekey (`M8`), `H7` `BiometricPrompt` cancel vs authenticate, `S19` wipe storage reset, `BUG-3` Moments gallery save, and `BUG-5` SAF encrypted backup export/re-import — are now verified on Moto G85 5G.
+
+## 7. Final sweep (2026-12-07)
+
+Four independent read-only reviews were run: the c601b01 vault and media encryption, the c601b01 Venice changes, the areas listed in 4.5, and imports, sanitizer, network and build scripts. The main findings were then checked against the code before fixing.
+
+### 7.1 Fixed
+
+| ID | Severity | Finding | Fix |
+|---|---|---|---|
+| F-1 | High | The proxy-format `/tee/signature` path (S16) accepted any enclave-signed `<hash>:<hash>` text. The request ID, `upstream_model` and receipt are unsigned fields, so a malicious proxy could replay an older enclave signature for a forged reply. Response chunks use anonymous ECIES, so this signature is the only integrity check. The reply then showed a green "E2EE Verified". | A replay guard: one signed text can vouch for only one request ID. Proxy-path results now show amber ("Signed (Unbound)" badge, "Signed, Content Not Bound" banner, checklist item 8 = warn), with a warning card even when there is no reasoning. |
+| F-2 | Low | An older request's late signature result could overwrite a newer request's badge. | Re-checks `isLatestRequest` after the network `await`. |
+| F-3 | Low | A request record whose reply failed verification stayed stored, so "Verify Last Signature" could later mark a never-shown reply as verified. | The record is discarded on failure. |
+| F-4 | Low | Signature state carried over when the endpoint changed but the model stayed the same. | An endpoint change resets the state, the same as a model change. |
+| F-5 | Info | `_streamOpenAI` was a dead path with no Venice guard. | Removed. |
+| F-6 | Medium | Media and audit writes after the vault locked were silently written as plaintext. | Once a vault key has been loaded, writes throw `VaultMediaLockedException`. Audit repositories drop the line instead. |
+| F-7 | Medium | Cloud-restored `chat_images/` were written as plaintext (the `storageRoot` value never matched). | Matches `documents` + `chat_images/`. |
+| F-8 | Low-Med | Picked image attachments (`_addAttachmentFromPath`) were copied as plaintext. | Image files go through `copyIntoEncrypted`. |
+| F-9 | Low | A malformed stored media key was silently replaced, which made all media unreadable. | Throws instead. |
+| F-10 | Low | On Android, a missing wipe-auth channel handler let a wipe skip authentication. | On Android, a missing handler counts as `cancelled`. |
+| F-11 | Low | A crafted `backupSequence` (2^63-1) overflowed and disabled rollback detection. | Sequences above 2^40 are ignored. |
+| F-12 | Medium | Image-generation `downloadImage` fetched model- or provider-supplied URLs with no SSRF check or size cap. | Same-origin as the configured image endpoint only. Anything else goes through `fetchPublicHttpsBytes` (public https, no redirects). 32 MiB cap. |
+| F-13 | Low-Med | `Image.network` / `NetworkImage` bypassed the safe image provider: moment avatars, the background preview, and the Google account photo. | Use `SafeNetworkImageProvider`. |
+| Test | — | `database_migration_harness_test` failed after B-9 (sequence row after restore). | Expectation updated. |
+
+### 7.2 Open (Low / Info, not fixed)
+
+- **F-1 residual:** proxy-path signatures are still not bound to the reply content. Without a signed hash the client can recompute, a proxy willing to make one real request per forged reply is not detected. The UI now says so. The alternative is refusing to display such replies, which would stop Venice chat today.
+- **Vault:**
+  - The legacy-media migration is not serialized with concurrent writers.
+  - Plaintext originals are not shredded.
+  - Migration failures are silent.
+  - The AES-GCM AAD is not bound to the file path.
+  - `BIOMETRIC_WEAK` is accepted for wipe confirmation.
+- **Network:**
+  - DNS-rebinding window in `fetchPublicHttpsBytes`.
+  - NAT64/6to4/Teredo are missing from the blocked-IP list.
+  - `debugPrint` is not silenced in release builds, so exception text can reach logcat.
+  - The Gemini image key is sent in the URL query.
+- **Build:** `tool/discord_release.sh` puts the bot token on the curl command line. `build_android.sh` leaves `android/key.properties` and the keystore on disk after the build.
+- **Imports and storage:**
+  - Live2D ZIP import buffers up to 512 MB in RAM.
+  - YAML depth is checked after parsing (the parse runs in an isolate).
+  - Storage cleanup treats the whole platform cache directory as transient.
+- **Areas from 4.5 reviewed and found clean:**
+  - XML (no DTD entity expansion) and YAML (anchors and aliases rejected — **bypass found and patched in Section 8 `UC3-1`**).
+  - The manifest: launcher only, no deep links, nothing runs before unlock.
+  - The WebView: JavaScript off, file and content access off, no JS channels.
+  - ZIP extraction (bounded, no symlinks, no zip-slip).
+
+## 8. Use-case security audit & hardening (2026-12-07)
+
+Four parallel end-to-end use-case audits were run against the Android codebase (covering the new `VeniceIntelCrlService`, Venice egress boundaries, vault/backup/storage lifecycle, untrusted content/macros/HTML/MCP, and previously unreviewed subsystems: RPG, Story, Moments, Data Bank, Live2D/Spine, and unused Rust). All verified Android findings were patched and covered by `test/use_case_security_fixes_2026_12_07_test.dart`.
+
+### 8.1 Fixed security & privacy findings
+
+| ID | Severity | Finding | Fix |
+|---|---|---|---|
+| UC1-1 | High | Automatic RAG retrieval (`ragContextProvider`) sent Venice E2EE user messages in plaintext to remote embedding APIs without warning. | Suppressed automatic remote embeddings under Venice E2EE (`shouldBlockAutomaticPlaintextEgress`), recorded `ragVeniceEgressNoticeProvider` with in-chat SnackBar notice, and gated manual embedding behind `confirmVenicePlaintextEgress`. |
+| UC1-2 | High | Automatic remote TTS (`autoPlay`) and manual remote TTS/STT in chat sent decrypted Venice replies/voice audio to remote APIs without warning. | Blocked unconfirmed remote TTS under Venice in `ttsSpeakProvider` & `_handleChatTTSChange` (local system TTS and loopback remain allowed); added `confirmVenicePlaintextEgress` to manual TTS buttons and remote STT voice input. |
+| UC1-3 | Medium | `VeniceIntelCrlService` ignored CRL & entry extensions (delta CRL, IDP, critical extensions), allowed CRL rollback on refresh, and did not check CA `cRLSign` KeyUsage. | Parsed/validated CRL & entry extensions (fail closed on delta CRLs, indirect/partial-scope IDP, and unknown critical extensions), enforced monotonic `(crlNumber, thisUpdate)` against cached CRLs, required `cRLSign` KeyUsage, rejected multi-block PEM / non-zero `unusedbits` / trailing signature bytes, and drained non-200 CRL streams. |
+| UC1-4 | Medium | Blocked Moments auto-image jobs stayed queued as retryable `OperationLog` rows with plaintext Venice prompts and could fire after switching providers. | Threw `VenicePlaintextEgressBlockedException`, scrubbed `prompt`/`body` from the job payload, and called `stopRetrying`. |
+| UC1-5 | Low-Med | X.509 parser skipped inner/outer `signatureAlgorithm` match & duplicate extensions; attestation cache lacked `!now.isBefore(fetchedAt)` rollback check; `acceptChangedVeniceEnclaveFingerprint` lacked endpoint check; `validatePublicHttpsUrl` allowed trailing FQDN dots (`localhost.`). | All enforced in `venice_tee_service.dart`, `llm_service.dart`, and `endpoint_security_policy.dart`. |
+| UC2-1 | High | Restored backup `messages.attachmentsJson` paths were read, vault-decrypted, and base64-uploaded to the LLM via `_buildMultimodalMessage` with no directory confinement or size cap. | Confined `_buildMultimodalMessage` strictly inside `<dataPath>/attachments` & `<documents>/chat_images` (symlink-checked, image-only, 20 MiB cap) and sanitized restored `attachmentsJson` in `DatabaseBackupService._importMessages`. |
+| UC2-2 | High | Restored `dataBankDocuments.id` values allowed `..` path traversal in `FileDataBankManagedFileStore` (`stageDeletion` could delete directories outside `data_bank/`). | Enforced single-segment identifier validation and canonical `p.isWithin` confinement in both `FileDataBankManagedFileStore` and `DatabaseBackupV15Adapter`. |
+| UC2-3 | High | Data Bank sources, non-image attachments, `worlds/` images, `world_runtime.json`, and sensitive `SharedPreferences` (prompts, global variables, quick replies, regex rules, per-chat stats, CFG scale, custom themes, backgrounds, character voices) were stored unencrypted at rest. | Encrypted Data Bank sources (with transparent decrypt on ingestion), all attachments, `worlds/` images, and `world_runtime.json` via `VaultMediaCipher`; moved sensitive settings providers into SQLCipher `global_states` via `VaultSecretSettingsStore.readVaultString`/`writeVaultString` and updated Security settings disclosure. |
+| UC2-4 | Med-High | `GoogleDriveService` OAuth session survived vault wipe; `DebugLogService` and `VariablesService` retained in-memory state across lock/wipe. | Cleared `DebugLogService` & `VariablesService` on lock and wipe, and called `GoogleDriveService.instance.signOut()` on wipe (with `finally` cleanup). |
+| UC2-5 | Medium | `GoogleDriveService.deleteBackup` interpolated `mediaName` into the Drive query without escaping single quotes. | Rejected quotes/backslashes in names/parent IDs and verified `companion.name == mediaName` before deletion. |
+| UC2-6 | Medium | `VaultService.rekeyVault` did not enforce `VaultUnlockThrottle`. | Wired `_unlockThrottle` check, failure recording, and reset into `rekeyVault`. |
+| UC2-7 | Medium | When `allowEndpointImport == false`, `_importLlmConfigs` still inserted new untrusted `llm_configs` rows; `CloudBackupOperationNotifier.importFromFile` did not check companion `.ntm` filename traversal. | Skipped new `llm_configs` rows when `allowEndpointImport == false`; rejected path separators/`..` in companion `.ntm` names. |
+| UC2-8 | Low | `VaultMediaCipher.decryptAuditLine` returned legacy plaintext audit lines while locked; `VaultSecretSettingsStore.scrubSecrets` skipped `List` values. | Returned `null` when vault-managed cipher is locked; added recursive list scrubbing in `scrubSecrets`. |
+| UC3-1 | High | RPG YAML `_findUnsafeYamlFeature` reset quote state per line, letting multiline quoted strings bypass anchor/alias rejection before `_yamlToJson` expanded the graph. | Carried quote & block-scalar state across lines and enforced node-count, depth, and container-identity checks directly inside `_yamlToJson`. |
+| UC3-2 | High | `MacroService` allowed sequential character-macro Billion-Laughs cascades, unbounded synchronous `{{roll::NdM}}` loops, `int.parse`/`nextInt` crashes, and `!` negation stack overflow. | Replaced character macros with single-pass capped expansion (512 KiB), bounded `roll`/`random`/`greeting` with `int.tryParse`, and made `!` negation iterative. |
+| UC3-3 | High | Untrusted character cards & lorebooks silently read and mutated global variables via `{{$var}}` macros (bypassing S23). | Blocked global variable reads/writes by default in `MacroService` (`allowGlobalVariables = false`). |
+| UC3-4 | Medium | `HtmlSanitizer.sanitizeImageSrc` omitted `EndpointSecurityPolicy.validatePublicHttpsUrl`, allowing `https://127.0.0.1` / RFC1918 / metadata URLs in HTML WebViews when remote images were enabled. | Enforced `EndpointSecurityPolicy.validatePublicHttpsUrl(uri)` inside `sanitizeImageSrc`. |
+| UC3-5 | Medium | MCP `executeTool` did not check runtime arguments for high-risk or undeclared keys on open-schema `alwaysAllow` tools; MCP HTTP client lacked a pre-decode byte cap. | Added recursive `hasHighRiskArgumentName` and `hasUndeclaredArguments` checks in `executeTool` (forcing per-call approval) and added a 4 MiB streaming response cap in `_NoRedirectAuditedMcpHttpClient`. |
+| UC3-6 | Medium | Unbounded file copies/reads in Data Bank `storeSource`, chat RPG import, AI preset import, Prompt Manager import (which also activated silently), and Regex import. | Added pre-copy/streaming byte caps across all five paths and added a confirmation dialog before applying imported Prompt Manager presets. |
+| UC3-7 | Low-Med | `VariablesService` indexed list writes had no upper bound or `< 0` check. | Bounded list index writes to `0..10000`. |
+| UC4-1 | High | Live2D & Spine loaders had no directory containment for `appData`/`fileSystem` paths or joined manifest/motion/atlas filenames. | Confined all Live2D/Spine file access strictly within `<dataPath>/live2d_models` with `p.isWithin`. |
+| UC4-3 | Medium | RPG dice validator & rule engine accepted unbounded dice counts (e.g. `999999999d6`), causing OOM/freeze or `FormatException`. | Bounded dice expressions (`1..100` dice, `2..10000` sides, `|modifier| <= 10000`) in both `RpgScenarioValidator` and `RpgRuleEngine`. |
+| UC4-4 | Low-Med | `GoRouter(debugLogDiagnostics: true)` logged routes in release; raw `print()` in `VariablesService`/`regex_providers`; unsanitized paths in `SpriteService.addSprite` & `CharacterRepository.saveAvatar`. | Set `debugLogDiagnostics: kDebugMode`, guarded debug logs with `kDebugMode`, and sanitized/confined sprite & avatar writes. |
+
+### 8.2 Fixed functional & operational bugs
+
+| ID | Severity | Bug | Fix |
+|---|---|---|---|
+| BUG-1 | High | `ExternalCallAuditInterceptor` rejected cleartext-HTTP and consent blocks with `DioExceptionType.cancel`, causing streaming LLM & STT to swallow security blocks silently. | Recorded blocked calls and rejected with `DioExceptionType.unknown`; explicitly surfaced `CleartextHttpBlockedException` / `AiDataSharingConsentRequiredException` in `LLMService`, `voice_adapter_contract.dart`, and `EmbeddingService`. |
+| BUG-2 | High | `VectorStorageService._chunkByFixedSize` looped infinitely until OOM whenever `overlap > 0`; `persist()` was unserialized and `clearAll()` did not persist. | Fixed end-of-text termination and progress bounds, serialized `persist()`, and persisted `clearAll()`. |
+| BUG-3 | Medium | Saving Moment photos passed the encrypted file path straight to `Gal.putImage`. | Decrypted bytes via `VaultMediaCipher.instance.readFile` and called `Gal.putImageBytes`. |
+| BUG-4 | Medium | IPv6 LAN HTTP allowlist entries with ports (`[fd00::1]:8080`) never matched unbracketed `Uri.host` lookups. | Normalized IPv6 `host:port` consistently with brackets in `LanHttpAllowlistStore.isAllowed` and `EndpointSecurityPolicy.validateApiEndpoint`. |
+| BUG-5 | Medium | `WorldRuntime._writeDueStoryChapters` never incremented `attempts` (infinite 1-min retries); `ChatExportService` & `CloudBackupOperationNotifier.exportToFile` omitted `bytes:` required by `file_picker` 10.x on Android; `FetchedModelsNotifier` auto-fetched models even when Image Gen was disabled. | Added retry limits/claim to `storyChapter`, passed `bytes:` on mobile `saveFile` (and handled nullable `path` on import), and gated `FetchedModelsNotifier` behind `_settings.enabled`. |
+| BUG-6 | Low-Med | 3-arg `{{if::cond::then::else}}` was dead code; `/delete [count]` crashed on stale message count; embedded lorebook import ignored `enabled` & entry flags; `FileMcpActivityRepository` lacked log rotation; `EmbeddingService` lacked `index >= 0` check. | All fixed (`macro_service.dart`, `chat_screen.dart`, `import_screen.dart`, `world_info_repository.dart`, `mcp_repository.dart`, `embedding_service.dart`). |

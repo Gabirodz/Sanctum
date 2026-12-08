@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:native_tavern/core/security/vault_key_derivation.dart';
 import 'package:native_tavern/data/database/database.dart';
 import 'package:path/path.dart' as p;
@@ -55,6 +56,18 @@ class VaultMediaCipher {
 
   Uint8List? _activeKey;
 
+  /// Set once a vault has provided the media key in this process. From then
+  /// on, writes while the key is cleared (vault locked mid-write) fail closed
+  /// instead of silently landing on disk as plaintext. Standalone unit tests
+  /// that never load a vault key keep the plaintext passthrough.
+  bool _vaultManaged = false;
+
+  void _assertWritable() {
+    if (_vaultManaged && _activeKey == null) {
+      throw const VaultMediaLockedException();
+    }
+  }
+
   /// Returns `true` when an unlocked vault media key is active in memory.
   bool get hasActiveKey => _activeKey != null;
 
@@ -92,11 +105,17 @@ class VaultMediaCipher {
         final decoded = base64Decode(existing.value.trim());
         if (decoded.length == _keyLength) {
           _setActiveKeyCopy(decoded);
+          _vaultManaged = true;
           return;
         }
       } catch (_) {
-        // Fall through and generate a clean key if malformed.
+        // Handled below.
       }
+      // A stored key that does not decode to 32 bytes must never be silently
+      // replaced: that would make every encrypted media file unreadable.
+      throw StateError(
+        'Stored vault media key is malformed; refusing to replace it.',
+      );
     }
 
     final freshKey = VaultKeyDerivation.generateSalt(_keyLength);
@@ -109,9 +128,17 @@ class VaultMediaCipher {
             ),
           );
       _setActiveKeyCopy(freshKey);
+      _vaultManaged = true;
     } finally {
       VaultKeyDerivation.zeroFill(freshKey);
     }
+  }
+
+  /// Clears the key and the vault-managed flag (unit/widget tests only).
+  @visibleForTesting
+  void resetForTesting() {
+    clearKey();
+    _vaultManaged = false;
   }
 
   /// Sets a raw 32-byte key directly (intended for unit/widget tests).
@@ -213,6 +240,7 @@ class VaultMediaCipher {
   /// Writes [plaintextBytes] to [file], encrypting with AES-256-GCM when the
   /// vault media key is active. Uses a sibling `.tmp` file for atomic replace.
   Future<void> writeFile(File file, List<int> plaintextBytes) async {
+    _assertWritable();
     await file.parent.create(recursive: true);
     final raw = plaintextBytes is Uint8List
         ? plaintextBytes
@@ -244,8 +272,10 @@ class VaultMediaCipher {
 
   /// Encrypts a single UTF-8 audit-log JSON line as `NTAL1:<base64>` when the
   /// vault key is active; returns [plaintextLine] unchanged when no key is
-  /// loaded (for standalone unit tests without a vault).
+  /// loaded (for standalone unit tests without a vault). Throws
+  /// [VaultMediaLockedException] if a vault key was loaded and then cleared.
   String encryptAuditLine(String plaintextLine) {
+    _assertWritable();
     final key = _activeKey;
     if (key == null || isEncryptedAuditLine(plaintextLine)) {
       return plaintextLine;
@@ -275,6 +305,7 @@ class VaultMediaCipher {
   String? decryptAuditLine(String storedLine) {
     final trimmed = storedLine.trim();
     if (trimmed.isEmpty) return null;
+    if (_vaultManaged && _activeKey == null) return null;
     if (!isEncryptedAuditLine(trimmed)) {
       return trimmed;
     }
@@ -386,4 +417,13 @@ class VaultMediaCipher {
       rethrow;
     }
   }
+}
+
+/// Thrown when media or an audit line would be written after the vault locked.
+class VaultMediaLockedException implements Exception {
+  const VaultMediaLockedException();
+
+  @override
+  String toString() =>
+      'VaultMediaLockedException: vault is locked; refusing plaintext write';
 }

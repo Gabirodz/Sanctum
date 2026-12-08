@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:native_tavern/core/security/vault_media_cipher.dart';
+import 'package:native_tavern/core/security/venice_egress_guard.dart';
 import 'package:native_tavern/data/models/character.dart';
 import 'package:native_tavern/data/models/chat.dart';
 import 'package:native_tavern/data/models/data_bank.dart';
@@ -849,7 +850,29 @@ final class MomentService {
         now: _now(),
       );
     }
-    final imagePath = await _generatePhoto(prompt);
+    String? imagePath;
+    try {
+      imagePath = await _generatePhoto(prompt);
+    } on VenicePlaintextEgressBlockedException catch (e) {
+      // UC1-4: Never leave Venice-derived plaintext prompts queued for retry.
+      if (operations != null) {
+        final scrubbed = await operations.updatePayload(
+          claimed,
+          {
+            'characterId': authorId,
+            'authorName': authorName,
+            'postId': postId,
+          },
+          now: _now(),
+        );
+        await operations.stopRetrying(
+          scrubbed,
+          reason: e.message,
+          now: _now(),
+        );
+      }
+      return null;
+    }
     if (imagePath == null) {
       if (claimed.attempts >= maxAttempts) {
         await operations?.stopRetrying(
@@ -903,7 +926,30 @@ final class MomentService {
         now: _now(),
       );
     }
-    final imagePath = await _generatePhoto(prompt);
+    String? imagePath;
+    try {
+      imagePath = await _generatePhoto(prompt);
+    } on VenicePlaintextEgressBlockedException catch (e) {
+      // UC1-4: Scrub Venice-derived plaintext prompt/body and stop retrying so
+      // a later provider switch cannot leak blocked Venice prompts.
+      if (job != null && operations != null) {
+        final scrubbed = await operations.updatePayload(
+          job,
+          {
+            'characterId': character.id,
+            'authorName': _displayName(character),
+            'postId': postId,
+          },
+          now: _now(),
+        );
+        await operations.stopRetrying(
+          scrubbed,
+          reason: e.message,
+          now: _now(),
+        );
+      }
+      return null;
+    }
     if (imagePath == null) {
       if (job != null) {
         await operations?.markIncomplete(
@@ -933,6 +979,8 @@ final class MomentService {
       final bytes = await generator(prompt);
       if (bytes == null || bytes.isEmpty) return null;
       return saveImageBytes(bytes);
+    } on VenicePlaintextEgressBlockedException {
+      rethrow;
     } catch (_) {
       return null;
     }

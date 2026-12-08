@@ -1,26 +1,40 @@
 import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import 'package:native_tavern/core/security/vault_secret_settings_store.dart';
+import 'package:native_tavern/core/services/initialization_service.dart';
+import 'package:native_tavern/data/database/database.dart';
 import 'package:native_tavern/data/models/cfg_scale.dart';
 
 /// Provider for CFG Scale settings
 final cfgScaleSettingsProvider =
     StateNotifierProvider<CFGScaleSettingsNotifier, CFGScaleSettings>((ref) {
-  return CFGScaleSettingsNotifier();
+  AppDatabase? db;
+  try {
+    db = ref.watch(databaseProvider);
+  } on UnimplementedError {
+    db = null;
+  }
+  return CFGScaleSettingsNotifier(db: db);
 });
 
-/// Notifier for managing CFG Scale settings
+/// Notifier for managing CFG Scale settings (stored in SQLCipher vault, UC2-3)
 class CFGScaleSettingsNotifier extends StateNotifier<CFGScaleSettings> {
   static const _storageKey = 'cfg_scale_settings';
+  final AppDatabase? _db;
 
-  CFGScaleSettingsNotifier() : super(const CFGScaleSettings()) {
+  CFGScaleSettingsNotifier({AppDatabase? db})
+      : _db = db,
+        super(const CFGScaleSettings()) {
     _loadSettings();
   }
 
   Future<void> _loadSettings() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final json = prefs.getString(_storageKey);
+      final json = await VaultSecretSettingsStore.readVaultString(
+        storageKey: _storageKey,
+        db: _db,
+      );
+      if (!mounted) return;
       if (json != null) {
         state = CFGScaleSettings.deserialize(json);
       }
@@ -31,8 +45,11 @@ class CFGScaleSettingsNotifier extends StateNotifier<CFGScaleSettings> {
 
   Future<void> _saveSettings() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_storageKey, CFGScaleSettings.serialize(state));
+      await VaultSecretSettingsStore.writeVaultString(
+        storageKey: _storageKey,
+        value: CFGScaleSettings.serialize(state),
+        db: _db,
+      );
     } catch (e) {
       // Ignore save errors
     }
@@ -118,15 +135,24 @@ class CFGScaleSettingsNotifier extends StateNotifier<CFGScaleSettings> {
 /// This should be used in conjunction with chat metadata
 final chatCFGSettingsProvider = StateNotifierProvider.family<
     ChatCFGSettingsNotifier, ChatCFGSettings, String?>((ref, chatId) {
-  return ChatCFGSettingsNotifier(chatId);
+  AppDatabase? db;
+  try {
+    db = ref.watch(databaseProvider);
+  } on UnimplementedError {
+    db = null;
+  }
+  return ChatCFGSettingsNotifier(chatId, db: db);
 });
 
-/// Notifier for chat-specific CFG settings
+/// Notifier for chat-specific CFG settings (stored in SQLCipher vault, UC2-3)
 class ChatCFGSettingsNotifier extends StateNotifier<ChatCFGSettings> {
   final String? chatId;
+  final AppDatabase? _db;
   static const _storageKeyPrefix = 'chat_cfg_settings_';
 
-  ChatCFGSettingsNotifier(this.chatId) : super(const ChatCFGSettings()) {
+  ChatCFGSettingsNotifier(this.chatId, {AppDatabase? db})
+      : _db = db,
+        super(const ChatCFGSettings()) {
     if (chatId != null) {
       _loadSettings();
     }
@@ -135,8 +161,11 @@ class ChatCFGSettingsNotifier extends StateNotifier<ChatCFGSettings> {
   Future<void> _loadSettings() async {
     if (chatId == null) return;
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final jsonStr = prefs.getString('$_storageKeyPrefix$chatId');
+      final jsonStr = await VaultSecretSettingsStore.readVaultString(
+        storageKey: '$_storageKeyPrefix$chatId',
+        db: _db,
+      );
+      if (!mounted) return;
       if (jsonStr != null && jsonStr.isNotEmpty) {
         final decoded = jsonDecode(jsonStr);
         if (decoded is Map<String, dynamic>) {
@@ -151,10 +180,10 @@ class ChatCFGSettingsNotifier extends StateNotifier<ChatCFGSettings> {
   Future<void> _saveSettings() async {
     if (chatId == null) return;
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(
-        '$_storageKeyPrefix$chatId',
-        jsonEncode(state.toJson()),
+      await VaultSecretSettingsStore.writeVaultString(
+        storageKey: '$_storageKeyPrefix$chatId',
+        value: jsonEncode(state.toJson()),
+        db: _db,
       );
     } catch (e) {
       // Ignore save errors

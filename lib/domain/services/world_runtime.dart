@@ -8,6 +8,7 @@ import 'package:native_tavern/data/models/moment/moment_post.dart';
 import 'package:native_tavern/domain/services/llm_service.dart';
 import 'package:native_tavern/domain/services/long_term_memory_governance_service.dart';
 import 'package:flutter/foundation.dart';
+import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:native_tavern/domain/services/character_social_service.dart';
 import 'package:native_tavern/data/models/operation_log.dart';
 import 'package:native_tavern/data/repositories/operation_log_repository.dart';
@@ -78,7 +79,8 @@ final class FileWorldWakeStore implements WorldWakeStore {
   Future<WorldWakeState> load() async {
     if (!_file.existsSync()) return WorldWakeState();
     try {
-      final document = jsonDecode(await _file.readAsString());
+      final bytes = await VaultMediaCipher.instance.readFile(_file);
+      final document = jsonDecode(utf8.decode(bytes));
       if (document is Map<String, dynamic>) {
         return WorldWakeState.fromJson(document);
       }
@@ -88,8 +90,12 @@ final class FileWorldWakeStore implements WorldWakeStore {
 
   @override
   Future<void> save(WorldWakeState state) async {
-    await _file.parent.create(recursive: true);
-    await _file.writeAsString(jsonEncode(state.toJson()), flush: true);
+    try {
+      final payload = utf8.encode(jsonEncode(state.toJson()));
+      await VaultMediaCipher.instance.writeFile(_file, payload);
+    } on VaultMediaLockedException {
+      // Vault locked mid-write: fail closed without writing plaintext.
+    }
   }
 }
 
@@ -459,12 +465,30 @@ final class WorldRuntime {
       );
       for (final job in due) {
         if (remaining <= 0) break;
+        // BUG-5: Apply the same retry limit and 24-hour expiry used for
+        // momentWake jobs, and claim via `begin()` so `attempts` increments.
+        if (job.attempts >= maxWakeAttempts ||
+            now.difference(job.createdAt) >= maxRetryAge) {
+          await operations.stopRetrying(
+            job,
+            reason: job.attempts >= maxWakeAttempts
+                ? 'Retry limit reached.'
+                : 'Retry expired after 24 hours.',
+            now: now,
+          );
+          continue;
+        }
         resumed.add(job.subjectId);
+        final claimed = await operations.begin(
+          kind: OperationKind.storyChapter,
+          subjectId: job.subjectId,
+          now: now,
+        );
         final wroteThis = await _closeDueChapter(
           job.subjectId,
           config,
           now,
-          existing: job,
+          existing: claimed,
         );
         wrote = wrote || wroteThis;
         remaining--;

@@ -21,9 +21,13 @@ import 'package:native_tavern/data/repositories/chat_repository.dart';
 import 'package:native_tavern/data/repositories/world_info_repository.dart';
 import 'package:native_tavern/domain/repositories/mcp_repository.dart';
 import 'package:native_tavern/domain/services/ai_data_sharing_consent_service.dart';
+import 'package:native_tavern/domain/services/debug_log_service.dart';
 import 'package:native_tavern/domain/services/external_call_audit_service.dart';
+import 'package:native_tavern/domain/services/google_drive_service.dart';
 import 'package:native_tavern/domain/services/import_service.dart';
 import 'package:native_tavern/domain/services/llm_service.dart';
+import 'package:native_tavern/domain/services/variables_service.dart';
+import 'package:native_tavern/domain/services/venice/venice_intel_crl_service.dart';
 import 'package:native_tavern/domain/services/venice/venice_tofu_pin_store.dart';
 import 'package:native_tavern/presentation/providers/ai_data_sharing_consent_providers.dart';
 import 'package:native_tavern/presentation/providers/external_call_audit_providers.dart';
@@ -476,90 +480,136 @@ class _VaultGateAppState extends State<VaultGateApp>
   }
 
   Future<void> _activateUnlockedSession(AppDatabase database) async {
-    final initData = await InitializationService.initializeWithDatabase(
-      database,
-      widget.vaultService.dataPath,
-    );
-    final cipherVersion = await database.readCipherVersion();
+    try {
+      final initData = await InitializationService.initializeWithDatabase(
+        database,
+        widget.vaultService.dataPath,
+      );
+      final cipherVersion = await database.readCipherVersion();
 
-    // H8 / R18: Activate the vault-wrapped media & audit-log encryption key
-    // and migrate any legacy plaintext image media or audit logs in the background.
-    await VaultMediaCipher.instance.initializeFromDatabase(database);
-    final mediaDirs = <Directory>[
-      Directory('${initData.dataPath}${Platform.pathSeparator}avatars'),
-      Directory('${initData.dataPath}${Platform.pathSeparator}backgrounds'),
-      Directory('${initData.dataPath}${Platform.pathSeparator}sprites'),
-      Directory('${initData.dataPath}${Platform.pathSeparator}moments'),
-      Directory('${initData.dataPath}${Platform.pathSeparator}attachments'),
-      Directory(
-        '${Directory(initData.dataPath).parent.path}${Platform.pathSeparator}chat_images',
-      ),
-    ];
-    unawaited(VaultMediaCipher.instance.migratePlaintextMediaDirectories(mediaDirs));
-    unawaited(
-      VaultMediaCipher.instance.migratePlaintextAuditLog(
-        File(
-          '${initData.dataPath}${Platform.pathSeparator}audit'
-          '${Platform.pathSeparator}external_calls.jsonl',
+      // H8 / R18 / UC2-3: Activate the vault-wrapped media & audit-log
+      // encryption key, bind VariablesService to SQLCipher, and migrate any
+      // legacy plaintext image media, audit logs, or vector collections.
+      await VaultMediaCipher.instance.initializeFromDatabase(database);
+      VariablesService.instance.attachDatabase(database);
+      unawaited(VariablesService.instance.initialize());
+      final mediaDirs = <Directory>[
+        Directory('${initData.dataPath}${Platform.pathSeparator}avatars'),
+        Directory('${initData.dataPath}${Platform.pathSeparator}backgrounds'),
+        Directory('${initData.dataPath}${Platform.pathSeparator}sprites'),
+        Directory('${initData.dataPath}${Platform.pathSeparator}moments'),
+        Directory('${initData.dataPath}${Platform.pathSeparator}worlds'),
+        Directory('${initData.dataPath}${Platform.pathSeparator}attachments'),
+        Directory(
+          '${Directory(initData.dataPath).parent.path}${Platform.pathSeparator}chat_images',
         ),
-      ),
-    );
-    unawaited(
-      VaultMediaCipher.instance.migratePlaintextAuditLog(
-        File(
-          '${initData.dataPath}${Platform.pathSeparator}audit'
-          '${Platform.pathSeparator}mcp_activity.jsonl',
+      ];
+      unawaited(
+        VaultMediaCipher.instance.migratePlaintextMediaDirectories(mediaDirs),
+      );
+      unawaited(
+        VaultMediaCipher.instance.migratePlaintextAuditLog(
+          File(
+            '${initData.dataPath}${Platform.pathSeparator}audit'
+            '${Platform.pathSeparator}external_calls.jsonl',
+          ),
         ),
-      ),
-    );
+      );
+      unawaited(
+        VaultMediaCipher.instance.migratePlaintextAuditLog(
+          File(
+            '${initData.dataPath}${Platform.pathSeparator}audit'
+            '${Platform.pathSeparator}mcp_activity.jsonl',
+          ),
+        ),
+      );
+      unawaited(
+        VaultMediaCipher.instance.migratePlaintextAuditLog(
+          File(
+            '${initData.dataPath}${Platform.pathSeparator}audit'
+            '${Platform.pathSeparator}tool_executions.jsonl',
+          ),
+        ),
+      );
+      unawaited(
+        _migratePlaintextJsonFile(
+          File(
+            '${initData.dataPath}${Platform.pathSeparator}vector_collections.json',
+          ),
+        ),
+      );
 
-    final characterRepo = CharacterRepository(database, initData.dataPath);
-    final chatRepo = ChatRepository(database);
-    final worldInfoRepo = WorldInfoRepository(database);
-    final externalCallAudit = FileExternalCallAuditRepository(
-      dataPath: initData.dataPath,
-    );
-    final aiDataSharingConsent =
-        SharedPreferencesAiDataSharingConsentRepository(widget.prefs);
-    final llmService = LLMService(
-      auditRepository: externalCallAudit,
-      consentRepository: aiDataSharingConsent,
-      // S6: persist Venice TOFU enclave pins in the vault so a remembered
-      // fingerprint survives restarts and a later change still alerts.
-      veniceTofuPinStore: DatabaseVeniceTofuPinStore(database),
-    );
-    final importService = ImportService(initData.dataPath);
+      final characterRepo = CharacterRepository(database, initData.dataPath);
+      final chatRepo = ChatRepository(database);
+      final worldInfoRepo = WorldInfoRepository(database);
+      final externalCallAudit = FileExternalCallAuditRepository(
+        dataPath: initData.dataPath,
+      );
+      final aiDataSharingConsent =
+          SharedPreferencesAiDataSharingConsentRepository(widget.prefs);
+      final llmService = LLMService(
+        auditRepository: externalCallAudit,
+        consentRepository: aiDataSharingConsent,
+        // S6: persist Venice TOFU enclave pins & Intel CRL cache in the vault
+        // so remembered fingerprints and verified CRLs survive restarts.
+        veniceTofuPinStore: DatabaseVeniceTofuPinStore(database),
+        veniceIntelCrlStore: DatabaseVeniceIntelCrlStore(database),
+      );
+      final importService = ImportService(initData.dataPath);
 
-    if (!mounted) {
-      await database.close();
+      if (!mounted) {
+        await database.close();
+        InitializationService.reset();
+        return;
+      }
+
+      setState(() {
+        _database = database;
+        _cipherVersion = cipherVersion;
+        _characterRepo = characterRepo;
+        _chatRepo = chatRepo;
+        _worldInfoRepo = worldInfoRepo;
+        _externalCallAudit = externalCallAudit;
+        SafeNetworkImageProvider.auditSink = externalCallAudit;
+        _aiDataSharingConsent = aiDataSharingConsent;
+        _llmService = llmService;
+        _importService = importService;
+        _retryingLegacyMigration = false;
+        _resetBackgroundTimer();
+        _sessionEpoch++;
+        _status = VaultStatus.unlocked;
+      });
+
+      // S20: Proactively capture Android elapsedRealtime baseline immediately
+      // upon unlock and keep refreshing periodically while unlocked.
+      _captureElapsedRealtimeBaseline();
+      _startRealtimeRefreshTimer();
+
+      // Apply the user's screenshot-blocking preference only after unlocking.
+      unawaited(widget.securityChannel.setFlagSecure(_flagSecureEnabled));
+    } catch (_) {
+      VaultMediaCipher.instance.clearKey();
       InitializationService.reset();
-      return;
+      try {
+        await database.close();
+      } catch (_) {}
+      rethrow;
     }
+  }
 
-    setState(() {
-      _database = database;
-      _cipherVersion = cipherVersion;
-      _characterRepo = characterRepo;
-      _chatRepo = chatRepo;
-      _worldInfoRepo = worldInfoRepo;
-      _externalCallAudit = externalCallAudit;
-      SafeNetworkImageProvider.auditSink = externalCallAudit;
-      _aiDataSharingConsent = aiDataSharingConsent;
-      _llmService = llmService;
-      _importService = importService;
-      _retryingLegacyMigration = false;
-      _resetBackgroundTimer();
-      _sessionEpoch++;
-      _status = VaultStatus.unlocked;
-    });
-
-    // S20: Proactively capture Android elapsedRealtime baseline immediately
-    // upon unlock and keep refreshing periodically while unlocked.
-    _captureElapsedRealtimeBaseline();
-    _startRealtimeRefreshTimer();
-
-    // Apply the user's screenshot-blocking preference only after unlocking.
-    unawaited(widget.securityChannel.setFlagSecure(_flagSecureEnabled));
+  Future<void> _migratePlaintextJsonFile(File file) async {
+    try {
+      if (!VaultMediaCipher.instance.hasActiveKey || !file.existsSync()) {
+        return;
+      }
+      final raw = await file.readAsBytes();
+      if (raw.isEmpty || VaultMediaCipher.isEncryptedBytes(raw)) {
+        return;
+      }
+      await VaultMediaCipher.instance.writeFile(file, raw);
+    } catch (_) {
+      // Best-effort legacy migration; never block vault unlock.
+    }
   }
 
   Future<void> _lockVault({VaultStatus nextStatus = VaultStatus.locked}) async {
@@ -577,6 +627,14 @@ class _VaultGateAppState extends State<VaultGateApp>
     unawaited(widget.securityChannel.setFlagSecure(true));
     SafeNetworkImageProvider.auditSink = null;
     VaultMediaCipher.instance.clearKey();
+    // UC2-4: Evict in-memory debug logs and chat/global variables on lock.
+    try {
+      DebugLogService().stopCapturing();
+      DebugLogService().clearLogs();
+    } catch (_) {}
+    try {
+      VariablesService.instance.clearInMemory();
+    } catch (_) {}
     try {
       PaintingBinding.instance.imageCache.clear();
       PaintingBinding.instance.imageCache.clearLiveImages();
@@ -685,9 +743,19 @@ class _VaultGateAppState extends State<VaultGateApp>
       }
     } catch (_) {}
 
-    // 2. Clear in-memory LAN HTTP allowlist state.
+    // 2. Clear in-memory LAN HTTP allowlist, debug logs, variables, and Google Drive OAuth (UC2-4).
     try {
       await LanHttpAllowlistStore.instance.clear();
+    } catch (_) {}
+    try {
+      DebugLogService().stopCapturing();
+      DebugLogService().clearLogs();
+    } catch (_) {}
+    try {
+      VariablesService.instance.clearInMemory();
+    } catch (_) {}
+    try {
+      await GoogleDriveService.instance.signOut();
     } catch (_) {}
 
     // 3. Evict Flutter's in-memory image cache and CachedNetworkImage disk cache.

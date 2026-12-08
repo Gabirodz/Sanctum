@@ -177,10 +177,15 @@ class FileExternalCallAuditRepository implements ExternalCallAuditRepository {
   Future<void> record(ExternalCallAuditRecord record) {
     final operation = _writeTail.then((_) async {
       final file = _file;
+      final String encoded;
+      try {
+        encoded = VaultMediaCipher.instance.encryptAuditLine(
+          jsonEncode(record.toJson()),
+        );
+      } on VaultMediaLockedException {
+        return; // Vault locked mid-call: drop rather than write plaintext.
+      }
       await file.parent.create(recursive: true);
-      final encoded = VaultMediaCipher.instance.encryptAuditLine(
-        jsonEncode(record.toJson()),
-      );
       await file.writeAsString(
         '$encoded\n',
         mode: FileMode.append,
@@ -318,10 +323,11 @@ class ExternalCallAuditInterceptor extends Interceptor {
     if (!validation.allowed) {
       final message = validation.errorMessage ??
           'Cleartext HTTP request blocked by endpoint security policy.';
+      _record(options, outcome: ExternalCallOutcome.cancelled);
       handler.reject(
         DioException(
           requestOptions: options,
-          type: DioExceptionType.cancel,
+          type: DioExceptionType.unknown,
           error: CleartextHttpBlockedException(
             uri: options.uri,
             decision: validation.decision,
@@ -335,10 +341,11 @@ class ExternalCallAuditInterceptor extends Interceptor {
 
     if (!_isLocalRequest(options.uri) &&
         !consentRepository.current.allowsRemoteAi) {
+      _record(options, outcome: ExternalCallOutcome.cancelled);
       handler.reject(
         DioException(
           requestOptions: options,
-          type: DioExceptionType.cancel,
+          type: DioExceptionType.unknown,
           error: const AiDataSharingConsentRequiredException(),
           message:
               'Remote AI data sharing is disabled. Enable it in Settings > Privacy.',

@@ -558,6 +558,11 @@ class _ImportScreenState extends ConsumerState<ImportScreen> {
             entry.secondaryKeys.isNotEmpty ? entry.secondaryKeys : null,
         comment: entry.name.isNotEmpty ? entry.name : entry.comment,
         position: position,
+        enabled: entry.enabled,
+        constant: entry.constant,
+        selective: entry.selective,
+        insertionOrder: entry.insertionOrder,
+        caseSensitive: entry.caseSensitive,
         depth: 4, // Default depth
       );
     }

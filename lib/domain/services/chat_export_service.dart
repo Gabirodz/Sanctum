@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui';
 import 'package:flutter/foundation.dart';
 import 'package:native_tavern/core/security/bounded_zip.dart';
@@ -42,7 +43,7 @@ class ChatExportService {
     required String fileName,
     required FileType type,
     List<String>? allowedExtensions,
-  }) _saveFileHandler;
+  })? _saveFileHandler;
 
   ChatExportService({
     Future<Directory> Function()? tempDirectoryProvider,
@@ -55,20 +56,43 @@ class ChatExportService {
     })? saveFileHandler,
   })  : _tempDirectoryProvider = tempDirectoryProvider ?? getTemporaryDirectory,
         _shareHandler = shareHandler ?? SharePlus.instance.share,
-        _saveFileHandler = saveFileHandler ?? _defaultSaveFile;
+        _saveFileHandler = saveFileHandler;
 
-  static Future<String?> _defaultSaveFile({
+  Future<String?> _saveUtf8TextFile({
     required String dialogTitle,
     required String fileName,
     required FileType type,
+    required String content,
     List<String>? allowedExtensions,
-  }) {
-    return FilePicker.platform.saveFile(
+  }) async {
+    if (_saveFileHandler != null) {
+      final result = await _saveFileHandler!(
+        dialogTitle: dialogTitle,
+        fileName: fileName,
+        type: type,
+        allowedExtensions: allowedExtensions,
+      );
+      if (result != null) {
+        await File(result).writeAsString(content, flush: true);
+      }
+      return result;
+    }
+
+    // BUG-5: file_picker 10.x requires `bytes:` on Android/iOS and writes the
+    // file natively on mobile; on desktop it returns a path to write ourselves.
+    final isMobile = Platform.isAndroid || Platform.isIOS;
+    final bytes = Uint8List.fromList(utf8.encode(content));
+    final result = await FilePicker.platform.saveFile(
       dialogTitle: dialogTitle,
       fileName: fileName,
       type: type,
       allowedExtensions: allowedExtensions,
+      bytes: isMobile ? bytes : null,
     );
+    if (result != null && !isMobile) {
+      await File(result).writeAsBytes(bytes, flush: true);
+    }
+    return result;
   }
 
   /// Export chat to SillyTavern-compatible JSONL format
@@ -365,19 +389,12 @@ class ChatExportService {
     );
 
     final fileName = buildSafeEncryptedExportFileName(character.name, chat.id);
-    final result = await _saveFileHandler(
+    return _saveUtf8TextFile(
       dialogTitle: 'Save Encrypted Chat Export (.$encryptedExportExtension)',
       fileName: fileName,
       type: FileType.any,
+      content: encryptedEnvelope,
     );
-
-    if (result != null) {
-      final file = File(result);
-      await file.writeAsString(encryptedEnvelope, flush: true);
-      return result;
-    }
-
-    return null;
   }
 
   /// Decrypts an encrypted chat export envelope produced by
@@ -424,20 +441,13 @@ class ChatExportService {
     );
 
     // Let user choose save location
-    final result = await _saveFileHandler(
+    return _saveUtf8TextFile(
       dialogTitle: 'Save Chat Export',
       fileName: fileName,
       type: FileType.custom,
       allowedExtensions: [extension],
+      content: content,
     );
-
-    if (result != null) {
-      final file = File(result);
-      await file.writeAsString(content);
-      return result;
-    }
-
-    return null;
   }
 
   /// Import chat from JSONL format
@@ -571,14 +581,26 @@ class ChatExportService {
 
     if (result == null || result.files.isEmpty) return null;
 
-    final file = File(result.files.first.path!);
-    final bytes = await BoundedZipReader.readFileWithCap(
-      file,
-      maxBytes: maxImportFileBytes,
-      label: 'chat import',
-    );
+    final picked = result.files.first;
+    final Uint8List bytes;
+    if (picked.path != null) {
+      bytes = await BoundedZipReader.readFileWithCap(
+        File(picked.path!),
+        maxBytes: maxImportFileBytes,
+        label: 'chat import',
+      );
+    } else if (picked.bytes != null) {
+      if (picked.bytes!.length > maxImportFileBytes) {
+        throw const FormatException(
+          'chat import exceeds the maximum allowed size.',
+        );
+      }
+      bytes = picked.bytes!;
+    } else {
+      return null;
+    }
     return importPickedContent(
-      fileName: result.files.first.name,
+      fileName: picked.name,
       content: utf8.decode(bytes),
       requestPassphrase: requestPassphrase,
     );

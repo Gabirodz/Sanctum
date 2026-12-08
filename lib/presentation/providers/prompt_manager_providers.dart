@@ -1,5 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/vault_secret_settings_store.dart';
+import 'package:native_tavern/core/services/initialization_service.dart';
+import 'package:native_tavern/data/database/database.dart';
 import 'package:native_tavern/data/models/prompt_manager.dart';
 import 'package:native_tavern/presentation/providers/settings_providers.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -9,27 +13,64 @@ const _promptManagerKey = 'prompt_manager_config';
 const _customPresetsKey = 'prompt_manager_custom_presets';
 const _activePresetIdKey = 'prompt_manager_active_preset_id';
 
-/// Prompt Manager configuration notifier
+AppDatabase? _tryWatchPromptDb(Ref ref) {
+  try {
+    return ref.watch(databaseProvider);
+  } on UnimplementedError {
+    return null;
+  }
+}
+
+/// Prompt Manager configuration notifier (stored in SQLCipher vault, UC2-3)
 class PromptManagerNotifier extends StateNotifier<PromptManagerConfig> {
   final SharedPreferences _prefs;
+  final AppDatabase? _db;
 
-  PromptManagerNotifier(this._prefs)
-      : super(_loadConfig(_prefs));
-
-  static PromptManagerConfig _loadConfig(SharedPreferences prefs) {
-    final json = prefs.getString(_promptManagerKey);
-    if (json == null) {
-      return PromptManagerConfig.defaultConfig();
+  PromptManagerNotifier(this._prefs, {AppDatabase? db})
+      : _db = db,
+        super(_loadSyncFallback(_prefs, db)) {
+    if (_db != null) {
+      unawaited(_loadFromVault());
     }
+  }
+
+  static PromptManagerConfig _loadSyncFallback(
+    SharedPreferences prefs,
+    AppDatabase? db,
+  ) {
+    if (db != null) return PromptManagerConfig.defaultConfig();
+    final json = prefs.getString(_promptManagerKey);
+    if (json == null) return PromptManagerConfig.defaultConfig();
     try {
-      return PromptManagerConfig.fromJson(jsonDecode(json) as Map<String, dynamic>);
+      return PromptManagerConfig.fromJson(
+        jsonDecode(json) as Map<String, dynamic>,
+      );
     } catch (_) {
       return PromptManagerConfig.defaultConfig();
     }
   }
 
+  Future<void> _loadFromVault() async {
+    final json = await VaultSecretSettingsStore.readVaultString(
+      storageKey: _promptManagerKey,
+      db: _db,
+      prefs: _prefs,
+    );
+    if (!mounted || json == null) return;
+    try {
+      state = PromptManagerConfig.fromJson(
+        jsonDecode(json) as Map<String, dynamic>,
+      );
+    } catch (_) {}
+  }
+
   Future<void> _saveConfig() async {
-    await _prefs.setString(_promptManagerKey, jsonEncode(state.toJson()));
+    await VaultSecretSettingsStore.writeVaultString(
+      storageKey: _promptManagerKey,
+      value: jsonEncode(state.toJson()),
+      db: _db,
+      prefs: _prefs,
+    );
   }
 
   /// Toggle a section's enabled state
@@ -135,7 +176,7 @@ class PromptManagerNotifier extends StateNotifier<PromptManagerConfig> {
 final promptManagerProvider =
     StateNotifierProvider<PromptManagerNotifier, PromptManagerConfig>((ref) {
   final prefs = ref.watch(sharedPreferencesProvider);
-  return PromptManagerNotifier(prefs);
+  return PromptManagerNotifier(prefs, db: _tryWatchPromptDb(ref));
 });
 
 /// Provider for sorted enabled sections
@@ -151,16 +192,24 @@ final isSectionEnabledProvider =
   return config.isSectionEnabled(type);
 });
 
-/// Custom presets notifier
+/// Custom presets notifier (stored in SQLCipher vault, UC2-3)
 class CustomPresetsNotifier extends StateNotifier<List<PromptManagerPreset>> {
   final SharedPreferences _prefs;
+  final AppDatabase? _db;
 
-  CustomPresetsNotifier(this._prefs) : super([]) {
-    _load();
+  CustomPresetsNotifier(this._prefs, {AppDatabase? db})
+      : _db = db,
+        super([]) {
+    unawaited(_load());
   }
 
-  void _load() {
-    final json = _prefs.getString(_customPresetsKey);
+  Future<void> _load() async {
+    final json = await VaultSecretSettingsStore.readVaultString(
+      storageKey: _customPresetsKey,
+      db: _db,
+      prefs: _prefs,
+    );
+    if (!mounted) return;
     if (json != null) {
       try {
         final list = jsonDecode(json) as List<dynamic>;
@@ -174,9 +223,11 @@ class CustomPresetsNotifier extends StateNotifier<List<PromptManagerPreset>> {
   }
 
   Future<void> _save() async {
-    await _prefs.setString(
-      _customPresetsKey,
-      jsonEncode(state.map((p) => p.toJson()).toList()),
+    await VaultSecretSettingsStore.writeVaultString(
+      storageKey: _customPresetsKey,
+      value: jsonEncode(state.map((p) => p.toJson()).toList()),
+      db: _db,
+      prefs: _prefs,
     );
   }
 
@@ -230,7 +281,7 @@ class CustomPresetsNotifier extends StateNotifier<List<PromptManagerPreset>> {
 final customPresetsProvider =
     StateNotifierProvider<CustomPresetsNotifier, List<PromptManagerPreset>>((ref) {
   final prefs = ref.watch(sharedPreferencesProvider);
-  return CustomPresetsNotifier(prefs);
+  return CustomPresetsNotifier(prefs, db: _tryWatchPromptDb(ref));
 });
 
 /// Provider for all presets (built-in + custom)
@@ -242,22 +293,44 @@ final allPresetsProvider = Provider<List<PromptManagerPreset>>((ref) {
 /// Active preset ID provider
 final activePresetIdProvider = StateNotifierProvider<ActivePresetIdNotifier, String?>((ref) {
   final prefs = ref.watch(sharedPreferencesProvider);
-  return ActivePresetIdNotifier(prefs);
+  return ActivePresetIdNotifier(prefs, db: _tryWatchPromptDb(ref));
 });
 
 class ActivePresetIdNotifier extends StateNotifier<String?> {
   final SharedPreferences _prefs;
+  final AppDatabase? _db;
 
-  ActivePresetIdNotifier(this._prefs) : super(null) {
-    state = _prefs.getString(_activePresetIdKey);
+  ActivePresetIdNotifier(this._prefs, {AppDatabase? db})
+      : _db = db,
+        super(null) {
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    final id = await VaultSecretSettingsStore.readVaultString(
+      storageKey: _activePresetIdKey,
+      db: _db,
+      prefs: _prefs,
+    );
+    if (!mounted) return;
+    state = id;
   }
 
   Future<void> setActivePreset(String? id) async {
     state = id;
     if (id != null) {
-      await _prefs.setString(_activePresetIdKey, id);
+      await VaultSecretSettingsStore.writeVaultString(
+        storageKey: _activePresetIdKey,
+        value: id,
+        db: _db,
+        prefs: _prefs,
+      );
     } else {
-      await _prefs.remove(_activePresetIdKey);
+      await VaultSecretSettingsStore.remove(
+        storageKey: _activePresetIdKey,
+        db: _db,
+        prefs: _prefs,
+      );
     }
   }
 }

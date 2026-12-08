@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:dio/dio.dart';
 import 'package:native_tavern/domain/models/venice_e2ee.dart';
 import 'package:native_tavern/domain/services/venice/venice_e2ee_crypto.dart';
@@ -289,6 +290,7 @@ class VeniceTeeService {
     // 2. Local QE Report binding & PCK certificate chain verification:
     //    certDataType == 6 (Intel DCAP QE Report Certification Data) is
     //    required for a verified chain.
+    IntelPckChainCrlInfo? pckChainCrlInfo;
     if (certDataType == _tdxCertDataTypeQeReport) {
       final qeResult = _verifyQeReportCertData(
         certDataBytes: certDataBytes,
@@ -307,6 +309,7 @@ class VeniceTeeService {
       qeIsvProdId = qeResult.qeIsvProdId;
       qeIsvSvn = qeResult.qeIsvSvn;
       qeDebugMode = qeResult.qeDebugMode;
+      pckChainCrlInfo = qeResult.pckChainCrlInfo;
       cryptoError ??= qeResult.error;
     } else {
       cryptoError ??=
@@ -357,6 +360,7 @@ class VeniceTeeService {
       qeIsvSvn: qeIsvSvn,
       qeDebugMode: qeDebugMode,
       cryptoVerificationError: cryptoError,
+      pckChainCrlInfo: pckChainCrlInfo,
     );
   }
 
@@ -1156,6 +1160,7 @@ class VeniceTeeService {
     String? expectedReasoning,
     String? expectedRequest,
     String? expectedRawResponse,
+    bool allowSameRequestReverify = false,
   }) async {
     if (expectedRequest != null) {
       final hasReasoning =
@@ -1175,6 +1180,7 @@ class VeniceTeeService {
         expectedRawResponseHash: expectedRawResponse != null
             ? _sha256Hex(expectedRawResponse)
             : null,
+        allowSameRequestReverify: allowSameRequestReverify,
       );
     }
 
@@ -1212,6 +1218,7 @@ class VeniceTeeService {
               modelId: modelId,
               hasReasoning: false,
               proxyContext: proxyContext,
+              allowSameRequestReverify: allowSameRequestReverify,
             );
           }
           return result;
@@ -1238,6 +1245,7 @@ class VeniceTeeService {
             modelId: modelId,
             hasReasoning: true,
             proxyContext: proxyContext,
+            allowSameRequestReverify: allowSameRequestReverify,
           );
         }
 
@@ -1268,6 +1276,7 @@ class VeniceTeeService {
     required String expectedContentHash,
     String? expectedCombinedReasoningContentHash,
     String? expectedRawResponseHash,
+    bool allowSameRequestReverify = false,
   }) {
     return _fetchAndVerifyCompletionSignature(
       dio,
@@ -1305,6 +1314,7 @@ class VeniceTeeService {
               modelId: modelId,
               hasReasoning: false,
               proxyContext: proxyContext,
+              allowSameRequestReverify: allowSameRequestReverify,
             );
           }
           return result;
@@ -1332,6 +1342,7 @@ class VeniceTeeService {
             modelId: modelId,
             hasReasoning: true,
             proxyContext: proxyContext,
+            allowSameRequestReverify: allowSameRequestReverify,
           );
         }
 
@@ -1367,6 +1378,16 @@ class VeniceTeeService {
   ///   `<upstream_model>:<sha256>:<sha256>` (e.g. NEAR AI), and
   /// - matching `receipt.event_log` `request.received`/`response.returned`
   ///   hashes when an `aci/1` receipt is present.
+  /// Proxy-path signed texts already accepted, mapped to the request ID they
+  /// vouched for (insertion-ordered, bounded). In-memory only.
+  static final Map<String, String> _proxySignedTextRequestIds =
+      <String, String>{};
+  static const int _maxProxyReplayEntries = 1024;
+
+  @visibleForTesting
+  static void resetProxySignatureReplayGuardForTesting() =>
+      _proxySignedTextRequestIds.clear();
+
   static VeniceSignatureVerificationResult _tryVerifyProxyReportedSignature({
     required VeniceSignatureVerificationResult result,
     required String signedText,
@@ -1375,6 +1396,7 @@ class VeniceTeeService {
     required String modelId,
     required bool hasReasoning,
     required _VeniceSignatureProxyContext proxyContext,
+    bool allowSameRequestReverify = false,
   }) {
     final upstreamModel = proxyContext.upstreamModel;
     final reportedRequestId = proxyContext.reportedRequestId;
@@ -1409,6 +1431,28 @@ class VeniceTeeService {
       return result;
     }
 
+    // Replay guard: the signed text is not bound to locally recomputable
+    // content, so the same enclave-signed text must never vouch for a second
+    // completion — even if a malicious proxy reuses the same SSE `id`. Only an
+    // explicit manual re-verification of the same recorded request ID is
+    // permitted to match an already-seen signed text.
+    final replayKey = '$normalizedExpected|$signedText';
+    final previousRequestId = _proxySignedTextRequestIds[replayKey];
+    if (previousRequestId != null &&
+        (!allowSameRequestReverify || previousRequestId != requestId)) {
+      return VeniceSignatureVerificationResult(
+        requestId: requestId,
+        verified: false,
+        status: VeniceSignatureStatus.failed,
+        recoveredAddress: result.recoveredAddress,
+        expectedAddress: normalizedExpected,
+        signedText: signedText,
+        error: 'Venice signature replay: this enclave-signed text was already '
+            'used for a prior request.',
+        verifiedAt: result.verifiedAt,
+      );
+    }
+
     if (proxyContext.receiptRequestHash != null &&
         proxyContext.receiptRequestHash != reportedReqHash) {
       return result;
@@ -1416,6 +1460,12 @@ class VeniceTeeService {
     if (proxyContext.receiptResponseHash != null &&
         proxyContext.receiptResponseHash != reportedRespHash) {
       return result;
+    }
+
+    _proxySignedTextRequestIds.remove(replayKey);
+    _proxySignedTextRequestIds[replayKey] = requestId;
+    while (_proxySignedTextRequestIds.length > _maxProxyReplayEntries) {
+      _proxySignedTextRequestIds.remove(_proxySignedTextRequestIds.keys.first);
     }
 
     return VeniceSignatureVerificationResult(
@@ -2349,6 +2399,9 @@ class VeniceTeeService {
     var rootFingerprint = certChainFingerprints.last;
     var rootPinned = false;
 
+    Uint8List? rootEcPublicKeyBytes;
+    String? rootEcCurveOid;
+
     final topIsSelfIssued = VeniceE2eeCrypto.constantTimeEquals(
       topCert.issuerDer,
       topCert.subjectDer,
@@ -2371,6 +2424,8 @@ class VeniceTeeService {
         );
       }
       rootPinned = normalizedTrustedRoots.contains(rootFingerprint);
+      rootEcPublicKeyBytes = topCert.ecPublicKeyBytes;
+      rootEcCurveOid = topCert.ecCurveOid;
     } else if (usingDefaultIntelRoot) {
       // 2-certificate chain (Leaf PCK -> Intermediate CA): verify top
       // intermediate directly against pinned Intel SGX Root CA P-256 public key.
@@ -2382,6 +2437,8 @@ class VeniceTeeService {
       )) {
         rootPinned = true;
         rootFingerprint = intelSgxRootCaSha256Fingerprint;
+        rootEcPublicKeyBytes = intelRootPub;
+        rootEcCurveOid = _oidPrime256v1;
       }
     }
 
@@ -2392,6 +2449,29 @@ class VeniceTeeService {
       chainError =
           'PCK certificate chain root CA ($rootFingerprint) is not in the pinned trusted Intel SGX Root CA set.';
     }
+
+    final leafCert = certs[0];
+    final intermediateCert = certs[1];
+    final rootCert = certs.length >= 3 ? certs.last : null;
+    final pckChainCrlInfo = (leafCert.serialNumberHex != null &&
+            intermediateCert.serialNumberHex != null)
+        ? IntelPckChainCrlInfo(
+            leafSerialHex: leafCert.serialNumberHex!,
+            intermediateSerialHex: intermediateCert.serialNumberHex!,
+            pckCaType: _inferIntelPckCaType(intermediateCert.commonName),
+            intermediateSubjectDer: intermediateCert.subjectDer,
+            intermediateIssuerDer: intermediateCert.issuerDer,
+            intermediateEcPublicKeyBytes: intermediateCert.ecPublicKeyBytes,
+            intermediateEcCurveOid: intermediateCert.ecCurveOid,
+            rootEcPublicKeyBytes: rootEcPublicKeyBytes,
+            rootEcCurveOid: rootEcCurveOid,
+            intermediateCanSignCrl:
+                !intermediateCert.hasKeyUsage || intermediateCert.keyUsageCrlSign,
+            rootCanSignCrl: rootCert == null ||
+                !rootCert.hasKeyUsage ||
+                rootCert.keyUsageCrlSign,
+          )
+        : null;
 
     return _QeVerificationResult(
       qeReportBindingVerified: true,
@@ -2405,6 +2485,7 @@ class VeniceTeeService {
       qeIsvProdId: qeIsvProdId,
       qeIsvSvn: qeIsvSvn,
       qeDebugMode: qeDebugMode,
+      pckChainCrlInfo: pckChainCrlInfo,
       error: chainError,
     );
   }
@@ -2456,7 +2537,8 @@ class VeniceTeeService {
           sigAlgObj.elements == null ||
           sigAlgObj.elements!.isEmpty ||
           sigValObj is! ASN1BitString ||
-          sigValObj.stringValues == null) {
+          sigValObj.stringValues == null ||
+          (sigValObj.unusedbits ?? 0) != 0) {
         return null;
       }
 
@@ -2481,10 +2563,31 @@ class VeniceTeeService {
       }
       if (tbsElements.length < idx + 6) return null;
 
+      final serialObj = tbsElements[idx];
+      final String? serialNumberHex =
+          (serialObj is ASN1Integer && serialObj.integer != null)
+              ? serialObj.integer!.toRadixString(16).toLowerCase()
+              : null;
+
+      // RFC 5280 §4.1.1.2 / §4.1.2.3: inner TBSCertificate.signature must match
+      // the outer Certificate.signatureAlgorithm OID.
+      final innerSigAlgObj = tbsElements[idx + 1];
+      if (innerSigAlgObj is! ASN1Sequence ||
+          innerSigAlgObj.elements == null ||
+          innerSigAlgObj.elements!.isEmpty) {
+        return null;
+      }
+      final innerSigOidObj = innerSigAlgObj.elements![0];
+      if (innerSigOidObj is! ASN1ObjectIdentifier ||
+          innerSigOidObj.objectIdentifierAsString != sigAlgOid) {
+        return null;
+      }
+
       final issuerObj = tbsElements[idx + 2];
       final validityObj = tbsElements[idx + 3];
       final subjectObj = tbsElements[idx + 4];
       final spkiObj = tbsElements[idx + 5];
+      final commonName = _extractCommonName(subjectObj);
 
       if (issuerObj.encodedBytes == null ||
           subjectObj.encodedBytes == null ||
@@ -2507,7 +2610,8 @@ class VeniceTeeService {
           spkiAlg.elements == null ||
           spkiAlg.elements!.isEmpty ||
           spkiKeyBits is! ASN1BitString ||
-          spkiKeyBits.stringValues == null) {
+          spkiKeyBits.stringValues == null ||
+          (spkiKeyBits.unusedbits ?? 0) != 0) {
         return null;
       }
 
@@ -2551,6 +2655,8 @@ class VeniceTeeService {
       var hasKeyUsage = false;
       var keyUsageDigitalSignature = false;
       var keyUsageKeyCertSign = false;
+      var keyUsageCrlSign = false;
+      final seenExtOids = <String>{};
 
       for (var i = idx + 6; i < tbsElements.length; i++) {
         final elem = tbsElements[i];
@@ -2578,6 +2684,10 @@ class VeniceTeeService {
               return null;
             }
             final extOid = extOidObj.objectIdentifierAsString!;
+            if (!seenExtOids.add(extOid)) {
+              // RFC 5280 §4.2: duplicate extension OIDs are forbidden.
+              return null;
+            }
             final extValObj = extItem.elements!.last;
             if (extItem.elements!.length == 3 &&
                 extItem.elements![1] is! ASN1Boolean) {
@@ -2637,6 +2747,7 @@ class VeniceTeeService {
               hasKeyUsage = true;
               keyUsageDigitalSignature = bitSet(0);
               keyUsageKeyCertSign = bitSet(5);
+              keyUsageCrlSign = bitSet(6);
             }
           }
         }
@@ -2647,6 +2758,8 @@ class VeniceTeeService {
         tbsDer: tbsObj.encodedBytes!,
         issuerDer: issuerObj.encodedBytes!,
         subjectDer: subjectObj.encodedBytes!,
+        serialNumberHex: serialNumberHex,
+        commonName: commonName,
         notBefore: notBefore.toUtc(),
         notAfter: notAfter.toUtc(),
         signatureAlgorithmOid: sigAlgOid,
@@ -2661,6 +2774,7 @@ class VeniceTeeService {
         hasKeyUsage: hasKeyUsage,
         keyUsageDigitalSignature: keyUsageDigitalSignature,
         keyUsageKeyCertSign: keyUsageKeyCertSign,
+        keyUsageCrlSign: keyUsageCrlSign,
       );
     } catch (_) {
       return null;
@@ -2670,6 +2784,43 @@ class VeniceTeeService {
   static DateTime? _parseAsn1Time(ASN1Object obj) {
     if (obj is ASN1UtcTime) return obj.time;
     if (obj is ASN1GeneralizedTime) return obj.dateTimeValue;
+    return null;
+  }
+
+  static const String _oidCommonName = '2.5.4.3';
+
+  static String? _extractCommonName(ASN1Object nameObj) {
+    if (nameObj is! ASN1Sequence || nameObj.elements == null) return null;
+    for (final rdn in nameObj.elements!) {
+      if (rdn is! ASN1Set || rdn.elements == null) continue;
+      for (final atv in rdn.elements!) {
+        if (atv is! ASN1Sequence ||
+            atv.elements == null ||
+            atv.elements!.length < 2) {
+          continue;
+        }
+        final oidObj = atv.elements![0];
+        if (oidObj is! ASN1ObjectIdentifier ||
+            oidObj.objectIdentifierAsString != _oidCommonName) {
+          continue;
+        }
+        final valObj = atv.elements![1];
+        if (valObj is ASN1UTF8String) return valObj.utf8StringValue;
+        if (valObj is ASN1PrintableString) return valObj.stringValue;
+        if (valObj is ASN1IA5String) return valObj.stringValue;
+        if (valObj.valueBytes != null) {
+          return utf8.decode(valObj.valueBytes!, allowMalformed: true);
+        }
+      }
+    }
+    return null;
+  }
+
+  static String? _inferIntelPckCaType(String? commonName) {
+    if (commonName == null) return null;
+    final lower = commonName.toLowerCase();
+    if (lower.contains('processor')) return 'processor';
+    if (lower.contains('platform')) return 'platform';
     return null;
   }
 
@@ -2707,8 +2858,10 @@ class VeniceTeeService {
     required String issuerCurveOid,
   }) {
     try {
-      final sigObj = ASN1Parser(cert.signatureBytes).nextObject();
-      if (sigObj is! ASN1Sequence ||
+      final sigParser = ASN1Parser(cert.signatureBytes);
+      final sigObj = sigParser.nextObject();
+      if (sigParser.hasNext() ||
+          sigObj is! ASN1Sequence ||
           sigObj.elements == null ||
           sigObj.elements!.length != 2 ||
           sigObj.elements![0] is! ASN1Integer ||
@@ -3040,6 +3193,7 @@ class _QeVerificationResult {
   final int? qeIsvProdId;
   final int? qeIsvSvn;
   final bool? qeDebugMode;
+  final IntelPckChainCrlInfo? pckChainCrlInfo;
   final String? error;
 
   const _QeVerificationResult({
@@ -3054,6 +3208,7 @@ class _QeVerificationResult {
     this.qeIsvProdId,
     this.qeIsvSvn,
     this.qeDebugMode,
+    this.pckChainCrlInfo,
     this.error,
   });
 }
@@ -3063,6 +3218,8 @@ class _ParsedX509Certificate {
   final Uint8List tbsDer;
   final Uint8List issuerDer;
   final Uint8List subjectDer;
+  final String? serialNumberHex;
+  final String? commonName;
   final DateTime notBefore;
   final DateTime notAfter;
   final String signatureAlgorithmOid;
@@ -3077,12 +3234,15 @@ class _ParsedX509Certificate {
   final bool hasKeyUsage;
   final bool keyUsageDigitalSignature;
   final bool keyUsageKeyCertSign;
+  final bool keyUsageCrlSign;
 
   const _ParsedX509Certificate({
     required this.rawDer,
     required this.tbsDer,
     required this.issuerDer,
     required this.subjectDer,
+    this.serialNumberHex,
+    this.commonName,
     required this.notBefore,
     required this.notAfter,
     required this.signatureAlgorithmOid,
@@ -3097,6 +3257,7 @@ class _ParsedX509Certificate {
     this.hasKeyUsage = false,
     this.keyUsageDigitalSignature = false,
     this.keyUsageKeyCertSign = false,
+    this.keyUsageCrlSign = false,
   });
 }
 

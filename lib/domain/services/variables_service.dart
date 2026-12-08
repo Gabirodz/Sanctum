@@ -1,4 +1,7 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
+import 'package:native_tavern/core/security/vault_secret_settings_store.dart';
+import 'package:native_tavern/data/database/database.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Service for managing local (per-chat) and global variables
@@ -16,8 +19,27 @@ class VariablesService {
   /// Key is chatId, value is map of variable name to value
   final Map<String, Map<String, dynamic>> _localVariables = {};
 
+  /// Active SQLCipher database handle attached while the vault is unlocked.
+  AppDatabase? _db;
+
   /// Storage key for global variables
   static const _globalStorageKey = 'global_variables';
+
+  /// Maximum list index allowed for indexed variable assignment (UC3-7).
+  static const int maxListIndex = 10000;
+
+  /// Attaches (on vault unlock) or detaches (on vault lock/wipe) the encrypted
+  /// database used to store global variables (UC2-3).
+  void attachDatabase(AppDatabase? db) {
+    _db = db;
+  }
+
+  /// Clears all in-memory global and local variables (called on vault lock/wipe, UC2-4).
+  void clearInMemory() {
+    _db = null;
+    _globalVariables.clear();
+    _localVariables.clear();
+  }
 
   /// Initialize the service and load global variables
   Future<void> initialize() async {
@@ -26,8 +48,10 @@ class VariablesService {
 
   Future<void> _loadGlobalVariables() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final jsonStr = prefs.getString(_globalStorageKey);
+      final jsonStr = await VaultSecretSettingsStore.readVaultString(
+        storageKey: _globalStorageKey,
+        db: _db,
+      );
       if (jsonStr != null) {
         final decoded = jsonDecode(jsonStr);
         if (decoded is Map<String, dynamic>) {
@@ -36,16 +60,23 @@ class VariablesService {
         }
       }
     } catch (e) {
-      print('VariablesService: Error loading global variables: $e');
+      if (kDebugMode) {
+        debugPrint('VariablesService: Error loading global variables: $e');
+      }
     }
   }
 
   Future<void> _saveGlobalVariables() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_globalStorageKey, jsonEncode(_globalVariables));
+      await VaultSecretSettingsStore.writeVaultString(
+        storageKey: _globalStorageKey,
+        value: jsonEncode(_globalVariables),
+        db: _db,
+      );
     } catch (e) {
-      print('VariablesService: Error saving global variables: $e');
+      if (kDebugMode) {
+        debugPrint('VariablesService: Error saving global variables: $e');
+      }
     }
   }
 
@@ -110,6 +141,9 @@ class VariablesService {
         final numIndex = int.tryParse(index);
         
         if (numIndex != null) {
+          if (numIndex < 0 || numIndex > maxListIndex) {
+            return;
+          }
           if (current is! List) {
             current = [];
           }
@@ -264,6 +298,9 @@ class VariablesService {
         final numIndex = int.tryParse(index);
         
         if (numIndex != null) {
+          if (numIndex < 0 || numIndex > maxListIndex) {
+            return;
+          }
           if (current is! List) {
             current = [];
           }

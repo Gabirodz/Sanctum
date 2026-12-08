@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:drift/drift.dart' hide isNull, isNotNull;
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,11 +10,13 @@ import 'package:native_tavern/core/security/vault_file_image_provider.dart';
 import 'package:native_tavern/core/security/vault_key_derivation.dart';
 import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:native_tavern/data/database/database.dart';
+import 'package:native_tavern/domain/models/built_in_tool.dart';
 import 'package:native_tavern/domain/models/mcp.dart';
 import 'package:native_tavern/domain/repositories/mcp_repository.dart';
 import 'package:native_tavern/domain/services/cloud_backup_service.dart';
 import 'package:native_tavern/domain/services/database_backup_service.dart';
 import 'package:native_tavern/domain/services/external_call_audit_service.dart';
+import 'package:native_tavern/domain/services/tool_calling/tool_execution_audit_service.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -30,7 +33,168 @@ void main() {
   });
 
   tearDown(() {
-    VaultMediaCipher.instance.clearKey();
+    VaultMediaCipher.instance.resetForTesting();
+  });
+
+  group('Final sweep 2026-12-07: fail-closed media writes', () {
+    test('writes after the vault key is cleared throw instead of writing plaintext',
+        () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final tempDir = await Directory.systemTemp.createTemp('vault_locked_');
+      addTearDown(() => tempDir.delete(recursive: true));
+
+      await VaultMediaCipher.instance.initializeFromDatabase(db);
+      VaultMediaCipher.instance.clearKey(); // vault locked mid-session
+
+      final target = File(p.join(tempDir.path, 'avatars', 'a.png'));
+      await expectLater(
+        VaultMediaCipher.instance.writeFile(target, _samplePngBytes),
+        throwsA(isA<VaultMediaLockedException>()),
+      );
+      expect(target.existsSync(), isFalse);
+      expect(
+        () => VaultMediaCipher.instance.encryptAuditLine('{"x":1}'),
+        throwsA(isA<VaultMediaLockedException>()),
+      );
+
+      // Audit repository drops the line rather than writing plaintext.
+      final auditRepo = FileExternalCallAuditRepository(dataPath: tempDir.path);
+      await auditRepo.record(
+        ExternalCallAuditRecord(
+          timestamp: DateTime.utc(2026, 12, 7),
+          targetDomain: 'api.venice.ai',
+          capabilityId: 'llm',
+          dataTypes: const <ExternalDataType>{ExternalDataType.prompt},
+          outcome: ExternalCallOutcome.succeeded,
+          costAttribution: ExternalCostAttribution.userServiceAccount,
+          statusCode: 200,
+        ),
+      );
+      final auditFile =
+          File(p.join(tempDir.path, 'audit', 'external_calls.jsonl'));
+      expect(
+        auditFile.existsSync() &&
+            (await auditFile.readAsString()).contains('api.venice.ai'),
+        isFalse,
+      );
+    });
+
+    test('a malformed stored media key is never silently replaced', () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      await db.into(db.globalStates).insertOnConflictUpdate(
+            GlobalStatesCompanion.insert(
+              key: VaultMediaCipher.mediaKeyStateKey,
+              value: 'not-a-valid-key',
+              updatedAt: DateTime.now().toUtc(),
+            ),
+          );
+
+      await expectLater(
+        VaultMediaCipher.instance.initializeFromDatabase(db),
+        throwsStateError,
+      );
+      final stored = await (db.select(db.globalStates)
+            ..where((t) => t.key.equals(VaultMediaCipher.mediaKeyStateKey)))
+          .getSingle();
+      expect(stored.value, 'not-a-valid-key');
+    });
+
+    test(
+      'FileToolExecutionAuditRepository encrypts at rest, rotates, and drops writes when locked',
+      () async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        final tempDir = await Directory.systemTemp.createTemp('tool_audit_');
+        addTearDown(() => tempDir.delete(recursive: true));
+
+        await VaultMediaCipher.instance.initializeFromDatabase(db);
+        final repo = FileToolExecutionAuditRepository(
+          dataPath: tempDir.path,
+          maxFileBytes: 1024,
+          maxEntries: 8,
+        );
+
+        await repo.record(
+          ToolExecutionAuditRecord(
+            timestamp: DateTime.utc(2026, 12, 7),
+            callIdFingerprint: 'fp-1',
+            toolName: 'search_memory',
+            accessLevel: ToolAccessLevel.readOnly,
+            parameterSummary: const <String, dynamic>{'query': 'secret-topic'},
+            target: 'chat:alpha',
+            authorizationSource: ToolAuthorizationSource.userSettings,
+            result: ToolExecutionOutcome.succeeded,
+            durationMilliseconds: 12,
+          ),
+        );
+
+        final auditFile = File(
+          p.join(tempDir.path, 'audit', 'tool_executions.jsonl'),
+        );
+        final rawOnDisk = await auditFile.readAsString();
+        expect(rawOnDisk, startsWith('NTAL1:'));
+        expect(rawOnDisk, isNot(contains('secret-topic')));
+        expect(rawOnDisk, isNot(contains('search_memory')));
+
+        final recent = await repo.readRecent();
+        expect(recent, hasLength(1));
+        expect(recent.single.toolName, 'search_memory');
+        expect(recent.single.parameterSummary['query'], 'secret-topic');
+
+        // Locked vault drops new writes instead of writing plaintext.
+        VaultMediaCipher.instance.clearKey();
+        await repo.record(
+          ToolExecutionAuditRecord(
+            timestamp: DateTime.utc(2026, 12, 7, 0, 1),
+            callIdFingerprint: 'fp-2',
+            toolName: 'locked_tool_write',
+            accessLevel: ToolAccessLevel.readOnly,
+            parameterSummary: const <String, dynamic>{},
+            target: 'chat:beta',
+            authorizationSource: ToolAuthorizationSource.oneTimeApproval,
+            result: ToolExecutionOutcome.succeeded,
+            durationMilliseconds: 5,
+          ),
+        );
+        expect(await auditFile.readAsString(), equals(rawOnDisk));
+      },
+    );
+
+    test(
+      'CloudBackupService.isAllowedMediaRestoreTarget rejects leading/trailing whitespace',
+      () {
+        expect(
+          CloudBackupService.isAllowedMediaRestoreTarget(
+            storageRoot: 'documents',
+            relativePath: 'chat_images/ok.png',
+          ),
+          isTrue,
+        );
+        expect(
+          CloudBackupService.isAllowedMediaRestoreTarget(
+            storageRoot: 'documents',
+            relativePath: ' chat_images/ok.png',
+          ),
+          isFalse,
+        );
+        expect(
+          CloudBackupService.isAllowedMediaRestoreTarget(
+            storageRoot: 'nativeData',
+            relativePath: ' sprites/char1/pack.json',
+          ),
+          isFalse,
+        );
+        expect(
+          CloudBackupService.isAllowedMediaRestoreTarget(
+            storageRoot: 'documents',
+            relativePath: 'chat_images/ok.png ',
+          ),
+          isFalse,
+        );
+      },
+    );
   });
 
   group('H8/R18: VaultMediaCipher key management & media encryption', () {

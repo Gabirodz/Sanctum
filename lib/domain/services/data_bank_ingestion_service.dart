@@ -9,6 +9,7 @@ import 'package:html/dom.dart' as html_dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:markdown/markdown.dart' as markdown;
 import 'package:native_tavern/core/security/bounded_zip.dart';
+import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:path/path.dart' as path;
 import 'package:pdfrx/pdfrx.dart';
 import 'package:xml/xml.dart';
@@ -416,14 +417,58 @@ final class DataBankIngestionService {
     _SourceType sourceType,
   ) async {
     final maxSourceBytes = _maxSourceBytesForFormat(sourceType.format);
-    final byteSize = await request.sourceFile.length();
-    if (maxSourceBytes != null && byteSize > maxSourceBytes) {
+    final rawByteSize = await request.sourceFile.length();
+    // Allow 64 bytes of envelope overhead when reading VaultMediaCipher-encrypted
+    // managed files (`NTME\x01` + 12B nonce + 16B tag = 33B); plaintext byte size
+    // is checked strictly below.
+    if (maxSourceBytes != null && rawByteSize > maxSourceBytes + 64) {
       throw DataBankIngestionException(
         DataBankIngestionFailureCode.corruptDocument,
         'The document exceeds the maximum allowed size of '
         '$maxSourceBytes bytes.',
       );
     }
+
+    // Check envelope header to see if the managed source file is vault-encrypted
+    // (VaultMediaCipher.isEncryptedBytes checks magic + minimum 33B header/tag).
+    final raf = await request.sourceFile.open(mode: FileMode.read);
+    final header = await raf.read(33);
+    await raf.close();
+    if (VaultMediaCipher.isEncryptedBytes(header)) {
+      request.cancellationToken.throwIfCancelled();
+      final plaintext =
+          await VaultMediaCipher.instance.readFile(request.sourceFile);
+      if (maxSourceBytes != null && plaintext.length > maxSourceBytes) {
+        throw DataBankIngestionException(
+          DataBankIngestionFailureCode.corruptDocument,
+          'The document exceeds the maximum allowed size of '
+          '$maxSourceBytes bytes.',
+        );
+      }
+      await stagedFile.writeAsBytes(plaintext, flush: true);
+      final digest = sha256.convert(plaintext);
+      _report(
+        request,
+        DataBankIngestionProgress(
+          phase: DataBankIngestionPhase.staging,
+          completedUnits: plaintext.length,
+          totalUnits: plaintext.length,
+        ),
+      );
+      return _StagedSource(
+        byteSize: plaintext.length,
+        digest: digest.toString(),
+      );
+    }
+
+    if (maxSourceBytes != null && rawByteSize > maxSourceBytes) {
+      throw DataBankIngestionException(
+        DataBankIngestionFailureCode.corruptDocument,
+        'The document exceeds the maximum allowed size of '
+        '$maxSourceBytes bytes.',
+      );
+    }
+    final byteSize = rawByteSize;
     final digestCompleter = Completer<Digest>();
     final digestSink = sha256.startChunkedConversion(
       ChunkedConversionSink.withCallback(

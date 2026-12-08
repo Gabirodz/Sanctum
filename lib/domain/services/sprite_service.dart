@@ -233,10 +233,22 @@ class SpriteService {
   }) async {
     final spritesDir = await getSpritesDirectory(characterId);
     
-    // Generate unique filename
+    // Generate unique filename (sanitize emotion against path traversal, UC4-4)
+    final safeEmotion = emotion
+        .trim()
+        .replaceAll(RegExp(r'[^A-Za-z0-9_-]+'), '_')
+        .replaceAll(RegExp(r'^_+|_+$'), '');
+    final filePrefix = safeEmotion.isEmpty ? 'sprite' : safeEmotion;
     final ext = p.extension(sourceImage.path);
-    final filename = '${emotion}_${DateTime.now().millisecondsSinceEpoch}$ext';
-    final destPath = p.join(spritesDir.path, filename);
+    final filename = '${filePrefix}_${DateTime.now().millisecondsSinceEpoch}$ext';
+    final destPath = p.normalize(p.join(spritesDir.path, filename));
+    if (!p.isWithin(p.normalize(spritesDir.path), destPath)) {
+      throw ArgumentError.value(
+        emotion,
+        'emotion',
+        'Sprite destination path escapes character sprites directory.',
+      );
+    }
     
     // Copy image to sprites directory (encrypted at rest when vault is unlocked)
     await VaultMediaCipher.instance.copyIntoEncrypted(

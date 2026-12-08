@@ -6,6 +6,8 @@ import 'dart:ui';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:native_tavern/core/security/vault_media_cipher.dart';
+import 'package:native_tavern/core/services/initialization_service.dart';
+import 'package:path/path.dart' as p;
 import 'package:native_tavern/data/models/bookmark.dart';
 import 'package:native_tavern/data/models/chat.dart';
 import 'package:native_tavern/data/models/operation_log.dart';
@@ -2623,6 +2625,55 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
     return matchedEntries;
   }
 
+  static const int _maxMultimodalAttachmentBytes = 20 * 1024 * 1024;
+
+  /// Confines multimodal attachment reads strictly inside `<dataPath>/attachments`
+  /// or `<documents>/chat_images` (rejecting traversal, symlinks, external files,
+  /// non-image files, and oversized files — UC2-1).
+  File? _resolveContainedMultimodalImageFile(String rawPath) {
+    final trimmed = rawPath.trim();
+    if (trimmed.isEmpty) return null;
+    if (!VaultMediaCipher.isImageMediaPath(trimmed)) return null;
+
+    String? dataPath;
+    try {
+      dataPath = _ref.read(dataPathProvider);
+    } catch (_) {
+      return null;
+    }
+    if (dataPath == null || dataPath.trim().isEmpty) return null;
+
+    final file = File(trimmed);
+    if (!file.existsSync()) return null;
+
+    try {
+      final resolvedFile = file.resolveSymbolicLinksSync();
+      final attachmentsRoot = Directory(p.join(dataPath, 'attachments'));
+      final chatImagesRoot =
+          Directory(p.join(Directory(dataPath).parent.path, 'chat_images'));
+
+      bool isInsideRoot(Directory root) {
+        if (!root.existsSync()) return false;
+        final resolvedRoot = root.resolveSymbolicLinksSync();
+        return p.isWithin(resolvedRoot, resolvedFile);
+      }
+
+      if (!isInsideRoot(attachmentsRoot) && !isInsideRoot(chatImagesRoot)) {
+        return null;
+      }
+
+      final stat = file.statSync();
+      if (stat.type != FileSystemEntityType.file ||
+          stat.size <= 0 ||
+          stat.size > _maxMultimodalAttachmentBytes) {
+        return null;
+      }
+      return File(resolvedFile);
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Build a multimodal message with text and images
   Map<String, dynamic> _buildMultimodalMessage(ChatMessage msg) {
     // Build content array with text and images
@@ -2633,11 +2684,11 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
       contentParts.add({'type': 'text', 'text': msg.content});
     }
 
-    // Add image attachments as base64
+    // Add image attachments as base64 (strictly confined to app image dirs, UC2-1)
     for (final attachment in msg.attachments) {
       try {
-        final file = File(attachment.path);
-        if (file.existsSync()) {
+        final file = _resolveContainedMultimodalImageFile(attachment.path);
+        if (file != null) {
           final bytes = VaultMediaCipher.instance.readFileSync(file);
           final base64Data = base64Encode(bytes);
           final mimeType = attachment.mimeType ?? 'image/jpeg';
@@ -2651,8 +2702,8 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
       } catch (e) {
         // Skip invalid attachments
         if (kDebugMode) {
-        debugPrint('Error loading attachment: $e');
-      }
+          debugPrint('Error loading attachment: $e');
+        }
       }
     }
 

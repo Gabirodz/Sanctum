@@ -80,7 +80,7 @@ final momentServiceProvider = Provider<MomentService>((ref) {
         if (kDebugMode) {
           debugPrint('MomentService: $note');
         }
-        return null;
+        throw const VenicePlaintextEgressBlockedException(note);
       }
       final imageService = ref.read(imageGenServiceProvider);
       imageService.updateSettings(imageSettings);

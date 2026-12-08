@@ -3,6 +3,27 @@ import 'package:native_tavern/core/security/endpoint_security_policy.dart';
 import 'package:native_tavern/domain/services/llm_service.dart';
 import 'package:native_tavern/presentation/theme/app_theme.dart';
 
+/// Thrown when an automatic background side feature (such as Moments image
+/// generation) is intentionally suppressed because Venice E2EE is active (UC1-4).
+class VenicePlaintextEgressBlockedException implements Exception {
+  final String message;
+
+  const VenicePlaintextEgressBlockedException(this.message);
+
+  @override
+  String toString() => 'VenicePlaintextEgressBlockedException: $message';
+}
+
+/// Returns `true` when [rawUrl] targets a loopback endpoint (e.g. localhost /
+/// 127.0.0.1 / ::1) that does not leave the device.
+bool isLoopbackEndpointUrl(String? rawUrl) {
+  final trimmed = rawUrl?.trim();
+  if (trimmed == null || trimmed.isEmpty) return false;
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null || uri.host.isEmpty) return false;
+  return EndpointSecurityPolicy.isLoopbackHost(uri.host);
+}
+
 /// Returns `true` when the active chat provider is Venice AI (E2EE mode) (S11).
 bool isVeniceE2eeActive(LLMConfig config) =>
     config.provider == LLMProvider.venice;

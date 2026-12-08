@@ -213,10 +213,14 @@ class GoogleDriveService {
   /// Sign out from Google
   Future<void> signOut() async {
     try {
-      await _getGoogleSignIn().signOut();
-      _currentUser = null;
-      _driveApi = null;
-      _backupFolderId = null;
+      // Only touch the native GoogleSignIn channel when a session or client
+      // was actually initialized, and bound it with a timeout so vault wipe
+      // can never stall waiting on Play Services.
+      if (_googleSignIn != null || _currentUser != null || _driveApi != null) {
+        await _getGoogleSignIn()
+            .signOut()
+            .timeout(const Duration(seconds: 3));
+      }
       if (kDebugMode) {
         debugPrint('GoogleDriveService: Signed out');
       }
@@ -224,6 +228,10 @@ class GoogleDriveService {
       if (kDebugMode) {
         debugPrint('GoogleDriveService: Sign out error: $e');
       }
+    } finally {
+      _currentUser = null;
+      _driveApi = null;
+      _backupFolderId = null;
     }
   }
 
@@ -537,15 +545,21 @@ class GoogleDriveService {
         final parents = backup.parents;
         final parentId =
             parents == null || parents.isEmpty ? null : parents.first;
-        if (name != null && parentId != null && name.endsWith('.ntb')) {
+        if (name != null &&
+            parentId != null &&
+            name.endsWith('.ntb') &&
+            !name.contains("'") &&
+            !name.contains('\\') &&
+            !parentId.contains("'") &&
+            !parentId.contains('\\')) {
           final mediaName = '${name.substring(0, name.length - 4)}.ntm';
           final companions = await _driveApi!.files.list(
             q: "'$parentId' in parents and trashed=false and name='$mediaName'",
             spaces: 'drive',
-            $fields: 'files(id)',
+            $fields: 'files(id, name)',
           );
           for (final companion in companions.files ?? const <drive.File>[]) {
-            if (companion.id != null) {
+            if (companion.id != null && companion.name == mediaName) {
               await _driveApi!.files.delete(companion.id!);
             }
           }

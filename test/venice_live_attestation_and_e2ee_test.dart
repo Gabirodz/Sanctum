@@ -56,12 +56,18 @@ void main() {
       expect(att1.qeIdentityVerified, isTrue);
       expect(att1.keyBoundLocally, isTrue);
       expect(att1.nonceBoundLocally, isTrue);
+      expect(att1.intelCrlChecked, isTrue);
+      expect(att1.intelCrlFromCache, isFalse);
+      expect(att1.intelCrlCaType, anyOf('processor', 'platform'));
+      expect(att1.intelCrlNextUpdate, isNotNull);
       expect(att1.tofuStatus, VeniceTofuPinStatus.firstUsePinned);
 
       service.clearVeniceAttestationCache();
       final att2 = await service.verifyVeniceEnclave(config);
       expect(att2.policyPassed, isTrue,
           reason: 'Failures on 2nd call: ${att2.policyFailures}');
+      expect(att2.intelCrlChecked, isTrue);
+      expect(att2.intelCrlFromCache, isTrue);
       expect(att2.tofuStatus, VeniceTofuPinStatus.matched);
 
       if (att1.nvidiaPayload != null) {

@@ -183,11 +183,42 @@ final class McpClientManager {
   static bool isHighRiskIdentifier(String identifier) =>
       _hasHighRiskIdentifier(identifier);
 
-  /// Returns `true` if any top-level parameter name looks high-risk (URL, path,
-  /// shell command).
+  /// Returns `true` if any argument key (top-level or nested) looks high-risk
+  /// (URL, path, shell command) (UC3-5).
   static bool hasHighRiskArgumentName(Map<String, dynamic> arguments) {
+    bool scan(Object? value, int depth) {
+      if (value == null || depth > 16) return false;
+      if (value is Map) {
+        for (final entry in value.entries) {
+          if (_hasHighRiskIdentifier(entry.key.toString())) return true;
+          if (scan(entry.value, depth + 1)) return true;
+        }
+      } else if (value is List) {
+        for (final item in value) {
+          if (scan(item, depth + 1)) return true;
+        }
+      }
+      return false;
+    }
+
+    return scan(arguments, 0);
+  }
+
+  /// Returns `true` if [arguments] contains keys not declared in [tool]'s
+  /// `inputSchema.properties` (preventing open-schema `alwaysAllow` bypasses, UC3-5).
+  static bool hasUndeclaredArguments(
+    McpToolDescriptor tool,
+    Map<String, dynamic> arguments,
+  ) {
+    if (arguments.isEmpty) return false;
+    final properties = tool.inputSchema['properties'];
+    if (properties is! Map || properties.isEmpty) {
+      // Schema has no declared properties at all: any runtime argument is undeclared.
+      return true;
+    }
+    final allowedKeys = properties.keys.map((k) => k.toString()).toSet();
     for (final key in arguments.keys) {
-      if (_hasHighRiskIdentifier(key)) return true;
+      if (!allowedKeys.contains(key)) return true;
     }
     return false;
   }
@@ -763,7 +794,9 @@ final class McpClientManager {
       );
     }
 
-    final alwaysAllowAllowed = canAlwaysAllowTool(tool);
+    final runtimeArgsRisky = hasHighRiskArgumentName(call.arguments) ||
+        hasUndeclaredArguments(tool, call.arguments);
+    final alwaysAllowAllowed = canAlwaysAllowTool(tool) && !runtimeArgsRisky;
     var permission = permissionFor(serverId, tool.name);
     if (permission == McpToolPermission.alwaysAllow && !alwaysAllowAllowed) {
       permission = McpToolPermission.askEveryTime;

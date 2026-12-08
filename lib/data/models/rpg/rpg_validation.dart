@@ -445,11 +445,30 @@ class RpgScenarioValidator {
           'Unknown attribute `${check.attributeId}`.',
         );
       }
-      if (!_diceExpression.hasMatch(check.dice.expression)) {
+      final diceMatch = _diceExpression.firstMatch(check.dice.expression);
+      final diceCount =
+          diceMatch == null ? null : int.tryParse(diceMatch.group(1)!);
+      final diceSides =
+          diceMatch == null ? null : int.tryParse(diceMatch.group(2)!);
+      final modifierStart = diceMatch == null
+          ? -1
+          : check.dice.expression.indexOf(RegExp(r'[+-]'));
+      final diceModifier = modifierStart < 0
+          ? 0
+          : int.tryParse(check.dice.expression.substring(modifierStart));
+      if (diceMatch == null ||
+          diceCount == null ||
+          diceSides == null ||
+          diceModifier == null ||
+          diceCount < 1 ||
+          diceCount > 100 ||
+          diceSides < 2 ||
+          diceSides > 10000 ||
+          diceModifier.abs() > 10000) {
         collector.add(
           '$checkPath.dice.expression',
           'invalid_dice_expression',
-          'Use canonical NdM notation with an optional modifier, such as 2d6+3.',
+          'Use canonical NdM notation (1..100 dice, 2..10000 sides, modifier within +/-10000), such as 2d6+3.',
         );
       }
       _requireFinite(collector, '$checkPath.difficulty', check.difficulty);

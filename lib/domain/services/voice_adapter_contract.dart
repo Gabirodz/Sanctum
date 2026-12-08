@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:dio/dio.dart';
+import 'package:native_tavern/core/security/endpoint_security_policy.dart';
+import 'package:native_tavern/domain/services/ai_data_sharing_consent_service.dart';
 
 const defaultVoiceRequestTimeout = Duration(seconds: 30);
 
@@ -44,6 +46,22 @@ VoiceAdapterException normalizeVoiceAdapterError(
 }) {
   if (error is VoiceAdapterException) return error;
   if (error is DioException) {
+    final inner = error.error;
+    if (inner is CleartextHttpBlockedException) {
+      return VoiceAdapterException(
+        VoiceAdapterErrorKind.configuration,
+        inner.message,
+        cause: error,
+      );
+    }
+    if (inner is AiDataSharingConsentRequiredException) {
+      return VoiceAdapterException(
+        VoiceAdapterErrorKind.configuration,
+        error.message ??
+            'Remote AI data sharing is disabled. Enable it in Settings > Privacy.',
+        cause: error,
+      );
+    }
     if (CancelToken.isCancel(error) || error.type == DioExceptionType.cancel) {
       return VoiceAdapterException(
         VoiceAdapterErrorKind.cancelled,

@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
+import 'package:native_tavern/core/security/vault_media_cipher.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:native_tavern/data/models/vector_storage.dart';
@@ -9,6 +10,7 @@ import 'package:native_tavern/data/models/vector_storage.dart';
 class VectorStorageService {
   /// In-memory storage for collections, persisted to a JSON file
   final Map<String, VectorCollection> _collections = {};
+  Future<void> _persistTail = Future<void>.value();
 
   Future<void>? _loadFuture;
 
@@ -34,28 +36,44 @@ class VectorStorageService {
     try {
       final file = await _storageFile();
       if (!await file.exists()) return;
-      final json = jsonDecode(await file.readAsString()) as List<dynamic>;
+      final decryptedBytes = await VaultMediaCipher.instance.readFile(file);
+      final json = jsonDecode(utf8.decode(decryptedBytes)) as List<dynamic>;
       for (final item in json) {
         final collection =
             VectorCollection.fromJson(item as Map<String, dynamic>);
         _collections[collection.id] = collection;
       }
-      debugPrint(
-          'VectorStorage: loaded ${_collections.length} collections');
+      if (kDebugMode) {
+        debugPrint('VectorStorage: loaded ${_collections.length} collections');
+      }
     } catch (e) {
-      debugPrint('VectorStorage: failed to load collections: $e');
+      if (kDebugMode) {
+        debugPrint('VectorStorage: failed to load collections: $e');
+      }
     }
   }
 
-  /// Persist all collections to disk (fire-and-forget from mutations)
-  Future<void> persist() async {
-    try {
-      final file = await _storageFile();
-      await file.writeAsString(
-          jsonEncode(_collections.values.map((c) => c.toJson()).toList()));
-    } catch (e) {
-      debugPrint('VectorStorage: failed to persist collections: $e');
-    }
+  /// Persist all collections to disk encrypted with the active vault key.
+  /// Serialized so rapid mutations cannot race on the `.tmp` rename, and drops
+  /// the write silently if the vault locked mid-operation.
+  Future<void> persist() {
+    final op = _persistTail.then((_) async {
+      try {
+        final file = await _storageFile();
+        final payload = utf8.encode(
+          jsonEncode(_collections.values.map((c) => c.toJson()).toList()),
+        );
+        await VaultMediaCipher.instance.writeFile(file, payload);
+      } on VaultMediaLockedException {
+        // Vault locked mid-write: fail closed without writing plaintext.
+      } catch (e) {
+        if (kDebugMode) {
+          debugPrint('VectorStorage: failed to persist collections: $e');
+        }
+      }
+    });
+    _persistTail = op.catchError((Object _) {});
+    return op;
   }
 
   /// Create a new collection
@@ -220,11 +238,14 @@ class VectorStorageService {
   }
 
   List<String> _chunkByFixedSize(String text, int chunkSize, int overlap) {
+    if (text.isEmpty) return const [];
+    final safeChunkSize = chunkSize <= 0 ? 500 : chunkSize;
+    final safeOverlap = overlap.clamp(0, safeChunkSize - 1);
     final chunks = <String>[];
     int start = 0;
 
     while (start < text.length) {
-      int end = start + chunkSize;
+      int end = start + safeChunkSize;
       if (end > text.length) end = text.length;
 
       // Try to break at word boundary
@@ -236,9 +257,12 @@ class VectorStorageService {
       }
 
       chunks.add(text.substring(start, end).trim());
-      start = end - overlap;
-      if (start < 0) start = 0;
-      if (start >= text.length) break;
+      // BUG-2: Stop immediately once we reached the end of text; otherwise
+      // `end - overlap` stays < text.length and loops forever until OOM.
+      if (end >= text.length) break;
+
+      final nextStart = end - safeOverlap;
+      start = nextStart > start ? nextStart : end;
     }
 
     return chunks.where((c) => c.isNotEmpty).toList();
@@ -363,6 +387,7 @@ class VectorStorageService {
   /// Clear all collections
   void clearAll() {
     _collections.clear();
+    persist();
   }
 
   /// Get help text

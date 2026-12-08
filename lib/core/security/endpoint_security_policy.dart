@@ -100,11 +100,15 @@ class LanHttpAllowlistStore extends ChangeNotifier {
   }
 
   bool isAllowed(Uri uri) {
-    final host = uri.host.trim().toLowerCase();
+    final host = EndpointSecurityPolicy._stripBrackets(
+      uri.host.trim().toLowerCase(),
+    );
     if (host.isEmpty) return false;
     if (_hosts.contains(host)) return true;
     if (uri.hasPort) {
-      return _hosts.contains('$host:${uri.port}');
+      final hostPort =
+          host.contains(':') ? '[$host]:${uri.port}' : '$host:${uri.port}';
+      return _hosts.contains(hostPort);
     }
     return false;
   }
@@ -347,7 +351,9 @@ abstract final class EndpointSecurityPolicy {
     }
 
     if (isPrivateLanHost(host)) {
-      final hostPort = uri.hasPort ? '$host:${uri.port}' : host;
+      final hostPort = uri.hasPort
+          ? (host.contains(':') ? '[$host]:${uri.port}' : '$host:${uri.port}')
+          : host;
       final allowed = allowedLanHttpHosts != null
           ? (allowedLanHttpHosts.contains(host) ||
               allowedLanHttpHosts.contains(hostPort))
@@ -414,7 +420,8 @@ abstract final class EndpointSecurityPolicy {
   /// IP addresses (loopback, RFC1918, link-local, metadata, multicast).
   static EndpointValidationResult validatePublicHttpsUrl(Uri uri) {
     final scheme = uri.scheme.toLowerCase();
-    final host = _stripBrackets(uri.host.trim().toLowerCase());
+    final host = _stripBrackets(uri.host.trim().toLowerCase())
+        .replaceFirst(RegExp(r'\.+$'), '');
     if (host.isEmpty) {
       return const EndpointValidationResult(
         allowed: false,

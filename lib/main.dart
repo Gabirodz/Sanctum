@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kReleaseMode;
 import 'package:flutter/material.dart';
 import 'package:native_tavern/core/security/vault_service.dart';
 import 'package:native_tavern/core/services/initialization_service.dart';
@@ -5,6 +6,9 @@ import 'package:native_tavern/presentation/screens/security/vault_gate_app.dart'
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() async {
+  if (kReleaseMode) {
+    debugPrint = (String? message, {int? wrapWidth}) {};
+  }
   WidgetsFlutterBinding.ensureInitialized();
 
   // Ensure SQLCipher native library is registered on Android before any DB open.

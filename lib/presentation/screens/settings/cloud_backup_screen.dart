@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/safe_network_image_provider.dart';
 import 'package:native_tavern/core/security/vault_key_derivation.dart';
 import 'package:native_tavern/core/security/vault_service.dart';
 import 'package:native_tavern/core/services/initialization_service.dart';
@@ -305,7 +306,7 @@ class CloudBackupScreen extends ConsumerWidget {
                             leading: userInfo['photoUrl'] != null
                                 ? CircleAvatar(
                                     backgroundImage:
-                                        NetworkImage(userInfo['photoUrl']!),
+                                        SafeNetworkImageProvider(userInfo['photoUrl']!),
                                   )
                                 : const CircleAvatar(child: Icon(Icons.person)),
                             title:

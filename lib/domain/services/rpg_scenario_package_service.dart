@@ -446,11 +446,38 @@ class RpgScenarioPackageService {
 
   RpgScenarioPackageIssue? _findUnsafeYamlFeature(String source) {
     final lines = const LineSplitter().convert(source);
+    // UC3-1: Carry single/double quote and block-scalar state across lines so
+    // a multiline quoted scalar cannot flip quote state on line N+1 and hide
+    // `&anchor`, `*alias`, `<<:`, or `!tag` from the safety scan.
+    var singleQuoted = false;
+    var doubleQuoted = false;
+    int? blockScalarIndent;
+
     for (var lineIndex = 0; lineIndex < lines.length; lineIndex++) {
-      final line = _stripYamlComment(lines[lineIndex]);
+      final rawLine = lines[lineIndex];
+      if (!singleQuoted && !doubleQuoted && blockScalarIndent != null) {
+        final trimmed = rawLine.trim();
+        if (trimmed.isEmpty) {
+          continue;
+        }
+        final leadingSpaces = rawLine.length - rawLine.trimLeft().length;
+        if (leadingSpaces > blockScalarIndent) {
+          continue;
+        }
+        blockScalarIndent = null;
+      }
+
+      final masked = _maskYamlLineStateful(
+        rawLine,
+        singleQuoted: singleQuoted,
+        doubleQuoted: doubleQuoted,
+      );
+      singleQuoted = masked.singleQuoted;
+      doubleQuoted = masked.doubleQuoted;
+
       final token = RegExp(
-        r'(^|[\s\[\]{},:?-])(?:&[A-Za-z0-9_-]+|\*[A-Za-z0-9_-]+|![^\s]+|<<\s*:)',
-      ).firstMatch(line);
+        r'(^|[\s\[\]{},:?-])(?:&[^\s\[\]{},]+|\*[^\s\[\]{},]+|![^\s]+|<<\s*:)',
+      ).firstMatch(masked.maskedLine);
       if (token != null) {
         return RpgScenarioPackageIssue(
           path: r'$package',
@@ -461,41 +488,116 @@ class RpgScenarioPackageService {
           column: token.start + 1,
         );
       }
+
+      if (!singleQuoted && !doubleQuoted) {
+        final trimmedRight = masked.maskedLine.trimRight();
+        if (RegExp(r'(?:^|[\s:])[|>][+-]?\d*$').hasMatch(trimmedRight)) {
+          blockScalarIndent = rawLine.length - rawLine.trimLeft().length;
+        }
+      }
     }
     return null;
   }
 
-  String _stripYamlComment(String line) {
-    var singleQuoted = false;
-    var doubleQuoted = false;
+  /// Strips unquoted YAML comments and replaces characters inside single- or
+  /// double-quoted string literals with spaces while preserving quote state
+  /// across multiline scalars (UC3-1).
+  ({String maskedLine, bool singleQuoted, bool doubleQuoted})
+      _maskYamlLineStateful(
+    String line, {
+    required bool singleQuoted,
+    required bool doubleQuoted,
+  }) {
+    final buffer = StringBuffer();
     for (var index = 0; index < line.length; index++) {
       final char = line[index];
-      if (char == "'" && !doubleQuoted) singleQuoted = !singleQuoted;
-      if (char == '"' &&
-          !singleQuoted &&
-          (index == 0 || line[index - 1] != r'\')) {
+      if (char == "'" && !doubleQuoted) {
+        if (singleQuoted && index + 1 < line.length && line[index + 1] == "'") {
+          buffer.write('  ');
+          index++;
+          continue;
+        }
+        singleQuoted = !singleQuoted;
+        buffer.write(char);
+        continue;
+      }
+      if (char == '"' && !singleQuoted) {
         doubleQuoted = !doubleQuoted;
+        buffer.write(char);
+        continue;
+      }
+      if (doubleQuoted && char == r'\' && index + 1 < line.length) {
+        buffer.write('  ');
+        index++;
+        continue;
       }
       if (char == '#' && !singleQuoted && !doubleQuoted) {
-        return line.substring(0, index);
+        break;
       }
+      buffer.write((singleQuoted || doubleQuoted) ? ' ' : char);
     }
-    return line;
+    return (
+      maskedLine: buffer.toString(),
+      singleQuoted: singleQuoted,
+      doubleQuoted: doubleQuoted,
+    );
   }
 
-  Object? _yamlToJson(Object? value) {
+  Object? _yamlToJson(
+    Object? value, {
+    int depth = 0,
+    List<int>? nodeCounter,
+    Set<Object>? seenContainers,
+  }) {
+    final counter = nodeCounter ?? <int>[0];
+    final visited = seenContainers ?? Set<Object>.identity();
+    if (depth > limits.maxDepth) {
+      throw FormatException('YAML nesting depth exceeds ${limits.maxDepth}.');
+    }
+    counter[0]++;
+    if (counter[0] > limits.maxNodes) {
+      throw FormatException('YAML document exceeds ${limits.maxNodes} nodes.');
+    }
     if (value is YamlMap) {
+      // UC3-1: A YAML alias reuses the same YamlNode instance; reject any
+      // repeated container identity so exponential alias graphs cannot expand.
+      if (!visited.add(value)) {
+        throw const FormatException(
+          'YAML aliases / repeated node references are not supported.',
+        );
+      }
       final result = <String, dynamic>{};
       for (final entry in value.entries) {
         if (entry.key is! String) {
           throw const FormatException('YAML object keys must be strings.');
         }
-        result[entry.key as String] = _yamlToJson(entry.value);
+        result[entry.key as String] = _yamlToJson(
+          entry.value,
+          depth: depth + 1,
+          nodeCounter: counter,
+          seenContainers: visited,
+        );
       }
       return result;
     }
     if (value is YamlList) {
-      return value.map(_yamlToJson).toList(growable: false);
+      if (!visited.add(value)) {
+        throw const FormatException(
+          'YAML aliases / repeated node references are not supported.',
+        );
+      }
+      final list = <dynamic>[];
+      for (final item in value) {
+        list.add(
+          _yamlToJson(
+            item,
+            depth: depth + 1,
+            nodeCounter: counter,
+            seenContainers: visited,
+          ),
+        );
+      }
+      return List<dynamic>.unmodifiable(list);
     }
     if (value == null || value is String || value is bool || value is num) {
       return value;

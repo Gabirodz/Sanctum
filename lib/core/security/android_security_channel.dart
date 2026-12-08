@@ -1,3 +1,5 @@
+import 'dart:io' show Platform;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
@@ -126,7 +128,8 @@ class AndroidSecurityChannel {
   /// (PIN, pattern, password, or biometric) before a destructive action (H7).
   ///
   /// Fails closed (`cancelled`) on platform errors when the handler exists, and
-  /// returns `unsupported` when no native handler is registered.
+  /// returns `unsupported` when no native handler is registered (non-Android
+  /// only; on Android a missing handler fails closed as `cancelled`).
   Future<DeviceCredentialAuthResult> authenticateDeviceCredentials({
     required String title,
     required String reason,
@@ -149,7 +152,11 @@ class AndroidSecurityChannel {
         _ => DeviceCredentialAuthResult.cancelled,
       };
     } on MissingPluginException {
-      return DeviceCredentialAuthResult.unsupported;
+      // On Android the handler must exist (MainActivity); a missing handler
+      // (e.g. a secondary engine) must not let a wipe skip authentication.
+      return Platform.isAndroid
+          ? DeviceCredentialAuthResult.cancelled
+          : DeviceCredentialAuthResult.unsupported;
     } on PlatformException {
       return DeviceCredentialAuthResult.cancelled;
     }

@@ -1671,6 +1671,7 @@ void main() {
     test(
       'verifyCompletionSignatureByHashes accepts Venice proxy-rewritten Phala and NEAR AI signatures while rejecting mismatched request/model/receipt',
       () async {
+        VeniceTeeService.resetProxySignatureReplayGuardForTesting();
         final enclaveKey = VeniceE2eeCrypto.generateEphemeralKeyPair();
         final rogueKey = VeniceE2eeCrypto.generateEphemeralKeyPair();
         final enclaveAddr = VeniceE2eeCrypto.deriveSigningAddressFromKey(
@@ -1718,6 +1719,63 @@ void main() {
         );
         expect(phalaOk.verified, isTrue);
         expect(phalaOk.hashesVerifiedLocally, isFalse);
+
+        // Replaying the same signed text with the SAME requestId on a fresh
+        // completion (allowSameRequestReverify == false) -> FAIL (F-1).
+        final sameIdReplay =
+            await VeniceTeeService.verifyCompletionSignatureByHashes(
+          dio,
+          apiUrl: 'https://api.venice.ai/api/v1',
+          apiKey: 'test-key',
+          modelId: 'e2ee-qwen-2-5-7b-p',
+          requestId: 'req_phala_1',
+          expectedSigningAddress: enclaveAddr,
+          expectedRequestHash: clientReqHash,
+          expectedContentHash: clientRespHash,
+        );
+        expect(sameIdReplay.verified, isFalse);
+        expect(sameIdReplay.status, VeniceSignatureStatus.failed);
+        expect(sameIdReplay.error, contains('replay'));
+
+        // Explicit manual re-verification of the same request is fine.
+        final phalaAgain =
+            await VeniceTeeService.verifyCompletionSignatureByHashes(
+          dio,
+          apiUrl: 'https://api.venice.ai/api/v1',
+          apiKey: 'test-key',
+          modelId: 'e2ee-qwen-2-5-7b-p',
+          requestId: 'req_phala_1',
+          expectedSigningAddress: enclaveAddr,
+          expectedRequestHash: clientReqHash,
+          expectedContentHash: clientRespHash,
+          allowSameRequestReverify: true,
+        );
+        expect(phalaAgain.verified, isTrue);
+
+        // Replaying the same enclave-signed text for another request -> FAIL
+        // even if allowSameRequestReverify is true.
+        final replayPayload = Map<String, dynamic>.of(responsePayload)
+          ..['requested_request_id'] = 'req_phala_2'
+          ..['receipt'] = <String, dynamic>{
+            ...(responsePayload['receipt'] as Map<String, dynamic>),
+            'chat_id': 'req_phala_2',
+          };
+        responsePayload = replayPayload;
+        final replayed =
+            await VeniceTeeService.verifyCompletionSignatureByHashes(
+          dio,
+          apiUrl: 'https://api.venice.ai/api/v1',
+          apiKey: 'test-key',
+          modelId: 'e2ee-qwen-2-5-7b-p',
+          requestId: 'req_phala_2',
+          expectedSigningAddress: enclaveAddr,
+          expectedRequestHash: clientReqHash,
+          expectedContentHash: clientRespHash,
+          allowSameRequestReverify: true,
+        );
+        expect(replayed.verified, isFalse);
+        expect(replayed.status, VeniceSignatureStatus.failed);
+        expect(replayed.error, contains('replay'));
 
         // 2. NEAR AI proxy response: <upstream_model>:<reqHash>:<respHash>
         final nearText = 'z-ai/glm-5.3-flash:$proxyReqHash:$proxyRespHash';

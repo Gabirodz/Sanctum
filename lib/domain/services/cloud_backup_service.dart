@@ -882,7 +882,10 @@ class CloudBackupService {
     required String storageRoot,
     required String relativePath,
   }) {
-    final normalizedSlashes = relativePath.replaceAll('\\', '/').trim();
+    if (relativePath != relativePath.trim()) {
+      return false;
+    }
+    final normalizedSlashes = relativePath.replaceAll('\\', '/');
     if (normalizedSlashes.isEmpty ||
         normalizedSlashes.startsWith('/') ||
         RegExp(r'^[a-zA-Z]:/').hasMatch(normalizedSlashes) ||
@@ -1820,12 +1823,14 @@ class CloudBackupService {
           await destination.parent.create(recursive: true);
           await destination.writeAsString(sanitizedText, flush: true);
         } else {
-          final isEncryptedImageTarget = (storageRoot == 'chatImages' ||
+          final isEncryptedImageTarget = ((storageRoot == 'documents' &&
+                      normalizedRelSlashes.startsWith('chat_images/')) ||
                   (storageRoot == 'nativeData' &&
                       (normalizedRelSlashes.startsWith('avatars/') ||
                           normalizedRelSlashes.startsWith('backgrounds/') ||
                           normalizedRelSlashes.startsWith('sprites/') ||
                           normalizedRelSlashes.startsWith('moments/') ||
+                          normalizedRelSlashes.startsWith('worlds/') ||
                           normalizedRelSlashes.startsWith('attachments/')))) &&
               VaultMediaCipher.isImageMediaPath(destination.path);
           if (isEncryptedImageTarget) {

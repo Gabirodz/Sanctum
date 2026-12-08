@@ -1330,6 +1330,14 @@ void main() {
         mode: ImportMode.merge,
       );
       expect(await service.readBackupSequence(), 7);
+
+      // An absurd sequence (overflow attempt) is ignored, so rollback
+      // detection keeps working.
+      await service.importData(
+        data: <String, dynamic>{'backupSequence': 9223372036854775807},
+        mode: ImportMode.merge,
+      );
+      expect(await service.readBackupSequence(), 7);
     });
   });
 }

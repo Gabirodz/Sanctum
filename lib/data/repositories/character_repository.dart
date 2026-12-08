@@ -165,7 +165,27 @@ class CharacterRepository {
       await avatarDir.create(recursive: true);
     }
 
-    final avatarPath = p.join(avatarDir.path, '$characterId.png');
+    final trimmedId = characterId.trim();
+    if (trimmedId.isEmpty ||
+        trimmedId == '.' ||
+        trimmedId == '..' ||
+        trimmedId.contains('..') ||
+        trimmedId.contains('/') ||
+        trimmedId.contains('\\')) {
+      throw ArgumentError.value(
+        characterId,
+        'characterId',
+        'Invalid character identifier for avatar storage.',
+      );
+    }
+    final avatarPath = p.normalize(p.join(avatarDir.path, '$trimmedId.png'));
+    if (!p.isWithin(p.normalize(avatarDir.path), avatarPath)) {
+      throw ArgumentError.value(
+        characterId,
+        'characterId',
+        'Avatar path escapes avatars directory.',
+      );
+    }
     await VaultMediaCipher.instance.writeFile(File(avatarPath), imageData);
 
     // Update character with avatar path

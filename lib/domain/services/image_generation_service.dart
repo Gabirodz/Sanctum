@@ -1,8 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:dio/dio.dart';
 import 'package:native_tavern/core/security/bounded_zip.dart';
+import 'package:native_tavern/core/security/endpoint_security_policy.dart';
 import 'package:native_tavern/domain/services/ai_data_sharing_consent_service.dart';
 import 'package:native_tavern/domain/services/external_call_audit_service.dart';
 
@@ -553,6 +557,8 @@ class ImageAspectRatio {
 class ImageGenerationService {
   ImageGenSettings _settings = const ImageGenSettings();
   final Dio _dio;
+  final ExternalCallAuditRepository _auditRepository;
+  final AiDataSharingConsentRepository _consentRepository;
 
   ImageGenerationService({
     Dio? dio,
@@ -560,7 +566,9 @@ class ImageGenerationService {
         const NoopExternalCallAuditRepository(),
     AiDataSharingConsentRepository consentRepository =
         const AllowAllAiDataSharingConsentRepository(),
-  }) : _dio = dio ?? Dio(BaseOptions(followRedirects: false)) {
+  })  : _dio = dio ?? Dio(BaseOptions(followRedirects: false)),
+        _auditRepository = auditRepository,
+        _consentRepository = consentRepository {
     _dio.interceptors.add(ExternalCallAuditInterceptor(
       repository: auditRepository,
       capabilityId: 'imageGeneration',
@@ -683,7 +691,10 @@ class ImageGenerationService {
     debugPrint('Gemini: Fetching models from $endpoint/models');
 
     final response = await _dio.get<Map<String, dynamic>>(
-      '$endpoint/models?key=$apiKey',
+      '$endpoint/models',
+      options: Options(headers: {
+        'x-goog-api-key': apiKey,
+      }),
     );
 
     debugPrint('Gemini: Response status ${response.statusCode}');
@@ -1229,10 +1240,11 @@ class ImageGenerationService {
 
     final endpoint = _settings.effectiveEndpoint;
     final response = await _dio.post<Map<String, dynamic>>(
-      '$endpoint/models/$model:generateContent?key=$apiKey',
+      '$endpoint/models/$model:generateContent',
       cancelToken: cancelToken,
       options: Options(headers: {
         'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
       }),
       data: requestBody,
     );
@@ -1631,6 +1643,8 @@ class ImageGenerationService {
     return urls;
   }
 
+  static const int _maxDownloadedImageBytes = 32 * 1024 * 1024;
+
   /// Download image from URL
   Future<Uint8List?> downloadImage(
     String url, {
@@ -1643,14 +1657,110 @@ class ImageGenerationService {
         return base64Decode(base64Data);
       }
 
-      final response = await _dio.get<List<int>>(
+      final uri = Uri.tryParse(url);
+      if (uri == null ||
+          !uri.hasScheme ||
+          uri.host.isEmpty ||
+          uri.userInfo.isNotEmpty) {
+        return null;
+      }
+
+      // URLs come from the provider response or from LLM output, so they are
+      // untrusted. Only the configured image endpoint's own origin may be
+      // fetched through the regular client (it can be a LAN/local server the
+      // user configured); everything else must be public https with no
+      // redirects, consent & audit enforcement, cancellation, and a byte cap
+      // (SSRF protection).
+      final endpoint = Uri.tryParse(_settings.effectiveEndpoint);
+      final sameOrigin = endpoint != null &&
+          endpoint.host.isNotEmpty &&
+          endpoint.scheme.toLowerCase() == uri.scheme.toLowerCase() &&
+          endpoint.host.toLowerCase() == uri.host.toLowerCase() &&
+          endpoint.port == uri.port;
+
+      if (!sameOrigin) {
+        if (!_consentRepository.current.allowsRemoteAi) {
+          return null;
+        }
+        if (cancelToken?.isCancelled == true) {
+          return null;
+        }
+        final stopwatch = Stopwatch()..start();
+        final client = HttpClient()
+          ..connectionTimeout = const Duration(seconds: 20)
+          ..idleTimeout = const Duration(seconds: 10);
+        if (cancelToken != null) {
+          unawaited(
+            cancelToken.whenCancel.then((_) {
+              try {
+                client.close(force: true);
+              } catch (_) {}
+            }),
+          );
+        }
+        try {
+          final result = await EndpointSecurityPolicy.fetchPublicHttpsBytes(
+            uri,
+            maxBytes: _maxDownloadedImageBytes,
+            httpClient: client,
+          );
+          final succeeded = result.statusCode == 200;
+          unawaited(
+            _auditRepository
+                .record(
+                  ExternalCallAuditRecord.forRequest(
+                    requestUri: uri,
+                    capabilityId: 'imageGeneration',
+                    dataTypes: const <ExternalDataType>{ExternalDataType.image},
+                    outcome: succeeded
+                        ? ExternalCallOutcome.succeeded
+                        : ExternalCallOutcome.failed,
+                    costAttribution: ExternalCostAttribution.userServiceAccount,
+                    statusCode: result.statusCode,
+                    durationMilliseconds: stopwatch.elapsedMilliseconds,
+                  ),
+                )
+                .catchError((_) {}),
+          );
+          return succeeded ? result.bytes : null;
+        } catch (_) {
+          unawaited(
+            _auditRepository
+                .record(
+                  ExternalCallAuditRecord.forRequest(
+                    requestUri: uri,
+                    capabilityId: 'imageGeneration',
+                    dataTypes: const <ExternalDataType>{ExternalDataType.image},
+                    outcome: cancelToken?.isCancelled == true
+                        ? ExternalCallOutcome.cancelled
+                        : ExternalCallOutcome.failed,
+                    costAttribution: ExternalCostAttribution.userServiceAccount,
+                    durationMilliseconds: stopwatch.elapsedMilliseconds,
+                  ),
+                )
+                .catchError((_) {}),
+          );
+          rethrow;
+        } finally {
+          client.close(force: true);
+        }
+      }
+
+      final response = await _dio.get<ResponseBody>(
         url,
         cancelToken: cancelToken,
-        options: Options(responseType: ResponseType.bytes),
+        options: Options(responseType: ResponseType.stream),
       );
-      if (response.statusCode == 200) {
-        return Uint8List.fromList(response.data as List<int>);
+      final body = response.data;
+      if (response.statusCode != 200 || body == null) return null;
+      final builder = BytesBuilder(copy: false);
+      await for (final chunk in body.stream) {
+        if (builder.length + chunk.length > _maxDownloadedImageBytes) {
+          throw const FormatException('Downloaded image exceeds size limit');
+        }
+        builder.add(chunk);
       }
+      return builder.takeBytes();
     } catch (_) {
       debugPrint('Failed to download image');
     }

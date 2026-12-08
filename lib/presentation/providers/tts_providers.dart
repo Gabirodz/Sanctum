@@ -2,12 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:native_tavern/core/security/vault_secret_settings_store.dart';
+import 'package:native_tavern/core/security/venice_egress_guard.dart';
 import 'package:native_tavern/core/services/initialization_service.dart';
 import 'package:native_tavern/data/database/database.dart';
 import 'package:native_tavern/domain/services/tts_service.dart';
 import 'package:native_tavern/presentation/providers/ai_data_sharing_consent_providers.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:native_tavern/presentation/providers/external_call_audit_providers.dart';
+import 'package:native_tavern/presentation/providers/settings_providers.dart';
 
 /// Provider for TTS service
 final ttsServiceProvider = Provider<TTSService>((ref) {
@@ -154,25 +156,39 @@ final characterVoiceSettingsProvider = StateNotifierProvider.family<
     CharacterVoiceSettings?,
     String>((ref, characterId) {
   final service = ref.watch(ttsServiceProvider);
-  return CharacterVoiceSettingsNotifier(service, characterId);
+  AppDatabase? db;
+  try {
+    db = ref.watch(databaseProvider);
+  } on UnimplementedError {
+    db = null;
+  }
+  return CharacterVoiceSettingsNotifier(service, characterId, db: db);
 });
 
-/// Notifier for character voice settings
+/// Notifier for character voice settings (stored in SQLCipher vault, UC2-3)
 class CharacterVoiceSettingsNotifier
     extends StateNotifier<CharacterVoiceSettings?> {
   final TTSService _service;
   final String characterId;
+  final AppDatabase? _db;
   late final Future<void> initialized;
 
-  CharacterVoiceSettingsNotifier(this._service, this.characterId)
-      : super(null) {
+  CharacterVoiceSettingsNotifier(
+    this._service,
+    this.characterId, {
+    AppDatabase? db,
+  })  : _db = db,
+        super(null) {
     initialized = _loadSettings();
   }
 
   Future<void> _loadSettings() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final jsonStr = prefs.getString('character_voice_$characterId');
+      final jsonStr = await VaultSecretSettingsStore.readVaultString(
+        storageKey: 'character_voice_$characterId',
+        db: _db,
+      );
+      if (!mounted) return;
       if (jsonStr != null) {
         final json = jsonDecode(jsonStr) as Map<String, dynamic>;
         state = CharacterVoiceSettings.fromJson(json);
@@ -188,9 +204,12 @@ class CharacterVoiceSettingsNotifier
   Future<void> _saveSettings() async {
     if (state == null) return;
     try {
-      final prefs = await SharedPreferences.getInstance();
       final jsonStr = jsonEncode(state!.toJson());
-      await prefs.setString('character_voice_$characterId', jsonStr);
+      await VaultSecretSettingsStore.writeVaultString(
+        storageKey: 'character_voice_$characterId',
+        value: jsonStr,
+        db: _db,
+      );
       _service.setCharacterVoice(state!);
     } catch (e) {
       // Ignore save errors
@@ -281,11 +300,28 @@ final availableVoicesProvider = FutureProvider<List<TTSVoice>>((ref) async {
   return service.availableVoices;
 });
 
+/// Most recent notice recorded when automatic remote TTS playback was skipped
+/// because Venice E2EE is active (UC1-2).
+final ttsAutoPlayVeniceEgressNoticeProvider =
+    StateProvider<String?>((ref) => null);
+
+/// Returns `true` when [settings] sends speech synthesis text to a non-local
+/// remote server (everything except on-device system TTS and loopback servers).
+bool isRemoteTtsSettings(TTSSettings settings) {
+  if (settings.provider == TTSProvider.system) return false;
+  if (settings.provider == TTSProvider.openaiCompatible &&
+      isLoopbackEndpointUrl(settings.apiEndpoint)) {
+    return false;
+  }
+  return true;
+}
+
 typedef TTSSpeakAction = Future<void> Function(
   String text, {
   String? characterId,
   String? ownerId,
   String? sourceId,
+  bool allowVenicePlaintextEgress,
 });
 
 /// TTS action provider for speaking text.
@@ -298,8 +334,23 @@ final ttsSpeakProvider = Provider<TTSSpeakAction>((ref) {
     String? characterId,
     String? ownerId,
     String? sourceId,
+    bool allowVenicePlaintextEgress = false,
   }) async {
     if (!settings.enabled) return;
+
+    if (isRemoteTtsSettings(settings)) {
+      final llmConfig = ref.read(llmConfigProvider);
+      if (shouldBlockAutomaticPlaintextEgress(
+        llmConfig: llmConfig,
+        userExplicitlyAllowedEgress: allowVenicePlaintextEgress,
+      )) {
+        ref.read(ttsAutoPlayVeniceEgressNoticeProvider.notifier).state =
+            'Remote TTS (${settings.provider.displayName}) was skipped because '
+            'Venice E2EE is active and would send decrypted chat text in '
+            'plaintext outside the Venice TEE.';
+        return;
+      }
+    }
 
     if (characterId != null) {
       await ref

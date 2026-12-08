@@ -124,6 +124,19 @@ class VeniceSecurityBadge extends ConsumerWidget {
       );
     }
 
+    // The enclave signed hashes that Venice's proxy reports but that cannot be
+    // recomputed locally, so the signature does not bind this reply's content.
+    if (_isContentUnboundSignature(state)) {
+      return const _BadgePresentation(
+        label: 'Signed (Unbound)',
+        tooltip:
+            'Enclave signature verified, but it covers provider-reported hashes '
+            'that cannot be matched to this reply locally — tap for details',
+        color: Color(0xFFF59E0B),
+        icon: Icons.warning_amber_rounded,
+      );
+    }
+
     if (state.status == VeniceSecurityStatus.e2eeUnverifiedResponse ||
         state.signatureStatus == VeniceSignatureStatus.unverified ||
         (state.signatureStatus == VeniceSignatureStatus.error &&
@@ -388,6 +401,16 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
       VeniceTofuPinStatus.none => _ChecklistItemStatus.pending,
     };
 
+    // 4d. Intel PCS PCK & Root CA CRL revocation check (H1 / R2 / S6).
+    final _ChecklistItemStatus check4dCrlStatus;
+    if (att == null || att.intelCrlChecked == null) {
+      check4dCrlStatus = _ChecklistItemStatus.pending;
+    } else if (att.intelCrlChecked == true) {
+      check4dCrlStatus = _ChecklistItemStatus.pass;
+    } else {
+      check4dCrlStatus = _ChecklistItemStatus.fail;
+    }
+
     // 5. Enclave debug mode disabled.
     final check5DebugStatus = quote == null
         ? _ChecklistItemStatus.pending
@@ -423,7 +446,9 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
 
     // 8. Last response EIP-191 ECDSA signature verification.
     final check8SigStatus = switch (securityState.signatureStatus) {
-      VeniceSignatureStatus.verified => _ChecklistItemStatus.pass,
+      VeniceSignatureStatus.verified => sig != null && !sig.hashesVerifiedLocally
+          ? _ChecklistItemStatus.warn
+          : _ChecklistItemStatus.pass,
       VeniceSignatureStatus.failed => _ChecklistItemStatus.fail,
       VeniceSignatureStatus.error ||
       VeniceSignatureStatus.unverified =>
@@ -431,7 +456,9 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
       VeniceSignatureStatus.none => sig == null
           ? _ChecklistItemStatus.pending
           : (sig.verified
-              ? _ChecklistItemStatus.pass
+              ? (sig.hashesVerifiedLocally
+                  ? _ChecklistItemStatus.pass
+                  : _ChecklistItemStatus.warn)
               : _ChecklistItemStatus.fail),
     };
 
@@ -531,6 +558,21 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
                           : 'Model reasoning tokens were decrypted via AES-256-GCM, '
                               'but Venice\'s /tee/signature verified the answer content '
                               'only and did not cryptographically cover the reasoning tokens.',
+                    ),
+                  ],
+                  if (!securityState.hasUnverifiedReasoning &&
+                      sig != null &&
+                      sig.verified &&
+                      !sig.hashesVerifiedLocally) ...[
+                    const SizedBox(height: 12),
+                    const _WarningBannerCard(
+                      key: Key('venice-unbound-content-warning'),
+                      title: 'Reply Content Not Bound by Signature',
+                      message:
+                          'The reply was decrypted via AES-256-GCM and the attested '
+                          'enclave signed this request, but Venice\'s /tee/signature '
+                          'uses proxy-reported hashes that cannot be recomputed '
+                          'from the reply you received.',
                     ),
                   ],
                   if (securityState.hasPlaintextAssistantHistory) ...[
@@ -707,6 +749,23 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
                         ),
                         const Divider(height: 1),
                         _ChecklistRow(
+                          status: check4dCrlStatus,
+                          title: 'Intel PCK & Root CA revocation (CRL)',
+                          subtitle: switch (check4dCrlStatus) {
+                            _ChecklistItemStatus.pending =>
+                              'Pending Intel PCS CRL check',
+                            _ChecklistItemStatus.pass =>
+                              'PCK (${att?.intelCrlCaType ?? 'intel'}) & Intel Root CA CRLs verified locally'
+                                  '${att?.intelCrlFromCache == true ? ' (cached)' : ''}'
+                                  '${att?.intelCrlNextUpdate != null ? '; valid until ${att!.intelCrlNextUpdate!.toUtc().toIso8601String()}' : ''}',
+                            _ChecklistItemStatus.fail =>
+                              'Certificate revoked or Intel PCS CRL check failed (fail-closed)',
+                            _ChecklistItemStatus.warn =>
+                              'Intel PCS CRL check incomplete',
+                          },
+                        ),
+                        const Divider(height: 1),
+                        _ChecklistRow(
                           status: check5DebugStatus,
                           title:
                               'Enclave debug mode disabled (tdAttributes & 0x01 == 0)',
@@ -830,6 +889,13 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
                                 'ISVSVN=${quote?.qeIsvSvn ?? 'n/a'} '
                                 '(latest Intel TD_QE: ${VeniceTeeService.intelTdxQeLatestIsvSvn})',
                           ),
+                        if (att?.intelCrlNextUpdate != null)
+                          _EvidenceRow(
+                            label: 'Intel CRL Valid Until',
+                            value:
+                                '${att!.intelCrlNextUpdate!.toUtc().toIso8601String()}'
+                                '${att.intelCrlCaType != null ? ' (${att.intelCrlCaType})' : ''}',
+                          ),
                         _EvidenceRow(
                           label: 'TOFU Pin Status',
                           value: tofuStatus.name,
@@ -945,7 +1011,9 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
                           'unless vendor MRTD/RTMR allowlist pins are configured, '
                           'local TDX verification proves genuine Intel TDX hardware and '
                           'Intel TD_QE identity — NOT Venice\'s published reference code — '
-                          'and online Intel TCB/CRL collateral is not fetched. '
+                          'and Intel PCK & Root CA CRL revocation lists are verified locally '
+                          'and cached in the vault until nextUpdate (online Intel TCB-info '
+                          'collateral is not fetched). '
                           'NVIDIA GPU NRAS is an optional manual '
                           'check using an unpinned HTTPS JWKS and is not cryptographically '
                           'bound to the Intel TDX quote or E2EE signing key.',
@@ -1066,6 +1134,19 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
       );
     }
 
+    if (_isContentUnboundSignature(state)) {
+      return const _BannerInfo(
+        title: 'Signed, Content Not Bound',
+        subtitle:
+            'The attested enclave signed this request, but the signed hashes are '
+            'reported by Venice\'s proxy and cannot be recomputed from the reply '
+            'you received. The reply is encrypted, but its content is not proven '
+            'to be what the enclave produced.',
+        color: Color(0xFFF59E0B),
+        icon: Icons.warning_amber_rounded,
+      );
+    }
+
     if (state.status == VeniceSecurityStatus.e2eeUnverifiedResponse ||
         state.signatureStatus == VeniceSignatureStatus.unverified ||
         (state.lastRequestId != null &&
@@ -1099,7 +1180,7 @@ class VeniceSecurityInspectorSheet extends ConsumerWidget {
           final tofuNote = tofuStatus == VeniceTofuPinStatus.firstUsePinned ||
                   tofuStatus == VeniceTofuPinStatus.matched
               ? 'Genuine Intel TDX hardware verified locally and enclave code fingerprint remembered via TOFU. '
-                  'Vendor MRTD/RTMR allowlist pins and online Intel TCB/CRL collateral are not configured.'
+                  'Vendor MRTD/RTMR allowlist pins and online Intel TCB-info collateral are not configured.'
               : VeniceTeeService.verifiedChainAttestationScopeNote;
           return _BannerInfo(
             title: 'Hardware TDX Attested (Code Unpinned)',
@@ -1621,4 +1702,20 @@ class _EvidenceRow extends StatelessWidget {
           : null,
     );
   }
+}
+
+/// True when the last response signature was verified only against
+/// provider-reported hashes (Venice proxy path), not the local reply content.
+/// Only applies while the connection itself is in an active/verified E2EE
+/// state so a later attestation or verification failure is never masked.
+bool _isContentUnboundSignature(VeniceConnectionSecurityState state) {
+  if (state.status != VeniceSecurityStatus.e2eeVerified &&
+      state.status != VeniceSecurityStatus.e2eeActive) {
+    return false;
+  }
+  final sig = state.lastSignatureVerification;
+  return state.signatureStatus == VeniceSignatureStatus.verified &&
+      sig != null &&
+      sig.verified &&
+      !sig.hashesVerifiedLocally;
 }

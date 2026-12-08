@@ -1,4 +1,5 @@
 import 'package:dio/dio.dart';
+import 'package:native_tavern/core/security/endpoint_security_policy.dart';
 import 'package:native_tavern/data/models/vector_storage.dart';
 import 'package:native_tavern/domain/services/ai_data_sharing_consent_service.dart';
 import 'package:native_tavern/domain/services/external_call_audit_service.dart';
@@ -63,6 +64,13 @@ class EmbeddingService {
               'Use Ollama or a cloud provider.');
       }
     } on DioException catch (error) {
+      final inner = error.error;
+      if (inner is CleartextHttpBlockedException) {
+        throw inner;
+      }
+      if (inner is AiDataSharingConsentRequiredException) {
+        throw inner;
+      }
       final status = error.response?.statusCode;
       final endpoint = effectiveEndpoint(settings);
       throw Exception(
@@ -144,7 +152,7 @@ class EmbeddingService {
       final embedding = (map['embedding'] as List<dynamic>)
           .map((e) => (e as num).toDouble())
           .toList();
-      if (index < results.length) results[index] = embedding;
+      if (index >= 0 && index < results.length) results[index] = embedding;
     }
     if (results.any((embedding) => embedding.isEmpty)) {
       throw const FormatException(
@@ -182,9 +190,11 @@ class EmbeddingService {
   ) async {
     final model = _model(settings);
     final response = await _dio.post<Map<String, dynamic>>(
-      '${effectiveEndpoint(settings)}/models/$model:batchEmbedContents'
-      '?key=${settings.embeddingApiKey ?? ''}',
-      options: Options(headers: {'Content-Type': 'application/json'}),
+      '${effectiveEndpoint(settings)}/models/$model:batchEmbedContents',
+      options: Options(headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': settings.embeddingApiKey ?? '',
+      }),
       data: {
         'requests': texts
             .map((t) => {

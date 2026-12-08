@@ -294,7 +294,24 @@ class TTSSettingsScreen extends ConsumerWidget {
                         if (isSpeaking) {
                           await ref.read(ttsStopProvider)();
                         } else {
-                          await ref.read(ttsSpeakProvider)(l10n.ttsTestPhrase);
+                          var allowEgress = false;
+                          if (isRemoteTtsSettings(settings) &&
+                              isVeniceE2eeActive(llmConfig)) {
+                            allowEgress = await confirmVenicePlaintextEgress(
+                              context,
+                              featureName:
+                                  'Remote TTS (${settings.provider.displayName})',
+                              destinationLabel:
+                                  settings.apiEndpoint?.isNotEmpty == true
+                                      ? settings.apiEndpoint
+                                      : settings.provider.displayName,
+                            );
+                            if (!allowEgress) return;
+                          }
+                          await ref.read(ttsSpeakProvider)(
+                            l10n.ttsTestPhrase,
+                            allowVenicePlaintextEgress: allowEgress,
+                          );
                         }
                       }
                     : null,
@@ -508,7 +525,23 @@ class TTSMessageButton extends ConsumerWidget {
         if (isSpeaking) {
           await ref.read(ttsStopProvider)();
         } else {
-          await ref.read(ttsSpeakProvider)(text, characterId: characterId);
+          var allowEgress = false;
+          if (isRemoteTtsSettings(settings) &&
+              isVeniceE2eeActive(ref.read(llmConfigProvider))) {
+            allowEgress = await confirmVenicePlaintextEgress(
+              context,
+              featureName: 'Remote TTS (${settings.provider.displayName})',
+              destinationLabel: settings.apiEndpoint?.isNotEmpty == true
+                  ? settings.apiEndpoint
+                  : settings.provider.displayName,
+            );
+            if (!allowEgress) return;
+          }
+          await ref.read(ttsSpeakProvider)(
+            text,
+            characterId: characterId,
+            allowVenicePlaintextEgress: allowEgress,
+          );
         }
       },
     );

@@ -1,4 +1,8 @@
+import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/vault_secret_settings_store.dart';
+import 'package:native_tavern/core/services/initialization_service.dart';
+import 'package:native_tavern/data/database/database.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../data/models/chat_background.dart';
 import '../../data/repositories/character_repository.dart';
@@ -7,22 +11,38 @@ import 'settings_providers.dart';
 const String _globalBackgroundKey = 'global_chat_background';
 const String _characterBackgroundPrefix = 'character_background_';
 
+AppDatabase? _tryWatchBgDb(Ref ref) {
+  try {
+    return ref.watch(databaseProvider);
+  } on UnimplementedError {
+    return null;
+  }
+}
+
 /// Provider for global chat background
 final globalBackgroundProvider = StateNotifierProvider<GlobalBackgroundNotifier, ChatBackground>((ref) {
   final prefs = ref.watch(sharedPreferencesProvider);
-  return GlobalBackgroundNotifier(prefs);
+  return GlobalBackgroundNotifier(prefs, db: _tryWatchBgDb(ref));
 });
 
-/// Notifier for global background
+/// Notifier for global background (stored in SQLCipher vault, UC2-3)
 class GlobalBackgroundNotifier extends StateNotifier<ChatBackground> {
   final SharedPreferences _prefs;
+  final AppDatabase? _db;
 
-  GlobalBackgroundNotifier(this._prefs) : super(ChatBackground.none) {
-    _loadBackground();
+  GlobalBackgroundNotifier(this._prefs, {AppDatabase? db})
+      : _db = db,
+        super(ChatBackground.none) {
+    unawaited(_loadBackground());
   }
 
-  void _loadBackground() {
-    final jsonString = _prefs.getString(_globalBackgroundKey);
+  Future<void> _loadBackground() async {
+    final jsonString = await VaultSecretSettingsStore.readVaultString(
+      storageKey: _globalBackgroundKey,
+      db: _db,
+      prefs: _prefs,
+    );
+    if (!mounted) return;
     if (jsonString != null) {
       try {
         state = ChatBackground.fromJsonString(jsonString);
@@ -34,9 +54,18 @@ class GlobalBackgroundNotifier extends StateNotifier<ChatBackground> {
 
   Future<void> _saveBackground() async {
     if (state.type == BackgroundType.none) {
-      await _prefs.remove(_globalBackgroundKey);
+      await VaultSecretSettingsStore.remove(
+        storageKey: _globalBackgroundKey,
+        db: _db,
+        prefs: _prefs,
+      );
     } else {
-      await _prefs.setString(_globalBackgroundKey, state.toJsonString());
+      await VaultSecretSettingsStore.writeVaultString(
+        storageKey: _globalBackgroundKey,
+        value: state.toJsonString(),
+        db: _db,
+        prefs: _prefs,
+      );
     }
   }
 
@@ -69,22 +98,30 @@ class GlobalBackgroundNotifier extends StateNotifier<ChatBackground> {
 /// Provider for per-character backgrounds
 final characterBackgroundProvider = StateNotifierProvider.family<CharacterBackgroundNotifier, ChatBackground?, String>((ref, characterId) {
   final prefs = ref.watch(sharedPreferencesProvider);
-  return CharacterBackgroundNotifier(prefs, characterId);
+  return CharacterBackgroundNotifier(prefs, characterId, db: _tryWatchBgDb(ref));
 });
 
-/// Notifier for character-specific background
+/// Notifier for character-specific background (stored in SQLCipher vault, UC2-3)
 class CharacterBackgroundNotifier extends StateNotifier<ChatBackground?> {
   final SharedPreferences _prefs;
+  final AppDatabase? _db;
   final String _characterId;
 
-  CharacterBackgroundNotifier(this._prefs, this._characterId) : super(null) {
-    _loadBackground();
+  CharacterBackgroundNotifier(this._prefs, this._characterId, {AppDatabase? db})
+      : _db = db,
+        super(null) {
+    unawaited(_loadBackground());
   }
 
   String get _key => '$_characterBackgroundPrefix$_characterId';
 
-  void _loadBackground() {
-    final jsonString = _prefs.getString(_key);
+  Future<void> _loadBackground() async {
+    final jsonString = await VaultSecretSettingsStore.readVaultString(
+      storageKey: _key,
+      db: _db,
+      prefs: _prefs,
+    );
+    if (!mounted) return;
     if (jsonString != null) {
       try {
         state = ChatBackground.fromJsonString(jsonString);
@@ -96,9 +133,18 @@ class CharacterBackgroundNotifier extends StateNotifier<ChatBackground?> {
 
   Future<void> _saveBackground() async {
     if (state == null || state!.type == BackgroundType.none) {
-      await _prefs.remove(_key);
+      await VaultSecretSettingsStore.remove(
+        storageKey: _key,
+        db: _db,
+        prefs: _prefs,
+      );
     } else {
-      await _prefs.setString(_key, state!.toJsonString());
+      await VaultSecretSettingsStore.writeVaultString(
+        storageKey: _key,
+        value: state!.toJsonString(),
+        db: _db,
+        prefs: _prefs,
+      );
     }
   }
 

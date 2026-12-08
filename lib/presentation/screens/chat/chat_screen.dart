@@ -39,7 +39,10 @@ import 'package:native_tavern/presentation/providers/quick_reply_providers.dart'
 import 'package:native_tavern/presentation/providers/rpg_chat_providers.dart';
 import 'package:native_tavern/presentation/providers/settings_providers.dart';
 import 'package:native_tavern/presentation/providers/story_providers.dart';
+import 'package:native_tavern/core/security/bounded_zip.dart';
+import 'package:native_tavern/core/security/venice_egress_guard.dart';
 import 'package:native_tavern/presentation/providers/tts_providers.dart';
+import 'package:native_tavern/presentation/providers/vector_storage_providers.dart';
 import 'package:native_tavern/presentation/providers/world_info_providers.dart';
 import 'package:native_tavern/presentation/router/app_router.dart';
 import 'package:native_tavern/presentation/theme/app_theme.dart';
@@ -523,12 +526,23 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final selection = await FilePicker.platform.pickFiles(
       type: FileType.custom,
       allowedExtensions: RpgScenarioPackageService.supportedExtensions,
-      withData: true,
+      withData: false,
     );
     if (selection == null || selection.files.isEmpty) return;
     final file = selection.files.single;
-    final bytes = file.bytes ??
-        (file.path == null ? null : await File(file.path!).readAsBytes());
+    final maxScenarioBytes = const RpgScenarioPackageLimits().maxBytes;
+    if (file.size > maxScenarioBytes) {
+      throw StateError(
+        'RPG scenario file exceeds the maximum allowed size ($maxScenarioBytes bytes).',
+      );
+    }
+    final bytes = file.path != null
+        ? await BoundedZipReader.readFileWithCap(
+            File(file.path!),
+            maxBytes: maxScenarioBytes,
+            label: 'RPG scenario',
+          )
+        : file.bytes;
     if (bytes == null) {
       throw StateError(
         AppLocalizations.of(context).rpgSelectedScenarioUnreadable,
@@ -674,10 +688,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
 
       case 'delete':
         if (chatState.messages.isNotEmpty) {
-          final count = int.tryParse(argument ?? '1') ?? 1;
-          for (var i = 0; i < count && chatState.messages.isNotEmpty; i++) {
-            final lastMessage = ref.read(activeChatProvider).messages.last;
-            await chatNotifier.deleteMessage(lastMessage.id);
+          final count = (int.tryParse(argument ?? '1') ?? 1).clamp(1, 500);
+          for (var i = 0; i < count; i++) {
+            final currentMessages = ref.read(activeChatProvider).messages;
+            if (currentMessages.isEmpty) break;
+            await chatNotifier.deleteMessage(currentMessages.last.id);
           }
         }
         break;
@@ -1012,10 +1027,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
 
   void _handleChatTTSChange(ActiveChatState? previous, ActiveChatState next) {
     if (!mounted) return;
+    final ttsSettings = ref.read(ttsSettingsProvider);
     final action = _ttsAutoPlayController.evaluate(
       previous: previous,
       next: next,
-      settings: ref.read(ttsSettingsProvider),
+      settings: ttsSettings,
     );
     switch (action.kind) {
       case ChatTTSActionKind.none:
@@ -1023,6 +1039,26 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       case ChatTTSActionKind.stop:
         unawaited(ref.read(ttsStopProvider)(ownerId: widget.chatId));
       case ChatTTSActionKind.speak:
+        // UC1-2: Never silently stream decrypted Venice E2EE replies to a
+        // remote TTS API via autoPlay.
+        if (isRemoteTtsSettings(ttsSettings) &&
+            shouldBlockAutomaticPlaintextEgress(
+              llmConfig: ref.read(llmConfigProvider),
+              userExplicitlyAllowedEgress: false,
+            )) {
+          final alreadyNotified =
+              ref.read(ttsAutoPlayVeniceEgressNoticeProvider) != null;
+          final note =
+              'Auto-play TTS (${ttsSettings.provider.displayName}) was paused '
+              'to prevent sending decrypted Venice E2EE replies in plaintext.';
+          ref.read(ttsAutoPlayVeniceEgressNoticeProvider.notifier).state = note;
+          if (!alreadyNotified && mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text(note)),
+            );
+          }
+          return;
+        }
         unawaited(
           ref.read(ttsSpeakProvider)(
             action.text!,
@@ -1040,6 +1076,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final chatState = ref.watch(activeChatProvider);
     final llmConfig = ref.watch(llmConfigProvider);
     final isConfigured = _isApiConfigured(llmConfig);
+
+    // Notify once if automatic RAG retrieval was skipped to protect Venice E2EE.
+    ref.listen<String?>(ragVeniceEgressNoticeProvider, (previous, next) {
+      if (next != null && next != previous && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(next)),
+        );
+      }
+    });
 
     // Scroll to bottom when new messages arrive or when chat finishes loading
     ref.listen(activeChatProvider, (previous, next) {
@@ -1906,8 +1951,24 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
               ListTile(
                 leading: const Icon(Icons.volume_up_outlined),
                 title: Text(l10n.readAloud),
-                onTap: () {
+                onTap: () async {
                   Navigator.pop(context);
+                  final ttsSettings = ref.read(ttsSettingsProvider);
+                  var allowEgress = false;
+                  if (isRemoteTtsSettings(ttsSettings) &&
+                      isVeniceE2eeActive(config)) {
+                    if (!mounted) return;
+                    allowEgress = await confirmVenicePlaintextEgress(
+                      this.context,
+                      featureName:
+                          'Remote TTS (${ttsSettings.provider.displayName})',
+                      destinationLabel: ttsSettings.apiEndpoint?.isNotEmpty ==
+                              true
+                          ? ttsSettings.apiEndpoint
+                          : ttsSettings.provider.displayName,
+                    );
+                    if (!allowEgress || !mounted) return;
+                  }
                   unawaited(
                     ref.read(ttsSpeakProvider)(
                       message.content,
@@ -1915,6 +1976,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                           message.characterId ?? chatState.character?.id,
                       ownerId: widget.chatId,
                       sourceId: message.id,
+                      allowVenicePlaintextEgress: allowEgress,
                     ),
                   );
                 },
@@ -2924,9 +2986,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       final newFileName = '${uuid.v4()}$extension';
       final newPath = p.join(attachmentsDir.path, newFileName);
 
-      // Copy file
+      // Copy file encrypted at rest with the vault media key (H8 / UC2-3).
       final sourceFile = File(filePath);
-      await sourceFile.copy(newPath);
+      await VaultMediaCipher.instance
+          .copyIntoEncrypted(sourceFile, File(newPath));
 
       // Get file info
       final fileInfo = await File(newPath).stat();

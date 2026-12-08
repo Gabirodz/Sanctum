@@ -388,11 +388,12 @@ class FetchedModelsNotifier extends StateNotifier<FetchedModelsState> {
 
   FetchedModelsNotifier(this._service, this._settings)
       : super(const FetchedModelsState()) {
-    // Auto-fetch models on initialization if provider supports it
-    if (_settings.provider.supportsFetchingModels) {
+    // BUG-5: Only auto-fetch remote models when image generation is enabled.
+    if (_settings.enabled && _settings.provider.supportsFetchingModels) {
+      _service.updateSettings(_settings);
       fetchModels();
     } else {
-      // Use default models immediately for providers that don't support fetching
+      // Use default models immediately when disabled or fetching is unsupported.
       state = FetchedModelsState(models: _settings.provider.defaultModels);
     }
   }

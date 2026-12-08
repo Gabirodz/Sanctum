@@ -19,6 +19,7 @@ import 'package:native_tavern/data/models/vector_storage.dart';
 import 'package:native_tavern/data/repositories/character_repository.dart';
 import 'package:native_tavern/data/repositories/chat_repository.dart';
 import 'package:native_tavern/data/repositories/world_info_repository.dart';
+import 'package:native_tavern/domain/services/ai_data_sharing_consent_service.dart';
 import 'package:native_tavern/domain/services/external_call_audit_service.dart';
 import 'package:native_tavern/domain/services/image_generation_service.dart';
 import 'package:native_tavern/domain/services/llm_service.dart';
@@ -636,6 +637,41 @@ void main() {
           find.byKey(const Key('safe-remote-network-image')),
         );
         expect(msgImage.image, isA<SafeNetworkImageProvider>());
+      },
+    );
+
+    test(
+      'F-12: ImageGenerationService.downloadImage rejects userinfo URLs and enforces remote-AI consent off-origin',
+      () async {
+        final auditRepo = MemoryExternalCallAuditRepository();
+        final consentRepo = MemoryAiDataSharingConsentRepository(
+          choice: AiDataSharingChoice.localOnly,
+        );
+        final service = ImageGenerationService(
+          auditRepository: auditRepo,
+          consentRepository: consentRepo,
+        );
+        service.updateSettings(
+          const ImageGenSettings(
+            provider: ImageGenProvider.openai,
+            apiEndpoints: <String, String>{
+              'openai': 'https://api.openai.com/v1',
+            },
+          ),
+        );
+
+        // Userinfo URLs must be rejected before any network call.
+        final withUserInfo = await service.downloadImage(
+          'https://attacker:secret@api.openai.com/v1/image.png',
+        );
+        expect(withUserInfo, isNull);
+
+        // Off-origin URLs must fail closed when remote AI sharing is disabled.
+        final offOriginBlocked = await service.downloadImage(
+          'https://cdn.example.com/generated.png',
+        );
+        expect(offOriginBlocked, isNull);
+        expect(await auditRepo.readRecent(), isEmpty);
       },
     );
   });

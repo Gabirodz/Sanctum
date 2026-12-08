@@ -82,6 +82,19 @@ final class DatabaseBackupV15Adapter {
     };
   }
 
+  static final RegExp _safeStorageIdPattern = RegExp(r'^[A-Za-z0-9._-]+$');
+
+  static bool _isSafeStorageId(String value) {
+    final trimmed = value.trim();
+    if (trimmed.isEmpty || trimmed == '.' || trimmed == '..') return false;
+    if (trimmed.contains('..') ||
+        trimmed.contains('/') ||
+        trimmed.contains('\\')) {
+      return false;
+    }
+    return _safeStorageIdPattern.hasMatch(trimmed);
+  }
+
   Future<void> importData(
     Map<String, dynamic> data, {
     required bool overwriteExisting,
@@ -124,10 +137,13 @@ final class DatabaseBackupV15Adapter {
       }
 
       final documentsToRestore = <String>{};
+      final validDocumentIds = <String>{};
       final documentRows = _rows(data, 'dataBankDocuments')
           .map(DataBankDocumentRow.fromJson)
+          .where((row) => _isSafeStorageId(row.id))
           .toList();
       for (final row in documentRows) {
+        validDocumentIds.add(row.id);
         final existing = await (_database.select(_database.dataBankDocuments)
               ..where((table) => table.id.equals(row.id)))
             .getSingleOrNull();
@@ -151,31 +167,54 @@ final class DatabaseBackupV15Adapter {
         }
       }
 
+      final validVersionIds = <String>{};
       for (final json in _rows(data, 'dataBankDocumentVersions')) {
+        final versionRow = DataBankDocumentVersionRow.fromJson(json);
+        if (!_isSafeStorageId(versionRow.id) ||
+            !_isSafeStorageId(versionRow.documentId) ||
+            !validDocumentIds.contains(versionRow.documentId)) {
+          continue;
+        }
+        validVersionIds.add(versionRow.id);
         await _insert(
           _database.dataBankDocumentVersions,
-          DataBankDocumentVersionRow.fromJson(json),
+          versionRow,
           overwriteExisting,
         );
       }
       for (final json in _rows(data, 'dataBankSections')) {
+        final row = DataBankSectionRow.fromJson(json);
+        if (!_isSafeStorageId(row.documentVersionId) ||
+            !validVersionIds.contains(row.documentVersionId)) {
+          continue;
+        }
         await _insert(
           _database.dataBankSections,
-          DataBankSectionRow.fromJson(json),
+          row,
           overwriteExisting,
         );
       }
       for (final json in _rows(data, 'dataBankTextChunks')) {
+        final row = DataBankTextChunkRow.fromJson(json);
+        if (!_isSafeStorageId(row.documentVersionId) ||
+            !validVersionIds.contains(row.documentVersionId)) {
+          continue;
+        }
         await _insert(
           _database.dataBankTextChunks,
-          DataBankTextChunkRow.fromJson(json),
+          row,
           overwriteExisting,
         );
       }
       for (final json in _rows(data, 'dataBankBindings')) {
+        final row = DataBankBindingRow.fromJson(json);
+        if (!_isSafeStorageId(row.documentId) ||
+            !validDocumentIds.contains(row.documentId)) {
+          continue;
+        }
         await _insert(
           _database.dataBankBindings,
-          DataBankBindingRow.fromJson(json),
+          row,
           overwriteExisting,
         );
       }

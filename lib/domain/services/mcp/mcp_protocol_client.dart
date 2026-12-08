@@ -479,6 +479,43 @@ final class _NoRedirectAuditedMcpHttpClient extends http.BaseClient {
             : ExternalCallOutcome.failed,
         statusCode: response.statusCode,
       );
+      // UC3-5: Enforce a streaming pre-decode byte cap on non-SSE MCP HTTP
+      // responses so a malicious server cannot OOM the app before JSON parsing.
+      final contentType =
+          (response.headers['content-type'] ?? '').toLowerCase();
+      final isSse = contentType.contains('text/event-stream');
+      if (!isSse) {
+        const maxMcpHttpResponseBytes = 4 * 1024 * 1024; // 4 MiB
+        if (response.contentLength != null &&
+            response.contentLength! > maxMcpHttpResponseBytes) {
+          unawaited(response.stream.drain<void>().catchError((_) {}));
+          throw const McpException(
+            'response_too_large',
+            'MCP HTTP response exceeded the 4 MiB safety limit.',
+          );
+        }
+        var receivedBytes = 0;
+        final boundedStream = response.stream.map((chunk) {
+          receivedBytes += chunk.length;
+          if (receivedBytes > maxMcpHttpResponseBytes) {
+            throw const McpException(
+              'response_too_large',
+              'MCP HTTP response exceeded the 4 MiB safety limit.',
+            );
+          }
+          return chunk;
+        });
+        return http.StreamedResponse(
+          boundedStream,
+          response.statusCode,
+          contentLength: response.contentLength,
+          request: response.request,
+          headers: response.headers,
+          isRedirect: response.isRedirect,
+          persistentConnection: response.persistentConnection,
+          reasonPhrase: response.reasonPhrase,
+        );
+      }
       return response;
     } on McpException {
       rethrow;

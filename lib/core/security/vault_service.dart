@@ -1500,7 +1500,20 @@ class VaultService {
       throw StateError('No existing encrypted vault found at $dataPath.');
     }
 
+    // UC2-6: Enforce the same persisted unlock throttle on Change Passphrase
+    // so an attacker with temporary access to an unlocked device cannot
+    // brute-force the current passphrase without backoff.
+    await _unlockThrottle.refreshElapsedRealtime();
+    final remainingBackoff = getRemainingBackoff();
+    if (remainingBackoff > Duration.zero) {
+      throw VaultLockedOutException(
+        remaining: remainingBackoff,
+        failedAttempts: _unlockThrottle.failedAttempts,
+      );
+    }
+
     if (currentPassphrase.isEmpty) {
+      await _unlockThrottle.recordFailure();
       throw const InvalidVaultPassphraseException(
         'Current vault passphrase is incorrect.',
       );
@@ -1522,6 +1535,7 @@ class VaultService {
         verificationDb = _databaseOpener(vaultFile, currentKeyHex);
         await _databaseVerifier(verificationDb);
       } on InvalidVaultPassphraseException {
+        await _unlockThrottle.recordFailure();
         throw const InvalidVaultPassphraseException(
           'Current vault passphrase is incorrect.',
         );
@@ -1529,6 +1543,7 @@ class VaultService {
         rethrow;
       } on SqliteException catch (error) {
         if (isWrongPassphraseSqliteError(error)) {
+          await _unlockThrottle.recordFailure();
           throw const InvalidVaultPassphraseException(
             'Current vault passphrase is incorrect.',
           );
@@ -1538,6 +1553,7 @@ class VaultService {
         final cause = error.cause;
         if (cause is SqliteException) {
           if (isWrongPassphraseSqliteError(cause)) {
+            await _unlockThrottle.recordFailure();
             throw const InvalidVaultPassphraseException(
               'Current vault passphrase is incorrect.',
             );
@@ -1559,6 +1575,9 @@ class VaultService {
       } finally {
         await _safeCloseDatabase(verificationDb);
       }
+      try {
+        await _unlockThrottle.reset();
+      } catch (_) {}
 
       // R16: Upgrade keystore binding during rekey whenever a device pepper
       // store is available (instead of leaving legacy vaults permanently unbound).

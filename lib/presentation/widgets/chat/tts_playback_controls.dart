@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/venice_egress_guard.dart';
+import 'package:native_tavern/presentation/providers/settings_providers.dart';
 import 'package:native_tavern/presentation/providers/tts_providers.dart';
 import 'package:native_tavern/presentation/theme/app_theme.dart';
 import 'package:native_tavern/l10n/generated/app_localizations.dart';
@@ -50,18 +52,32 @@ class ChatTTSMessageButton extends ConsumerWidget {
           : ownsPlayback
               ? 'Pause reading'
               : 'Read aloud',
-      onPressed: () {
+      onPressed: () async {
         if (paused) {
           unawaited(ref.read(ttsResumeProvider)());
         } else if (ownsPlayback) {
           unawaited(ref.read(ttsPauseProvider)());
         } else {
+          final ttsSettings = ref.read(ttsSettingsProvider);
+          var allowEgress = false;
+          if (isRemoteTtsSettings(ttsSettings) &&
+              isVeniceE2eeActive(ref.read(llmConfigProvider))) {
+            allowEgress = await confirmVenicePlaintextEgress(
+              context,
+              featureName: 'Remote TTS (${ttsSettings.provider.displayName})',
+              destinationLabel: ttsSettings.apiEndpoint?.isNotEmpty == true
+                  ? ttsSettings.apiEndpoint
+                  : ttsSettings.provider.displayName,
+            );
+            if (!allowEgress) return;
+          }
           unawaited(
             ref.read(ttsSpeakProvider)(
               text,
               characterId: characterId,
               ownerId: ownerId,
               sourceId: sourceId,
+              allowVenicePlaintextEgress: allowEgress,
             ),
           );
         }

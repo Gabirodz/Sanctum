@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
+import 'package:native_tavern/core/security/endpoint_security_policy.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 /// Strict allowlist HTML & CSS sanitizer and Content-Security-Policy builder
@@ -226,7 +227,11 @@ class HtmlSanitizer {
     }
     final uri = Uri.tryParse(cleaned);
     if (uri == null) return null;
-    if (uri.scheme.toLowerCase() == 'https' && uri.host.trim().isNotEmpty) {
+    // UC3-4: Enforce the same public-HTTPS / private-IP / local-host filter
+    // used by SafeNetworkImageProvider so HTML WebViews cannot probe loopback,
+    // RFC1918 LAN, link-local, or cloud metadata HTTPS endpoints.
+    final validation = EndpointSecurityPolicy.validatePublicHttpsUrl(uri);
+    if (validation.allowed) {
       return uri.toString();
     }
     return null;

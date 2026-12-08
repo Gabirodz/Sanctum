@@ -1,6 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:native_tavern/core/security/vault_secret_settings_store.dart';
+import 'package:native_tavern/core/services/initialization_service.dart';
+import 'package:native_tavern/data/database/database.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../data/models/app_theme_config.dart';
 import 'settings_providers.dart';
@@ -38,19 +42,33 @@ class ActiveThemeIdNotifier extends StateNotifier<String> {
 /// Provider for custom themes
 final customThemesProvider = StateNotifierProvider<CustomThemesNotifier, List<AppThemeConfig>>((ref) {
   final prefs = ref.watch(sharedPreferencesProvider);
-  return CustomThemesNotifier(prefs);
+  AppDatabase? db;
+  try {
+    db = ref.watch(databaseProvider);
+  } on UnimplementedError {
+    db = null;
+  }
+  return CustomThemesNotifier(prefs, db: db);
 });
 
-/// Notifier for custom themes
+/// Notifier for custom themes (stored in SQLCipher vault, UC2-3)
 class CustomThemesNotifier extends StateNotifier<List<AppThemeConfig>> {
   final SharedPreferences _prefs;
+  final AppDatabase? _db;
 
-  CustomThemesNotifier(this._prefs) : super([]) {
-    _loadCustomThemes();
+  CustomThemesNotifier(this._prefs, {AppDatabase? db})
+      : _db = db,
+        super([]) {
+    unawaited(_loadCustomThemes());
   }
 
-  void _loadCustomThemes() {
-    final jsonString = _prefs.getString(_customThemesKey);
+  Future<void> _loadCustomThemes() async {
+    final jsonString = await VaultSecretSettingsStore.readVaultString(
+      storageKey: _customThemesKey,
+      db: _db,
+      prefs: _prefs,
+    );
+    if (!mounted) return;
     if (jsonString != null) {
       try {
         final list = jsonDecode(jsonString) as List<dynamic>;
@@ -65,7 +83,12 @@ class CustomThemesNotifier extends StateNotifier<List<AppThemeConfig>> {
 
   Future<void> _saveCustomThemes() async {
     final jsonString = jsonEncode(state.map((t) => t.toJson()).toList());
-    await _prefs.setString(_customThemesKey, jsonString);
+    await VaultSecretSettingsStore.writeVaultString(
+      storageKey: _customThemesKey,
+      value: jsonString,
+      db: _db,
+      prefs: _prefs,
+    );
   }
 
   Future<void> addTheme(AppThemeConfig theme) async {

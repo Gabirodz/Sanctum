@@ -6,10 +6,12 @@ import 'package:flutter/foundation.dart';
 import 'package:native_tavern/domain/models/tool_calling.dart';
 import 'package:native_tavern/domain/models/venice_e2ee.dart';
 import 'package:native_tavern/domain/services/ai_data_sharing_consent_service.dart';
+import 'package:native_tavern/core/security/endpoint_security_policy.dart';
 import 'package:native_tavern/domain/services/context_window_service.dart';
 import 'package:native_tavern/domain/services/external_call_audit_service.dart';
 import 'package:native_tavern/domain/services/tool_calling/tool_calling_adapter.dart';
 import 'package:native_tavern/domain/services/venice/venice_e2ee_crypto.dart';
+import 'package:native_tavern/domain/services/venice/venice_intel_crl_service.dart';
 import 'package:native_tavern/domain/services/venice/venice_tee_service.dart';
 import 'package:native_tavern/domain/services/venice/venice_tofu_pin_store.dart';
 
@@ -620,6 +622,8 @@ class LLMService {
   final DateTime? Function()? _veniceVerificationClock;
   final VeniceAttestationPinPolicy _venicePinPolicy;
   final VeniceTofuPinStore _veniceTofuPinStore;
+  final VeniceIntelCrlStore _veniceIntelCrlStore;
+  final bool _enforceIntelCrl;
 
   VeniceTofuPinStore get veniceTofuPinStore => _veniceTofuPinStore;
 
@@ -628,6 +632,9 @@ class LLMService {
       <String, _VeniceRequestVerificationRecord>{};
   _VeniceRequestVerificationRecord? _latestVeniceRequestRecord;
   static const int _maxStoredVeniceRequestRecords = 8;
+  String? _lastVeniceStateEndpoint;
+  final Set<String> _seenVeniceCompletionIds = <String>{};
+  static const int _maxSeenVeniceCompletionIds = 1024;
 
   Map<String, VeniceModelCapabilities> get veniceModelCapabilities =>
       Map<String, VeniceModelCapabilities>.unmodifiable(
@@ -645,16 +652,25 @@ class LLMService {
     VeniceAttestationPinPolicy venicePinPolicy =
         VeniceAttestationPinPolicy.unpinned,
     VeniceTofuPinStore? veniceTofuPinStore,
+    VeniceIntelCrlStore? veniceIntelCrlStore,
+    bool? enforceIntelCrl,
   })  : _dio = dio ?? Dio(BaseOptions(followRedirects: false)),
         _veniceTrustedRootFingerprints = veniceTrustedRootFingerprints,
         _veniceVerificationClock = veniceVerificationClock,
         _venicePinPolicy = venicePinPolicy,
-        _veniceTofuPinStore = veniceTofuPinStore ?? MemoryVeniceTofuPinStore() {
+        _veniceTofuPinStore = veniceTofuPinStore ?? MemoryVeniceTofuPinStore(),
+        _veniceIntelCrlStore =
+            veniceIntelCrlStore ?? MemoryVeniceIntelCrlStore(),
+        _enforceIntelCrl =
+            enforceIntelCrl ?? (veniceTrustedRootFingerprints == null) {
     _dio.interceptors.add(ExternalCallAuditInterceptor(
       repository: auditRepository,
       capabilityId: 'llm',
       classifyData: (request) {
-        if (request.uri.host.toLowerCase() == 'nras.attestation.nvidia.com') {
+        final host = request.uri.host.toLowerCase();
+        if (host == 'nras.attestation.nvidia.com' ||
+            host == 'api.trustedservices.intel.com' ||
+            host == 'certificates.trustedservices.intel.com') {
           return const {ExternalDataType.metadata};
         }
         return metadataForGet(
@@ -687,12 +703,14 @@ class LLMService {
     _veniceCompletedRequests.clear();
     _latestVeniceRequestRecord = null;
     if (resetSecurityState) {
+      _lastVeniceStateEndpoint = null;
       veniceSecurityState.value = VeniceConnectionSecurityState.initial();
     }
   }
 
   /// Resets the live Venice security badge state to inactive.
   void resetVeniceSecurityState() {
+    _lastVeniceStateEndpoint = null;
     veniceSecurityState.value = VeniceConnectionSecurityState.initial();
   }
 
@@ -772,9 +790,25 @@ class LLMService {
       isE2eeTarget: isE2eeTarget,
     );
     final cap = _cachedVeniceCapability(config);
-    final modelChanged = veniceSecurityState.value.modelId != null &&
-        veniceSecurityState.value.modelId != config.model;
+    // A different endpoint counts as a change too: an earlier reply's
+    // signature state must not carry over to another Venice endpoint, even if
+    // the previous request failed and had no retained completion record.
+    final normalizedEndpoint = _normalizedVeniceEndpoint(config.apiUrl);
+    final lastRecord = _latestVeniceRequestRecord;
+    final endpointChanged = (_lastVeniceStateEndpoint != null &&
+            _lastVeniceStateEndpoint != normalizedEndpoint) ||
+        (lastRecord != null &&
+            _normalizedVeniceEndpoint(lastRecord.apiUrl) !=
+                normalizedEndpoint);
+    final modelChanged = (veniceSecurityState.value.modelId != null &&
+            veniceSecurityState.value.modelId != config.model) ||
+        endpointChanged;
     if (updateSharedState) {
+      _lastVeniceStateEndpoint = normalizedEndpoint;
+      if (modelChanged) {
+        _veniceCompletedRequests.clear();
+        _latestVeniceRequestRecord = null;
+      }
       // T-9: Re-verifying the enclave for the same model must not wipe an
       // earlier reply's unverified/failed signature state.
       veniceSecurityState.value = veniceSecurityState.value.copyWith(
@@ -831,6 +865,66 @@ class LLMService {
       }
 
       if (attestation.policyPassed && attestation.parsedTdxQuote != null) {
+        // H1 / R2 / S6: Verify Intel PCK CRL & Root CA CRL revocation before
+        // accepting or TOFU-pinning the enclave. Cached in SQLCipher until
+        // nextUpdate; fails closed on revoked, expired, or unverified CRLs.
+        if (_enforceIntelCrl) {
+          final crlInfo = attestation.parsedTdxQuote!.pckChainCrlInfo;
+          final IntelCrlVerificationResult crlResult;
+          if (crlInfo == null) {
+            crlResult = const IntelCrlVerificationResult(
+              passed: false,
+              error:
+                  'PCK certificate serial numbers are missing; cannot verify Intel CRL revocation.',
+            );
+          } else {
+            crlResult = await VeniceIntelCrlService.verifyPckChainRevocation(
+              _dio,
+              chainInfo: crlInfo,
+              store: _veniceIntelCrlStore,
+              verificationTime: _veniceVerificationClock?.call(),
+            );
+          }
+          if (!crlResult.passed) {
+            final crlReason = crlResult.error ??
+                'Intel PCK/Root CA CRL revocation verification failed.';
+            attestation = attestation.copyWith(
+              policyPassed: false,
+              trustLevel: VeniceAttestationTrustLevel.failed,
+              intelCrlChecked: false,
+              intelCrlFromCache: crlResult.fromCache,
+              intelCrlNextUpdate: crlResult.nextUpdate,
+              intelCrlCaType: crlResult.caType,
+              policyFailures: List<String>.unmodifiable(<String>[
+                ...attestation.policyFailures,
+                crlReason,
+              ]),
+            );
+            _veniceAttestationCache.remove(cacheKey);
+            if (updateSharedState) {
+              veniceSecurityState.value = veniceSecurityState.value.copyWith(
+                status: VeniceSecurityStatus.failed,
+                modelId: config.model,
+                modelCapabilities: cap,
+                attestation: attestation,
+                tofuStatus: VeniceTofuPinStatus.none,
+                clearTofuMeasurements: true,
+                hasUnverifiedReasoning: false,
+                clearNrasResult: true,
+                errorMessage: crlReason,
+                updatedAt: DateTime.now().toUtc(),
+              );
+            }
+            return attestation;
+          }
+          attestation = attestation.copyWith(
+            intelCrlChecked: true,
+            intelCrlFromCache: crlResult.fromCache,
+            intelCrlNextUpdate: crlResult.nextUpdate,
+            intelCrlCaType: crlResult.caType,
+          );
+        }
+
         // S6 TOFU measurement pinning: remember first-use MRTD/RTMR set and
         // fail closed on any subsequent change until explicitly accepted.
         final observed = VeniceEnclaveMeasurements.fromParsedQuote(
@@ -994,6 +1088,14 @@ class LLMService {
         'Observed enclave fingerprint change belongs to model "${current.modelId}", not "${config.model}".',
       );
     }
+    final normalizedEndpoint = _normalizedVeniceEndpoint(config.apiUrl);
+    if (_lastVeniceStateEndpoint != null &&
+        _lastVeniceStateEndpoint != normalizedEndpoint) {
+      throw const VeniceE2eeSecurityException(
+        'tofu_endpoint_mismatch',
+        'Observed enclave fingerprint change belongs to a different Venice endpoint.',
+      );
+    }
     await _veniceTofuPinStore.acceptNewMeasurements(
       apiUrl: config.apiUrl,
       modelId: config.model,
@@ -1004,6 +1106,14 @@ class LLMService {
     if (reverify && config.apiKey.isNotEmpty) {
       await verifyVeniceEnclave(config);
     }
+  }
+
+  static String _normalizedVeniceEndpoint(String apiUrl) {
+    var value = apiUrl.trim().toLowerCase();
+    while (value.endsWith('/')) {
+      value = value.substring(0, value.length - 1);
+    }
+    return value;
   }
 
   void _recordVeniceCompletedRequest(_VeniceRequestVerificationRecord record) {
@@ -1046,6 +1156,8 @@ class LLMService {
     _VeniceRequestVerificationRecord record, {
     required String apiKey,
     required bool updateSharedState,
+    bool allowSameRequestReverify = false,
+    bool Function()? isStillLatest,
   }) async {
     VeniceSignatureVerificationResult result;
     try {
@@ -1061,6 +1173,7 @@ class LLMService {
         expectedCombinedReasoningContentHash:
             record.expectedCombinedReasoningContentHash,
         expectedRawResponseHash: record.expectedRawResponseHash,
+        allowSameRequestReverify: allowSameRequestReverify,
       );
     } catch (e) {
       result = VeniceSignatureVerificationResult(
@@ -1076,7 +1189,9 @@ class LLMService {
     final hasUnverifiedReasoning =
         record.hasReasoning && result.reasoningCoveredBySignature != true;
 
-    if (updateSharedState) {
+    // Re-check after the network await: a newer request may have started, and
+    // this older result must not overwrite its state.
+    if (updateSharedState && (isStillLatest?.call() ?? true)) {
       if (result.status == VeniceSignatureStatus.verified) {
         veniceSecurityState.value = veniceSecurityState.value.copyWith(
           status: _statusForVeniceAttestation(
@@ -1152,7 +1267,12 @@ class LLMService {
         ? _veniceCompletedRequests[requestId]
         : _latestVeniceRequestRecord;
 
-    if (record == null) {
+    final configEndpoint = _normalizedVeniceEndpoint(config.apiUrl);
+    final endpointMatches = record != null &&
+        _normalizedVeniceEndpoint(record.apiUrl) == configEndpoint &&
+        (config.model.isEmpty || record.modelId == config.model);
+
+    if (record == null || !endpointMatches) {
       final missingResult = VeniceSignatureVerificationResult(
         requestId: requestId ?? '',
         verified: false,
@@ -1170,10 +1290,20 @@ class LLMService {
       return missingResult;
     }
 
+    final capturedSeq = _veniceRequestSeq;
+    final capturedModel = veniceSecurityState.value.modelId;
+    final capturedEndpoint = _lastVeniceStateEndpoint;
+
     return _verifyRequestRecordSignature(
       record,
       apiKey: config.apiKey,
       updateSharedState: true,
+      allowSameRequestReverify: true,
+      isStillLatest: () =>
+          _veniceRequestSeq == capturedSeq &&
+          veniceSecurityState.value.modelId == capturedModel &&
+          _lastVeniceStateEndpoint == capturedEndpoint &&
+          _veniceCompletedRequests.containsKey(record.requestId),
     );
   }
 
@@ -1499,9 +1629,12 @@ class LLMService {
     };
     final data = await _postToolJson(
       endpoint:
-          '${config.apiUrl}/models/${Uri.encodeComponent(config.model)}:generateContent?key=${Uri.encodeQueryComponent(config.apiKey)}',
+          '${config.apiUrl}/models/${Uri.encodeComponent(config.model)}:generateContent',
       data: adapter.decorateRequest(baseRequest, toolConfiguration),
-      headers: {'Content-Type': 'application/json'},
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': config.apiKey,
+      },
       cancellationToken: cancellationToken,
     );
     final candidates = toolObjectList(data['candidates']);
@@ -1552,6 +1685,17 @@ class LLMService {
         'The provider returned a non-object response.',
       );
     } on DioException catch (error) {
+      final inner = error.error;
+      if (inner is CleartextHttpBlockedException) {
+        throw ToolProtocolException('policy_blocked', inner.message);
+      }
+      if (inner is AiDataSharingConsentRequiredException) {
+        throw ToolProtocolException(
+          'consent_required',
+          error.message ??
+              'Remote AI data sharing is disabled. Enable it in Settings > Privacy.',
+        );
+      }
       if (cancellationToken.isCancelled ||
           error.type == DioExceptionType.cancel ||
           CancelToken.isCancel(error)) {
@@ -2098,6 +2242,11 @@ class LLMService {
         }
       }
     } on DioException catch (e) {
+      // Never swallow endpoint-policy or remote-AI consent blocks as user cancel.
+      if (e.error is CleartextHttpBlockedException ||
+          e.error is AiDataSharingConsentRequiredException) {
+        rethrow;
+      }
       // User-initiated cancel: end the stream quietly, keep partial output
       if (e.type == DioExceptionType.cancel || CancelToken.isCancel(e)) {
         _log('Stream cancelled by user');
@@ -2327,11 +2476,14 @@ class LLMService {
             _log('Error: API key is empty');
             throw Exception('API key is required');
           }
-          final url = '${config.apiUrl}/models?key=${config.apiKey}';
-          _log('Sending GET request to ${config.apiUrl}/models');
+          final url = '${config.apiUrl}/models';
+          _log('Sending GET request to $url');
           final response = await _dio.get(
             url,
-            options: Options(validateStatus: (status) => true),
+            options: Options(
+              headers: {'x-goog-api-key': config.apiKey},
+              validateStatus: (status) => true,
+            ),
           );
           _log('Response status: ${response.statusCode}');
           _log('Response data: ${response.data}');
@@ -2598,7 +2750,8 @@ class LLMService {
         case LLMProvider.gemini:
           _log('Fetching Gemini models from ${config.apiUrl}/models');
           final response = await _dio.get(
-            '${config.apiUrl}/models?key=${config.apiKey}',
+            '${config.apiUrl}/models',
+            options: Options(headers: {'x-goog-api-key': config.apiKey}),
           );
           _log('Gemini models response status: ${response.statusCode}');
           final data = response.data as Map<String, dynamic>;
@@ -2927,93 +3080,6 @@ class LLMService {
     return LLMResponse(content: content, reasoning: reasoning);
   }
 
-  Stream<String> _streamOpenAI(
-    List<Map<String, dynamic>> messages,
-    LLMConfig config,
-  ) async* {
-    final endpoint = '${config.apiUrl}/chat/completions';
-    final requestData = <String, dynamic>{
-      'model': config.model,
-      'messages': messages,
-      ..._openAiCoreParameters(config),
-      'stream': true,
-    };
-
-    _applyOpenAIReasoning(requestData, config);
-
-    _logRequest(endpoint, requestData, config);
-
-    final response = await _dio.post<ResponseBody>(
-      endpoint,
-      options: Options(
-        headers: {
-          'Authorization': 'Bearer ${config.apiKey}',
-          'Content-Type': 'application/json',
-        },
-        responseType: ResponseType.stream,
-      ),
-      data: requestData,
-      cancelToken: _newCancelToken(),
-    );
-
-    final stream =
-        response.data!.stream.cast<List<int>>().transform(utf8.decoder);
-    final buffer = StringBuffer();
-    final fullContent = StringBuffer();
-    var isFirst = true;
-
-    await for (final chunk in stream) {
-      buffer.write(chunk);
-      final lines = buffer.toString().split('\n');
-      buffer.clear();
-
-      for (int i = 0; i < lines.length - 1; i++) {
-        final line = lines[i];
-        if (line.startsWith('data: ') && !line.contains('[DONE]')) {
-          try {
-            final json = jsonDecode(line.substring(6)) as Map<String, dynamic>;
-            final choices = json['choices'] as List<dynamic>?;
-            if (choices != null && choices.isNotEmpty) {
-              final choice = choices[0] as Map<String, dynamic>;
-
-              // Check for finish_reason and log the raw data when present
-              final finishReason = choice['finish_reason'];
-              if (finishReason != null) {
-                _log(
-                    '═══════════════════════════════════════════════════════════════');
-                _log('🏁 STREAM FINISH - finish_reason: $finishReason');
-                _log(
-                    '───────────────────────────────────────────────────────────────');
-                _log('Raw JSON: ${line.substring(6)}');
-                _log(
-                    '═══════════════════════════════════════════════════════════════');
-              }
-
-              final delta = choice['delta'] as Map<String, dynamic>?;
-              final content = delta?['content'] as String?;
-              if (content != null) {
-                _logStreamChunk(config.provider.name, content,
-                    isFirst: isFirst);
-                isFirst = false;
-                fullContent.write(content);
-                yield content;
-              }
-            }
-          } catch (e) {
-            // Skip malformed lines but log them
-            _log('Skipping malformed JSON line: $e');
-          }
-        }
-      }
-      // Keep incomplete line for next iteration
-      if (lines.isNotEmpty) {
-        buffer.write(lines.last);
-      }
-    }
-
-    _logStreamComplete(config.provider.name, fullContent.toString());
-  }
-
   // Claude with thinking support
   Future<LLMResponse> _generateClaudeWithReasoning(
     List<Map<String, dynamic>> messages,
@@ -3175,7 +3241,7 @@ class LLMService {
         .toList();
 
     final endpoint =
-        '${config.apiUrl}/models/${config.model}:generateContent?key=${config.apiKey}';
+        '${config.apiUrl}/models/${config.model}:generateContent';
     final generationConfig = <String, dynamic>{
       ..._geminiParameters(config),
     };
@@ -3190,7 +3256,10 @@ class LLMService {
     final response = await _dio.post(
       endpoint,
       options: Options(
-        headers: {'Content-Type': 'application/json'},
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': config.apiKey,
+        },
       ),
       data: requestData,
       cancelToken: _newCancelToken(),
@@ -3690,6 +3759,7 @@ class LLMService {
     }
 
     if (isLatestRequest()) {
+      _lastVeniceStateEndpoint = _normalizedVeniceEndpoint(config.apiUrl);
       veniceSecurityState.value = veniceSecurityState.value.copyWith(
         status: VeniceSecurityStatus.verifying,
         modelId: config.model,
@@ -3766,6 +3836,7 @@ class LLMService {
             VeniceAttestationTrustLevel.locallyVerifiedChain &&
         attestation.signingKey != null &&
         attestation.signingKey!.isNotEmpty &&
+        !now.isBefore(attestation.fetchedAt) &&
         now.difference(attestation.fetchedAt) < _veniceAttestationTtl;
 
     if (!hasFreshAttestation) {
@@ -4112,6 +4183,28 @@ class LLMService {
         throw const VeniceE2eeSecurityException('missing_completion_id', msg);
       }
 
+      // F-1: Reject duplicate SSE completion IDs across distinct completions so
+      // a malicious proxy cannot bypass the proxy-signature replay guard by
+      // reusing a previously verified `id`.
+      final completionIdKey =
+          '${_normalizedVeniceEndpoint(config.apiUrl)}|$effectiveCompletionId';
+      if (!_seenVeniceCompletionIds.add(completionIdKey)) {
+        const msg =
+            'Venice E2EE stream reused a previously seen completion ID (possible signature replay).';
+        setFailedIfLatest(
+          modelCapabilities: cap,
+          attestation: attestation,
+          lastRequestId: effectiveCompletionId,
+          signatureStatus: VeniceSignatureStatus.failed,
+          errorMessage: msg,
+        );
+        pendingChunks.clear();
+        throw const VeniceE2eeSecurityException('duplicate_completion_id', msg);
+      }
+      while (_seenVeniceCompletionIds.length > _maxSeenVeniceCompletionIds) {
+        _seenVeniceCompletionIds.remove(_seenVeniceCompletionIds.first);
+      }
+
       // E-9: Store only SHA-256 digests in the verification record rather than
       // retaining decrypted plaintext responses on the Dart heap.
       final decryptedContentStr = fullDecryptedContent.toString();
@@ -4150,12 +4243,12 @@ class LLMService {
         encryptedChunksDecrypted: encryptedChunkCount,
         hasPlaintextAssistantHistory: hasPlaintextAssistantHistory,
       );
-      _recordVeniceCompletedRequest(record);
-
       final sigResult = await _verifyRequestRecordSignature(
         record,
         apiKey: config.apiKey,
-        updateSharedState: isLatestRequest(),
+        updateSharedState: true,
+        allowSameRequestReverify: false,
+        isStillLatest: isLatestRequest,
       );
       if (sigResult.status != VeniceSignatureStatus.verified) {
         final isCryptoFail = sigResult.status == VeniceSignatureStatus.failed;
@@ -4177,6 +4270,10 @@ class LLMService {
           errMsg,
         );
       }
+
+      // Record only after signature verification succeeds so an unverified or
+      // failed completion is never exposed to manual "Verify Last Signature".
+      _recordVeniceCompletedRequest(record);
 
       // Only release decrypted assistant text once the signature is verified.
       for (final item in pendingChunks) {
@@ -4494,7 +4591,7 @@ class LLMService {
         .toList();
 
     final endpoint =
-        '${config.apiUrl}/models/${config.model}:streamGenerateContent?key=${config.apiKey}';
+        '${config.apiUrl}/models/${config.model}:streamGenerateContent';
     final generationConfig = <String, dynamic>{
       ..._geminiParameters(config),
     };
@@ -4509,7 +4606,10 @@ class LLMService {
     final response = await _dio.post<ResponseBody>(
       endpoint,
       options: Options(
-        headers: {'Content-Type': 'application/json'},
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': config.apiKey,
+        },
         responseType: ResponseType.stream,
       ),
       data: requestData,

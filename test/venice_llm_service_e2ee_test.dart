@@ -1223,6 +1223,7 @@ void main() {
     test(
       'R3: strict streaming enforces signature before yielding ANY chunk (rogue, 404, timeout, replay, missing id all throw & yield nothing)',
       () async {
+        adapter.autoIncrementCompletionId = true;
         Future<List<LLMStreamChunk>> collectExpectingThrow(
           LLMConfig config,
           String expectedCode,
@@ -1429,6 +1430,7 @@ void main() {
     test(
       'L8: attestation cache is keyed by (baseUrl, model, strict) and clearVeniceAttestationCache resets state',
       () async {
+        adapter.autoIncrementCompletionId = true;
         final cfgEndpointA = _veniceConfig(
           apiUrl: 'https://api.venice.ai/api/v1',
         );

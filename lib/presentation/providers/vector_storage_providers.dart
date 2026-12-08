@@ -1,6 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:native_tavern/core/security/vault_secret_settings_store.dart';
+import 'package:native_tavern/core/security/venice_egress_guard.dart';
 import 'package:native_tavern/core/services/initialization_service.dart';
 import 'package:native_tavern/data/database/database.dart';
 import 'package:native_tavern/data/models/vector_storage.dart';
@@ -8,6 +9,7 @@ import 'package:native_tavern/domain/services/embedding_service.dart';
 import 'package:native_tavern/domain/services/vector_storage_service.dart';
 import 'package:native_tavern/presentation/providers/ai_data_sharing_consent_providers.dart';
 import 'package:native_tavern/presentation/providers/external_call_audit_providers.dart';
+import 'package:native_tavern/presentation/providers/settings_providers.dart';
 
 /// Provider for VectorStorageService (loads persisted collections)
 final vectorStorageServiceProvider = Provider<VectorStorageService>((ref) {
@@ -404,9 +406,22 @@ final embedCollectionProvider =
   };
 });
 
+/// Most recent notice recorded when automatic RAG embedding retrieval was
+/// skipped to protect Venice E2EE confidentiality (UC1-1).
+final ragVeniceEgressNoticeProvider = StateProvider<String?>((ref) => null);
+
+/// Returns `true` when [settings] sends embedding text to a non-local server.
+bool isRemoteEmbeddingSettings(
+  VectorStorageSettings settings,
+  EmbeddingService embedder,
+) {
+  if (settings.embeddingProvider == EmbeddingProvider.local) return false;
+  return !isLoopbackEndpointUrl(embedder.effectiveEndpoint(settings));
+}
+
 /// Retrieves RAG context for a query from the active collection.
 /// Returns the formatted context block, or null when RAG is inactive,
-/// nothing matches, or embedding fails.
+/// suppressed under Venice E2EE, nothing matches, or embedding fails.
 final ragContextProvider =
     Provider<Future<String?> Function(String query)>((ref) {
   return (query) async {
@@ -419,8 +434,21 @@ final ragContextProvider =
       return null;
     }
 
+    final embedder = ref.read(embeddingServiceProvider);
+    final llmConfig = ref.read(llmConfigProvider);
+    if (isRemoteEmbeddingSettings(settings, embedder) &&
+        shouldBlockAutomaticPlaintextEgress(
+          llmConfig: llmConfig,
+          userExplicitlyAllowedEgress: false,
+        )) {
+      ref.read(ragVeniceEgressNoticeProvider.notifier).state =
+          'Automatic RAG retrieval was skipped because Venice E2EE is active '
+          'and ${settings.embeddingProvider.displayName} embeddings would send '
+          'chat text in plaintext outside the Venice TEE.';
+      return null;
+    }
+
     try {
-      final embedder = ref.read(embeddingServiceProvider);
       final service = ref.read(vectorStorageServiceProvider);
       final queryEmbedding = await embedder.embed(query, settings);
 
