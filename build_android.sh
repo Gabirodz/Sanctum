@@ -73,6 +73,7 @@ echo "ANDROID_HOME: ${ANDROID_HOME:-<unset; resolved by Flutter>}"
 # It NEVER falls back to ~/.android/debug.keystore under the production
 # applicationId (S30). Such artifacts must never be distributed.
 ANDROID_DEBUG_SIGNING="${ANDROID_DEBUG_SIGNING:-false}"
+SKIP_AAB="${SKIP_AAB:-false}"
 
 require_file "pubspec.yaml"
 require_file "tool/build_android_release.dart"
@@ -101,18 +102,21 @@ EOF
 else
     require_file "config/upload-keystore.jks"
     require_file "config/key.properties"
-    require_file "config/backcloud.config"
 fi
 
 VERSION=$(awk '/^version:/ {print $2; exit}' pubspec.yaml | tr -d '\r')
 [[ "$VERSION" == *+* ]] || fail "pubspec version must include a build number"
 if [ "$ANDROID_DEBUG_SIGNING" = true ]; then
-    FINAL_APK="release/NativeTavern_v${VERSION}_Android_localdev.apk"
+    FINAL_APK="release/Sanctum_v${VERSION}_Android_localdev.apk"
     FINAL_AAB=""
 else
-    FINAL_APK="release/NativeTavern_v${VERSION}_Android.apk"
-    FINAL_AAB="release/NativeTavern_v${VERSION}_Android.aab"
-    [[ ! -e "$FINAL_AAB" ]] || fail "Release artifact already exists: $FINAL_AAB"
+    FINAL_APK="release/Sanctum_v${VERSION}_Android.apk"
+    if [ "$SKIP_AAB" = true ]; then
+        FINAL_AAB=""
+    else
+        FINAL_AAB="release/Sanctum_v${VERSION}_Android.aab"
+        [[ ! -e "$FINAL_AAB" ]] || fail "Release artifact already exists: $FINAL_AAB"
+    fi
 fi
 [[ ! -e "$FINAL_APK" ]] || fail "Release artifact already exists: $FINAL_APK"
 
@@ -120,7 +124,7 @@ echo "Cleaning previous Flutter build output..."
 flutter clean
 
 echo "Generating Android platform files..."
-flutter create --platforms=android --org com.miaomiaoxworld .
+flutter create --platforms=android --org com.gabirodz .
 restore_flutter_state
 
 echo "Restoring committed Flutter dependencies..."
@@ -176,7 +180,7 @@ if [ -f "$BUILD_GRADLE_KTS" ]; then
     echo "Configuring signing for build.gradle.kts (Kotlin DSL)..."
 
     # Check if the current signing template already exists
-    if ! grep -q "build_android.sh signing template v3" "$BUILD_GRADLE_KTS"; then
+    if ! grep -q "build_android.sh signing template v4" "$BUILD_GRADLE_KTS"; then
         echo "Adding signing configuration to build.gradle.kts..."
 
         # Newer Flutter templates (Kotlin 2.2+) set the JVM target with
@@ -209,7 +213,7 @@ val isLocalDevBuild =
     (project.findProperty("nativeTavernLocalDevBuild") as String?) == "true"
 
 android {
-    namespace = "com.miaomiaoxworld.nativetavern"
+    namespace = "com.gabirodz.sanctum"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
@@ -223,7 +227,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.miaomiaoxworld.nativetavern"
+        applicationId = "com.gabirodz.sanctum"
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
@@ -241,7 +245,7 @@ android {
 
     buildTypes {
         release {
-            // build_android.sh signing template v3 (S30):
+            // build_android.sh signing template v4 (S30):
             // Never fall back to ~/.android/debug.keystore for release builds.
             // Local dev builds use a dedicated local keystore AND ".dev"
             // applicationIdSuffix so they cannot install over production.
@@ -274,7 +278,7 @@ GRADLE_KTS_CONTENT
 elif [ -f "$BUILD_GRADLE" ]; then
     echo "Configuring signing for build.gradle (Groovy DSL)..."
     # Legacy Groovy DSL support
-    if ! grep -q "build_android.sh signing template v3" "$BUILD_GRADLE"; then
+    if ! grep -q "build_android.sh signing template v4" "$BUILD_GRADLE"; then
         echo "Adding signing configuration to build.gradle..."
 
         # Add keystore properties loading and local-dev flag at the top (after plugins block)
@@ -288,7 +292,7 @@ elif [ -f "$BUILD_GRADLE" ]; then
         fi
 
         # Update release buildType to isolate local dev builds and never fall back to debug keystore (S30)
-        perl -0777 -i -pe 's|release\s*\{[^}]*\}|release {\n            // build_android.sh signing template v3 (S30)\n            if (isLocalDevBuild) {\n                applicationIdSuffix ".dev"\n            }\n            if (!keystorePropertiesFile.exists()) {\n                throw new GradleException("Missing android/key.properties. Release builds must never fall back to ~/.android/debug.keystore (S30).")\n            }\n            signingConfig signingConfigs.release\n        }|s' "$BUILD_GRADLE"
+        perl -0777 -i -pe 's|release\s*\{[^}]*\}|release {\n            // build_android.sh signing template v4 (S30)\n            if (isLocalDevBuild) {\n                applicationIdSuffix ".dev"\n            }\n            if (!keystorePropertiesFile.exists()) {\n                throw new GradleException("Missing android/key.properties. Release builds must never fall back to ~/.android/debug.keystore (S30).")\n            }\n            signingConfig signingConfigs.release\n        }|s' "$BUILD_GRADLE"
 
         echo "Signing configuration added to build.gradle"
     else
@@ -497,14 +501,14 @@ fi
 
 echo "=== Adding Region Detection & Security Channel Code to MainActivity ==="
 # Create the correct package directory and MainActivity.kt with region detection and FLAG_SECURE support
-MAIN_ACTIVITY_DIR="android/app/src/main/kotlin/com/miaomiaoxworld/nativetavern"
+MAIN_ACTIVITY_DIR="android/app/src/main/kotlin/com/gabirodz/sanctum"
 MAIN_ACTIVITY_PATH="$MAIN_ACTIVITY_DIR/MainActivity.kt"
-# Remove the duplicate default package path generated by `flutter create` (`native_tavern` vs `nativetavern`)
-rm -rf "android/app/src/main/kotlin/com/miaomiaoxworld/native_tavern"
+# Remove stale/default package paths generated by `flutter create`
+rm -rf "android/app/src/main/kotlin/com/gabirodz/native_tavern" "android/app/src/main/kotlin/com/miaomiaoxworld"
 mkdir -p "$MAIN_ACTIVITY_DIR"
 if true; then
     cat > "$MAIN_ACTIVITY_PATH" << 'MAIN_ACTIVITY_CONTENT'
-package com.miaomiaoxworld.nativetavern
+package com.gabirodz.sanctum
 
 import android.app.Activity
 import android.app.KeyguardManager
@@ -733,6 +737,17 @@ if [ "$ANDROID_DEBUG_SIGNING" = true ]; then
     echo "APK (local-dev signed, applicationIdSuffix=.dev, do not distribute): $FINAL_APK"
     echo "APK SHA-256: $(sha256_file "$FINAL_APK")"
     echo "AAB skipped: local-dev builds are not for Google Play"
+    echo "=============================================="
+    exit 0
+fi
+
+if [ "$SKIP_AAB" = true ]; then
+    echo ""
+    echo "=============================================="
+    echo "Build Complete! (APK only, SKIP_AAB=true)"
+    echo "=============================================="
+    echo "APK: $FINAL_APK"
+    echo "APK SHA-256: $(sha256_file "$FINAL_APK")"
     echo "=============================================="
     exit 0
 fi
