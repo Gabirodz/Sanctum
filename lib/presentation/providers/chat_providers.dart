@@ -3494,11 +3494,31 @@ class ActiveChatNotifier extends StateNotifier<ActiveChatState> {
       }
     }
 
-    return _applyContextContributors(
+    final endedWithAssistant =
+        messages.isNotEmpty && messages.last['role'] == 'assistant';
+
+    final assembled = await _applyContextContributors(
       messages,
       conversationStartIndex: conversationStartIndex,
       generationSession: generationSession,
     );
+
+    if (!endedWithAssistant) {
+      return assembled;
+    }
+
+    // End with an explicit user turn when the last chat message came from a
+    // character so providers (including Venice E2EE's R29 partial-reply
+    // folding) treat the prior character's message as history rather than as
+    // a partial reply prefix for the next responder.
+    return [
+      ...assembled,
+      {
+        'role': 'user',
+        'content':
+            'Respond next in character as ${respondingCharacter.name}.',
+      },
+    ];
   }
 
   /// Build system prompt for group chat

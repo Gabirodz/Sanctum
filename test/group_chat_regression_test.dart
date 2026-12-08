@@ -138,6 +138,81 @@ void main() {
       hasLength(2),
     );
   });
+
+  test(
+    'subsequent group character reply ends with a user turn so prior character message is not treated as prefill',
+    () async {
+      final created = await groups.createGroup(
+        name: 'Writers Room',
+        characterIds: const ['character-a', 'character-b'],
+      );
+      await groups.updateSettings(
+        created.id,
+        created.settings.withResponseMode(GroupResponseMode.sequential),
+      );
+      final group = (await groups.getGroup(created.id))!;
+      final notifier = container.read(activeChatProvider.notifier);
+      await notifier.createGroupChat(group);
+
+      llmService.release();
+      await notifier.sendGroupMessage('Hello everyone', _config);
+      await notifier.continueGeneration(_config);
+
+      expect(llmService.recordedMessages, hasLength(2));
+      final secondRequest = llmService.recordedMessages[1];
+      expect(
+        secondRequest.any(
+          (msg) =>
+              msg['role'] == 'assistant' &&
+              (msg['content'] as String).startsWith('[Alice]: '),
+        ),
+        isTrue,
+      );
+      expect(secondRequest.last['role'], 'user');
+      expect(
+        secondRequest.last['content'],
+        'Respond next in character as Bob.',
+      );
+    },
+  );
+
+  test(
+    'startReplyWith prefill stays separated from prior group character message',
+    () async {
+      final created = await groups.createGroup(
+        name: 'Writers Room',
+        characterIds: const ['character-a', 'character-b'],
+      );
+      await groups.updateSettings(
+        created.id,
+        created.settings.withResponseMode(GroupResponseMode.sequential),
+      );
+      final group = (await groups.getGroup(created.id))!;
+      final notifier = container.read(activeChatProvider.notifier);
+      await notifier.createGroupChat(group);
+
+      llmService.release();
+      await notifier.sendGroupMessage('Hello everyone', _config);
+      await notifier.updateStartReplyWith('*nods* ');
+      await notifier.continueGeneration(_config);
+
+      expect(llmService.recordedMessages, hasLength(2));
+      final secondRequest = llmService.recordedMessages[1];
+      expect(secondRequest.length, greaterThanOrEqualTo(4));
+      expect(secondRequest[secondRequest.length - 3]['role'], 'assistant');
+      expect(
+        secondRequest[secondRequest.length - 3]['content'],
+        startsWith('[Alice]: '),
+      );
+      expect(secondRequest[secondRequest.length - 2]['role'], 'user');
+      expect(
+        secondRequest[secondRequest.length - 2]['content'],
+        'Respond next in character as Bob.',
+      );
+      expect(secondRequest.last['role'], 'assistant');
+      expect(secondRequest.last['content'], '*nods* ');
+    },
+  );
 }
 
 const _config = LLMConfig(
@@ -157,6 +232,7 @@ final class _ControlledLlmService extends LLMService {
   var _requestCount = 0;
   var _activeRequests = 0;
   var maxConcurrentRequests = 0;
+  final List<List<Map<String, dynamic>>> recordedMessages = [];
 
   void release() {
     if (!_release.isCompleted) _release.complete();
@@ -167,6 +243,9 @@ final class _ControlledLlmService extends LLMService {
     List<Map<String, dynamic>> messages,
     LLMConfig config,
   ) async* {
+    recordedMessages.add(
+      messages.map((m) => Map<String, dynamic>.from(m)).toList(),
+    );
     final requestNumber = ++_requestCount;
     _activeRequests++;
     if (_activeRequests > maxConcurrentRequests) {
