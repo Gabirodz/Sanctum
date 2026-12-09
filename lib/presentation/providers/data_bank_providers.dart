@@ -56,6 +56,7 @@ final dataBankContextServiceProvider = Provider<DataBankContextService>((ref) {
   return DataBankContextService(
     repository: ref.watch(dataBankRepositoryProvider),
     embedBatch: embedder.embedBatch,
+    canEmbedLocally: (settings) => !isRemoteEmbeddingSettings(settings, embedder),
   );
 });
 

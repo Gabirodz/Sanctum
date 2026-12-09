@@ -192,7 +192,7 @@ void main() {
       tokenBudget: () => 512,
       semanticEnabled: () => false,
       semanticThreshold: () => 0.7,
-      semanticScorer: (_, __) async => const {},
+      semanticScorer: (_) => (_, __) async => const {},
     );
     final request = ChatContextRequest(
       sessionId: 'session-1',

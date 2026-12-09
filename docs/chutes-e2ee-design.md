@@ -13,7 +13,7 @@
 
 ## 1. Executive Summary
 
-NativeTavern already implements a production-grade, fail-closed End-to-End Encryption (E2EE) and Intel TDX Trusted Execution Environment (TEE) remote attestation stack for **Venice AI**. Adding **Chutes AI E2EE** follows the exact same zero-trust, fail-closed philosophy—refusing to transmit plaintext prompts unless the target hardware enclave is cryptographically verified locally—while adapting to Chutes' **post-quantum (ML-KEM-768 + ChaCha20-Poly1305)**, **multi-instance**, **binary-envelope** protocol.
+NativeTavern verifies an Intel TDX quote and the instance encryption-key binding before sending an encrypted Chutes prompt. Chutes uses ML-KEM-768 and ChaCha20-Poly1305 with binary request envelopes and per-instance routing. The [security audit](security/security-audit-final-2026-12-06.md#9-remaining-venice-and-chutes-e2ee-issues) tracks the remaining limits on attestation, reply integrity, and live verification.
 
 ### Architectural Strategy: Extract Shared TEE Core + Add Chutes E2EE Adapter
 
@@ -48,7 +48,7 @@ Rather than duplicating ~4,000 lines of TDX/X.509/CRL/NRAS verification code, th
 | **What Is Encrypted** | Per-message `content` string fields (hex-encoded) inside standard JSON `/chat/completions` | **Entire JSON request body** compressed & encrypted into an `application/octet-stream` binary blob posted to `POST /e2e/invoke` |
 | **Response Key Delivery** | `X-Venice-Client-Pubkey` HTTP header | `e2e_response_pk` (base64 ephemeral ML-KEM-768 public key) injected **inside** the encrypted request JSON |
 | **Streaming Format** | Standard SSE `data: {...}` with hex-encrypted `delta.content` chunks | Standard SSE `data: <json>` lines: `{"e2e_init": "<b64-ct>"}` -> `{"e2e": "<b64-(nonce\|\|ct\|\|tag)>"}` (decrypts to a full SSE `data: {...}` line), plus plaintext `{"usage": ...}`, `{"e2e_error": ...}`, and `data: [DONE]` |
-| **Response Signature** | Separate `GET /tee/signature` (EIP-191 secp256k1 signature) | **None** — response authenticity/integrity is enforced via AEAD + attested `e2e_pubkey` + ephemeral `e2e_response_pk` |
+| **Reply Integrity** | Separate `GET /tee/signature` (EIP-191 secp256k1 signature). **Signed (Unbound)** means the signature does not authenticate the displayed reply. | AEAD authenticates each encrypted response frame. Stream order and completeness lack a cryptographic commitment. |
 | **Replay Protection** | Client-generated attestation nonce | Client attestation nonce **plus** server-issued single-use `X-E2E-Nonce` (atomically consumed via Redis/Lua) |
 
 ---
@@ -632,3 +632,28 @@ Mirror the existing Venice test suite (`test/venice_*_test.dart`):
    - Mock `Dio` interceptor end-to-end streaming & non-streaming tests: fails closed if `confidential_compute != true`, fails closed if attestation fails, fails closed if server returns plaintext SSE instead of `{"e2e_init": ...}` + `{"e2e": ...}`, and verifies `isE2eeProviderActive` blocks background plaintext egress.
 5. **`test/chutes_live_attestation_and_e2ee_test.dart` (opt-in live integration test):**
    - Gated by `CHUTES_API_KEY` env var; runs real `GET /v1/models`, `GET /e2e/instances/{chute_id}`, `GET /instances/{instance_id}/evidence`, full local Intel TDX + CRL + NVIDIA NRAS verification, and a live encrypted streaming chat completion.
+
+### Host checks
+
+[`test/chutes_e2ee_test.dart`](../test/chutes_e2ee_test.dart) covers the NIST ML-KEM-768 vectors, request and response interoperability, exact `REPORTDATA` binding, nonce leasing, and failure handling for unsafe models, changed pins, plaintext, tampering, replay, and truncation. The existing Venice suite covers the shared TDX verifier, Intel CRLs, and NVIDIA JWT verification.
+
+Run `flutter test test/chutes_e2ee_test.dart` for offline regressions. To run the opt-in live checks, load a fresh temporary Chutes key into the test process environment, set `CHUTES_E2EE_LIVE=1`, and run the same command. Set `CHUTES_E2EE_MODEL` to use the same confidential model as the Android run. The live cases check non-streaming chat, streaming chat, and the signed and nonce-bound NVIDIA GPU verdict. The GPU case uses attestation endpoints and sends no prompt.
+
+### Android live verification
+
+Use a supported Android device with USB debugging and internet access. Use a fresh temporary Chutes key with access to confidential inference. Follow the [Android local-dev build instructions](../README.md#android-local-dev-build-isolated-dev-package) and the repository release runbook for the build prerequisites. Use the isolated `com.gabirodz.sanctum.dev` APK produced by `ANDROID_DEBUG_SIGNING=true ./build_android.sh`. Identify the device with `adb devices -l`, then install the script's local-dev APK with `adb -s <serial> install -r <local-dev-apk>`.
+
+Enter the key in the app's AI configuration. Keep it out of the APK, command-line arguments, logs, and test records. Use a disposable dev vault and the synthetic prompt “Reply with the word hello.”
+
+| Check | Expected Android result |
+| --- | --- |
+| Configure Chutes | Select **Chutes AI (E2EE)**. Fetch models, choose a confidential model, and run **Test Connection**. A successful check verifies Intel TDX, the PCK chain, CRLs, and instance-key binding. |
+| Streaming chat | Enable streaming and send the synthetic prompt. Text arrives and the badge reads **Encrypted reply**. |
+| Non-streaming chat | Disable streaming and send the same prompt. The reply arrives and the badge reads **Encrypted reply**. |
+| NVIDIA GPU | Immediately after a successful reply, open **Chutes enclave security** from the chat shield and record the instance ID. Select **Verify NVIDIA GPU** for that instance. Leave **Verify enclave** untouched during this check because it may select a different replica. Expect **NVIDIA GPU verified**. Record a failure if the instance returns no GPU evidence or verification fails. |
+| Pin persistence | Note the fingerprint, fully close the dev app, reopen and unlock it, then verify the same model. The remembered workload fingerprint matches even if the replica changes. If Chutes reports a real fingerprint change during testing, confirm sending stays blocked pending review. The offline changed-pin case covers this branch when there is no live drift. |
+| Fail-closed model selection | Enter a model ID that is absent from the confidential catalog and try Test Connection. Expect a confidential-model error. A synthetic chat attempt should fail without an assistant reply. Restore the confirmed confidential model afterward. |
+| Automatic retrieval | Configure a remote embedding endpoint. Test vector RAG, Data Bank semantic reranking, and Story memory semantic search in separate runs with synthetic text. For each run, check the external-call audit or the embedding endpoint's request log and confirm there was no embedding request. Seed Data Bank and Story with matching local text and confirm it still appears in the assembled context. |
+| Manual side-feature egress | Open a configured remote TTS, STT, or image-generation action, including `/imagine`, with Chutes active. Confirm the warning appears and cancelling stops the request. |
+
+Record the code revision, APK SHA-256, Android version and device model, chosen Chutes model, and pass/fail status per row. Record hardware and stream outcomes as text. Clear the key from the dev app after testing. Desktop live results can help diagnose transport issues. The Android rows record device verification.

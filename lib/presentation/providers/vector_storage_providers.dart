@@ -1,7 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:native_tavern/core/security/vault_secret_settings_store.dart';
-import 'package:native_tavern/core/security/venice_egress_guard.dart';
+import 'package:native_tavern/core/security/e2ee_egress_guard.dart';
 import 'package:native_tavern/core/services/initialization_service.dart';
 import 'package:native_tavern/data/database/database.dart';
 import 'package:native_tavern/data/models/vector_storage.dart';
@@ -442,9 +442,9 @@ final ragContextProvider =
           userExplicitlyAllowedEgress: false,
         )) {
       ref.read(ragVeniceEgressNoticeProvider.notifier).state =
-          'Automatic RAG retrieval was skipped because Venice E2EE is active '
+          'Automatic RAG retrieval was skipped because ${llmConfig.provider.e2eeProviderLabel} E2EE is active '
           'and ${settings.embeddingProvider.displayName} embeddings would send '
-          'chat text in plaintext outside the Venice TEE.';
+          'chat text in plaintext outside the enclave.';
       return null;
     }
 

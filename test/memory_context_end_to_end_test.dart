@@ -11,12 +11,14 @@ import 'package:native_tavern/data/database/database.dart';
 import 'package:native_tavern/data/models/character.dart' as models;
 import 'package:native_tavern/data/models/chat.dart';
 import 'package:native_tavern/data/models/long_term_memory.dart';
+import 'package:native_tavern/data/models/vector_storage.dart';
 import 'package:native_tavern/data/repositories/character_repository.dart';
 import 'package:native_tavern/data/repositories/chat_repository.dart';
 import 'package:native_tavern/data/repositories/group_repository.dart';
 import 'package:native_tavern/data/repositories/world_info_repository.dart';
 import 'package:native_tavern/domain/repositories/long_term_memory_repository.dart';
 import 'package:native_tavern/domain/services/chat_generation_pipeline.dart';
+import 'package:native_tavern/domain/services/embedding_service.dart';
 import 'package:native_tavern/domain/services/llm_service.dart';
 import 'package:native_tavern/domain/services/long_term_memory_context_service.dart';
 import 'package:native_tavern/l10n/generated/app_localizations.dart';
@@ -39,6 +41,7 @@ void main() {
   late LongTermMemoryRepository memoryRepository;
   late WorldInfoRepository worldInfoRepository;
   late _RecordingLLMService llmService;
+  late _RecordingEmbeddingService embedder;
   late ProviderContainer container;
   late List<String> ragQueries;
 
@@ -52,6 +55,7 @@ void main() {
     characterRepository = CharacterRepository(database, dataDirectory.path);
     worldInfoRepository = WorldInfoRepository(database);
     llmService = _RecordingLLMService();
+    embedder = _RecordingEmbeddingService();
     ragQueries = [];
     container = ProviderContainer(
       overrides: [
@@ -60,6 +64,7 @@ void main() {
         characterRepositoryProvider.overrideWithValue(characterRepository),
         chatRepositoryProvider.overrideWithValue(chatRepository),
         llmServiceProvider.overrideWithValue(llmService),
+        embeddingServiceProvider.overrideWithValue(embedder),
         sharedPreferencesProvider.overrideWithValue(preferences),
         ragContextProvider.overrideWithValue((query) async {
           ragQueries.add(query);
@@ -96,6 +101,40 @@ void main() {
     container.dispose();
     await database.close();
     dataDirectory.deleteSync(recursive: true);
+  });
+
+  test(
+      'Venice and Chutes use local memory search with remote embeddings enabled',
+      () async {
+    final settings = container.read(appSettingsProvider.notifier);
+    settings.updateMemoryContext(true);
+    settings.updateMemorySemanticSearch(true);
+    final notifier = container.read(activeChatProvider.notifier);
+    final chatId = (await notifier.createChat('character-1'))!;
+    await memoryRepository.create(
+      _memory(
+        id: 'private-memory',
+        scope: MemoryScope.character('character-1'),
+        content: 'Orchid memory marker',
+      ),
+    );
+
+    final pipeline = container.read(chatGenerationPipelineProvider);
+    for (final provider in [LLMProvider.venice, LLMProvider.chutes]) {
+      final session = pipeline.startSession(
+        chatId: chatId,
+        characterId: 'character-1',
+        mode: ChatGenerationMode.send,
+        config: _config.copyWith(provider: provider),
+      );
+      final assembly = await session.assemble(const [
+        {'role': 'user', 'content': 'orchid'},
+      ]);
+      session.close();
+      expect(
+          _requestContains(assembly.messages, 'Orchid memory marker'), isTrue);
+      expect(embedder.calls, 0);
+    }
   });
 
   test('summary, lorebook, RAG, memory, and current chat keep their order',
@@ -448,6 +487,21 @@ final class _RecordingLLMService extends LLMService {
       for (final message in messages) Map<String, dynamic>.from(message),
     ]);
     return const LLMResponse(content: 'Recorded response.');
+  }
+}
+
+final class _RecordingEmbeddingService extends EmbeddingService {
+  var calls = 0;
+
+  @override
+  Future<List<List<double>>> embedBatch(
+    List<String> texts,
+    VectorStorageSettings settings,
+  ) async {
+    calls++;
+    return [
+      for (final _ in texts) [1, 0]
+    ];
   }
 }
 

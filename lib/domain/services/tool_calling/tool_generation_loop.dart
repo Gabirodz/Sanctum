@@ -263,7 +263,11 @@ final class ToolGenerationLoop {
         const OpenAiToolCallingAdapter(),
       // Venice is always E2EE and disables unencrypted native tool calling (I-7);
       // returning null lets the caller fall through to the encrypted stream.
-      LLMProvider.venice || LLMProvider.ollama || LLMProvider.koboldCpp => null,
+      LLMProvider.venice ||
+      LLMProvider.chutes ||
+      LLMProvider.ollama ||
+      LLMProvider.koboldCpp =>
+        null,
     };
   }
 

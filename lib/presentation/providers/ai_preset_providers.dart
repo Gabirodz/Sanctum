@@ -43,6 +43,8 @@ class PresetProviderSwitchInfo {
     required this.targetProvider,
   });
 
+  bool get disablesE2ee => currentProvider.isE2ee && !targetProvider.isE2ee;
+
   bool get switchesAwayFromVenice =>
       currentProvider == LLMProvider.venice &&
       targetProvider != LLMProvider.venice;

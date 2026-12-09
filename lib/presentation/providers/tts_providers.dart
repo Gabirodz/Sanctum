@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:native_tavern/core/security/vault_secret_settings_store.dart';
-import 'package:native_tavern/core/security/venice_egress_guard.dart';
+import 'package:native_tavern/core/security/e2ee_egress_guard.dart';
 import 'package:native_tavern/core/services/initialization_service.dart';
 import 'package:native_tavern/data/database/database.dart';
 import 'package:native_tavern/domain/services/tts_service.dart';
@@ -346,8 +346,8 @@ final ttsSpeakProvider = Provider<TTSSpeakAction>((ref) {
       )) {
         ref.read(ttsAutoPlayVeniceEgressNoticeProvider.notifier).state =
             'Remote TTS (${settings.provider.displayName}) was skipped because '
-            'Venice E2EE is active and would send decrypted chat text in '
-            'plaintext outside the Venice TEE.';
+            '${llmConfig.provider.e2eeProviderLabel} E2EE is active and would send decrypted chat text in '
+            'plaintext outside the ${llmConfig.provider.e2eeProviderLabel} TEE.';
         return;
       }
     }

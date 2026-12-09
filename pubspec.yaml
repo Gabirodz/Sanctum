@@ -49,6 +49,8 @@ dependencies:
   charset: ^2.0.1
   crypto: ^3.0.7
   pointycastle: ^4.0.0
+  pqcrypto: 0.4.5
+  cryptography: ^2.9.0
   html: ^0.15.6
   markdown: ^7.3.0
   pdfrx: ^3.2.0

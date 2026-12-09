@@ -156,6 +156,37 @@ void main() {
     );
   });
 
+  test('encrypted chat uses local search without calling remote reranking',
+      () async {
+    final repository = _SearchRepository({
+      'compass': [_result('local-first', 'document-a', rank: -10)],
+    });
+    var calls = 0;
+    final service = DataBankContextService(
+      repository: repository,
+      embedBatch: (_, __) async {
+        calls++;
+        return [
+          [1, 0],
+          [1, 0]
+        ];
+      },
+      canEmbedLocally: (_) => false,
+    );
+    final payload = await service.retrieve(
+      request: _request(const [
+        {'role': 'user', 'content': 'compass'},
+      ], requiresE2ee: true)
+          .copyWith(availableContributionTokens: 1024),
+      settings: const DataBankContextSettings(semanticRerankingEnabled: true),
+      embeddingSettings: const VectorStorageSettings(),
+    );
+
+    expect(calls, 0);
+    expect(payload.snapshot.mode, DataBankRetrievalMode.localFts);
+    expect(payload.snapshot.sources.single.citation.chunkId, 'local-first');
+  });
+
   test('assembled source text stays inside the contributor token budget',
       () async {
     final repository = _SearchRepository({
@@ -262,7 +293,8 @@ const _config = LLMConfig(
   autoSummarizeEnabled: false,
 );
 
-ChatContextRequest _request(List<ChatMessageMap> messages) {
+ChatContextRequest _request(List<ChatMessageMap> messages,
+    {bool requiresE2ee = false}) {
   return ChatContextRequest(
     sessionId: 'session-1',
     chatId: 'chat-1',
@@ -272,6 +304,7 @@ ChatContextRequest _request(List<ChatMessageMap> messages) {
     inputTokenBudget: 4096,
     availableContributionTokens: 2048,
     cancellationToken: ChatCancellationToken(),
+    requiresE2ee: requiresE2ee,
   );
 }
 

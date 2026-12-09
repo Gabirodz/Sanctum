@@ -29,6 +29,26 @@ void main() {
 
   group('R5: AI preset secret stripping, HTTPS endpoint confirmation, and no cross-host key reuse',
       () {
+    for (final provider in [LLMProvider.venice, LLMProvider.chutes]) {
+      test('manual URL edits keep ${provider.name} keys on the original endpoint',
+          () async {
+        SharedPreferences.setMockInitialValues(<String, Object>{});
+        final prefs = await SharedPreferences.getInstance();
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        final notifier = LLMConfigNotifier(prefs, db);
+        await notifier.updateProvider(provider);
+        notifier.updateApiKey('test-credential');
+        notifier.updateApiUrl('${notifier.state.apiUrl}/');
+        expect(notifier.state.apiKey, 'test-credential');
+        notifier.updateApiUrl('https://different.example');
+        await notifier.flushPersistence();
+        expect(notifier.state.apiKey, isEmpty);
+        final saved = await notifier.getAllProviderConfigs(includeSecrets: true);
+        expect(saved[provider.name]?['apiKey'], isEmpty);
+      });
+    }
+
     test('getAllProviderConfigs omits apiKey by default and AIPreset strips secrets on serialize/export/import',
         () async {
       SharedPreferences.setMockInitialValues(<String, Object>{});

@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:native_tavern/core/security/venice_egress_guard.dart';
+import 'package:native_tavern/core/security/e2ee_egress_guard.dart';
 import 'package:native_tavern/data/models/vector_storage.dart';
 import 'package:native_tavern/presentation/providers/settings_providers.dart';
 import 'package:native_tavern/presentation/providers/vector_storage_providers.dart';
@@ -35,8 +35,9 @@ class VectorStorageSettingsScreen extends ConsumerWidget {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          if (isVeniceE2eeActive(chatConfig))
-            buildVeniceEgressWarningBanner(
+          if (isE2eeProviderActive(chatConfig))
+            buildE2eeEgressWarningBanner(
+              providerLabel: chatConfig.provider.e2eeProviderLabel,
               featureName:
                   'Embeddings / RAG (${settings.embeddingProvider.displayName})',
               destinationLabel: settings.embeddingEndpoint?.isNotEmpty == true
@@ -254,9 +255,10 @@ class VectorStorageSettingsScreen extends ConsumerWidget {
                     final l10n = AppLocalizations.of(context);
                     final embedder = ref.read(embeddingServiceProvider);
                     if (isRemoteEmbeddingSettings(settings, embedder) &&
-                        isVeniceE2eeActive(chatConfig)) {
-                      final confirmed = await confirmVenicePlaintextEgress(
+                        isE2eeProviderActive(chatConfig)) {
+                      final confirmed = await confirmE2eePlaintextEgress(
                         context,
+                        providerLabel: chatConfig.provider.e2eeProviderLabel,
                         featureName:
                             'Embeddings / RAG (${settings.embeddingProvider.displayName})',
                         destinationLabel:

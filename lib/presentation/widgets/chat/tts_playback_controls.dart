@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:native_tavern/core/security/venice_egress_guard.dart';
+import 'package:native_tavern/core/security/e2ee_egress_guard.dart';
 import 'package:native_tavern/presentation/providers/settings_providers.dart';
 import 'package:native_tavern/presentation/providers/tts_providers.dart';
 import 'package:native_tavern/presentation/theme/app_theme.dart';
@@ -61,9 +61,11 @@ class ChatTTSMessageButton extends ConsumerWidget {
           final ttsSettings = ref.read(ttsSettingsProvider);
           var allowEgress = false;
           if (isRemoteTtsSettings(ttsSettings) &&
-              isVeniceE2eeActive(ref.read(llmConfigProvider))) {
-            allowEgress = await confirmVenicePlaintextEgress(
+              isE2eeProviderActive(ref.read(llmConfigProvider))) {
+            allowEgress = await confirmE2eePlaintextEgress(
               context,
+              providerLabel:
+                  ref.read(llmConfigProvider).provider.e2eeProviderLabel,
               featureName: 'Remote TTS (${ttsSettings.provider.displayName})',
               destinationLabel: ttsSettings.apiEndpoint?.isNotEmpty == true
                   ? ttsSettings.apiEndpoint

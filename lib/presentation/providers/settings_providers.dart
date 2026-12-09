@@ -99,6 +99,8 @@ class LLMConfigNotifier extends StateNotifier<LLMConfig> {
         return 'https://open.bigmodel.cn/api/paas/v4';
       case LLMProvider.miniMax:
         return 'https://api.minimaxi.com/v1';
+      case LLMProvider.chutes:
+        return LLMConfig.defaultApiUrlForProvider(provider);
       case LLMProvider.venice:
         return 'https://api.venice.ai/api/v1';
       case LLMProvider.openAICompatible:
@@ -133,6 +135,8 @@ class LLMConfigNotifier extends StateNotifier<LLMConfig> {
         return 'glm-5';
       case LLMProvider.miniMax:
         return 'MiniMax-M2';
+      case LLMProvider.chutes:
+        return '';
       case LLMProvider.venice:
         return 'e2ee-qwen3-6-35b-a3b';
       case LLMProvider.openAICompatible:
@@ -406,7 +410,10 @@ class LLMConfigNotifier extends StateNotifier<LLMConfig> {
 
   void updateApiUrl(String apiUrl) {
     final normalized = _normalizeApiUrl(state.provider, apiUrl);
-    state = state.copyWith(apiUrl: normalized);
+    state = state.copyWith(
+      apiUrl: normalized,
+      apiKey: _sameEndpoint(state.apiUrl, normalized) ? state.apiKey : '',
+    );
     _enqueuePersistence(providerConfig: true);
   }
 
@@ -1535,6 +1542,9 @@ class ModelFetchNotifier extends StateNotifier<ModelFetchState> {
           case LLMProvider.moonshot:
           case LLMProvider.zai:
           case LLMProvider.miniMax:
+          case LLMProvider.chutes:
+            message = 'No confidential Chutes models are available.';
+            break;
           case LLMProvider.venice:
           case LLMProvider.openAICompatible:
           case LLMProvider.openai:

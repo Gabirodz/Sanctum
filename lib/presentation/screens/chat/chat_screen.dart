@@ -40,7 +40,7 @@ import 'package:native_tavern/presentation/providers/rpg_chat_providers.dart';
 import 'package:native_tavern/presentation/providers/settings_providers.dart';
 import 'package:native_tavern/presentation/providers/story_providers.dart';
 import 'package:native_tavern/core/security/bounded_zip.dart';
-import 'package:native_tavern/core/security/venice_egress_guard.dart';
+import 'package:native_tavern/core/security/e2ee_egress_guard.dart';
 import 'package:native_tavern/presentation/providers/tts_providers.dart';
 import 'package:native_tavern/presentation/providers/vector_storage_providers.dart';
 import 'package:native_tavern/presentation/providers/world_info_providers.dart';
@@ -70,7 +70,7 @@ import 'package:native_tavern/presentation/widgets/chat/visual_novel_message_vie
 import 'package:native_tavern/presentation/widgets/chat/tts_playback_controls.dart';
 import 'package:native_tavern/presentation/widgets/chat/tool_activity_panel.dart';
 import 'package:native_tavern/presentation/widgets/chat/sprite_display.dart';
-import 'package:native_tavern/presentation/widgets/chat/venice_security_inspector_sheet.dart';
+import 'package:native_tavern/presentation/widgets/chat/e2ee_security_badge.dart';
 import 'package:native_tavern/presentation/widgets/common/export_passphrase_dialogs.dart';
 import 'package:native_tavern/presentation/widgets/live2d/live2d_character_view.dart';
 import 'package:native_tavern/presentation/widgets/live2d/live2d_stage_gestures.dart';
@@ -736,6 +736,21 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       return;
     }
 
+    final provider = ref.read(llmConfigProvider).provider;
+    if (provider.isE2ee) {
+      final confirmed = await confirmE2eePlaintextEgress(
+        context,
+        providerLabel: provider.e2eeProviderLabel,
+        featureName: l10n.imageGeneration,
+        destinationLabel: settings.provider.displayName,
+      );
+      if (!confirmed ||
+          !mounted ||
+          ref.read(imageGenSettingsProvider) != settings) {
+        return;
+      }
+    }
+
     _showSnackBar(l10n.imageGeneration);
     final result =
         await ref.read(imageGenStateProvider.notifier).generate(request);
@@ -1039,7 +1054,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       case ChatTTSActionKind.stop:
         unawaited(ref.read(ttsStopProvider)(ownerId: widget.chatId));
       case ChatTTSActionKind.speak:
-        // UC1-2: Never silently stream decrypted Venice E2EE replies to a
+        // UC1-2: Never silently stream decrypted E2EE replies to a
         // remote TTS API via autoPlay.
         if (isRemoteTtsSettings(ttsSettings) &&
             shouldBlockAutomaticPlaintextEgress(
@@ -1050,7 +1065,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
               ref.read(ttsAutoPlayVeniceEgressNoticeProvider) != null;
           final note =
               'Auto-play TTS (${ttsSettings.provider.displayName}) was paused '
-              'to prevent sending decrypted Venice E2EE replies in plaintext.';
+              'to prevent sending decrypted E2EE replies in plaintext.';
           ref.read(ttsAutoPlayVeniceEgressNoticeProvider.notifier).state = note;
           if (!alreadyNotified && mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
@@ -1359,16 +1374,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             tooltip: l10n.regenerate,
             onPressed: _regenerateMessage,
           ),
-        if (llmConfig.provider == LLMProvider.venice)
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 4),
-            child: Center(
-              child: VeniceSecurityBadge(
-                // The Venice provider is E2EE-only.
-                isE2eeModelHint: true,
-                onTap: () => VeniceSecurityInspectorSheet.show(context),
-              ),
-            ),
+        if (llmConfig.provider.isE2ee)
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 4),
+            child: Center(child: E2eeSecurityBadge()),
           ),
         AdaptivePopupMenuButton<String>(
           itemBuilder: (context) => [
@@ -1956,10 +1965,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   final ttsSettings = ref.read(ttsSettingsProvider);
                   var allowEgress = false;
                   if (isRemoteTtsSettings(ttsSettings) &&
-                      isVeniceE2eeActive(config)) {
+                      isE2eeProviderActive(config)) {
                     if (!mounted) return;
-                    allowEgress = await confirmVenicePlaintextEgress(
+                    allowEgress = await confirmE2eePlaintextEgress(
                       this.context,
+                      providerLabel: config.provider.e2eeProviderLabel,
                       featureName:
                           'Remote TTS (${ttsSettings.provider.displayName})',
                       destinationLabel: ttsSettings.apiEndpoint?.isNotEmpty ==

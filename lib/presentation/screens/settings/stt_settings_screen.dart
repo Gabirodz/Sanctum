@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:native_tavern/core/security/venice_egress_guard.dart';
+import 'package:native_tavern/core/security/e2ee_egress_guard.dart';
 import 'package:native_tavern/domain/services/stt_service.dart';
 import 'package:native_tavern/l10n/generated/app_localizations.dart';
 import 'package:native_tavern/presentation/providers/settings_providers.dart';
@@ -20,7 +20,7 @@ class STTSettingsScreen extends ConsumerWidget {
     final available = ref.watch(sttAvailableProvider);
     final l10n = AppLocalizations.of(context);
     final showVeniceEgressWarning =
-        isVeniceE2eeActive(llmConfig) && settings.provider.isRemote;
+        isE2eeProviderActive(llmConfig) && settings.provider.isRemote;
 
     return Scaffold(
       appBar: AppBar(
@@ -43,7 +43,8 @@ class STTSettingsScreen extends ConsumerWidget {
         padding: const EdgeInsets.all(16),
         children: [
           if (showVeniceEgressWarning)
-            buildVeniceEgressWarningBanner(
+            buildE2eeEgressWarningBanner(
+              providerLabel: llmConfig.provider.e2eeProviderLabel,
               featureName:
                   'Remote Speech-to-Text (${settings.provider.displayName})',
               destinationLabel: settings.effectiveEndpoint,

@@ -84,6 +84,7 @@ class ChatContextRequest {
     required this.inputTokenBudget,
     required this.availableContributionTokens,
     required this.cancellationToken,
+    this.requiresE2ee = false,
     int? conversationStartIndex,
     this.characterId,
     this.groupId,
@@ -103,6 +104,7 @@ class ChatContextRequest {
   final int availableContributionTokens;
   final int conversationStartIndex;
   final ChatCancellationToken cancellationToken;
+  final bool requiresE2ee;
   final Map<String, Object?> metadata;
 
   ChatContextRequest copyWith({
@@ -121,6 +123,7 @@ class ChatContextRequest {
           availableContributionTokens ?? this.availableContributionTokens,
       conversationStartIndex: conversationStartIndex,
       cancellationToken: cancellationToken,
+      requiresE2ee: requiresE2ee,
       metadata: metadata,
     );
   }
@@ -734,6 +737,7 @@ class ChatGenerationSession {
           ? immutableBase.length
           : resolvedConversationStartIndex,
       cancellationToken: cancellationToken,
+      requiresE2ee: config.provider.isE2ee,
       metadata: metadata,
     );
     _lastContextRequest = request;

@@ -3,8 +3,10 @@ import 'dart:math' as math;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:native_tavern/data/models/long_term_memory.dart';
 import 'package:native_tavern/data/models/persona.dart';
+import 'package:native_tavern/data/models/vector_storage.dart';
 import 'package:native_tavern/data/repositories/persona_repository.dart';
 import 'package:native_tavern/domain/services/chat_generation_pipeline.dart';
+import 'package:native_tavern/domain/services/embedding_service.dart';
 import 'package:native_tavern/domain/services/long_term_memory_context_service.dart';
 import 'package:native_tavern/data/repositories/chat_repository.dart';
 import 'package:native_tavern/domain/services/moment_service.dart';
@@ -36,8 +38,16 @@ final longTermMemoryContextContributorProvider =
         ref.read(appSettingsProvider).memorySemanticSearchEnabled,
     semanticThreshold: () =>
         ref.read(vectorStorageSettingsProvider).similarityThreshold,
-    semanticScorer: (query, candidates) =>
-        _scoreSemantically(ref, query, candidates),
+    semanticScorer: (request) {
+      final settings = ref.read(vectorStorageSettingsProvider);
+      final embedder = ref.read(embeddingServiceProvider);
+      if (request.requiresE2ee &&
+          isRemoteEmbeddingSettings(settings, embedder)) {
+        return null;
+      }
+      return (query, candidates) =>
+          _scoreSemantically(embedder, settings, query, candidates);
+    },
     includeMemory: (request, memory) async {
       if (MomentService.isMomentsKnowledgeMemory(memory)) {
         if (!ref.read(appSettingsProvider).momentsEnabled) return false;
@@ -235,12 +245,12 @@ Future<Persona?> _resolvePersona(Ref ref, ChatContextRequest request) async {
 }
 
 Future<Map<String, double>> _scoreSemantically(
-  Ref ref,
+  EmbeddingService embedder,
+  VectorStorageSettings settings,
   String query,
   List<LongTermMemory> candidates,
 ) async {
-  final settings = ref.read(vectorStorageSettingsProvider);
-  final embeddings = await ref.read(embeddingServiceProvider).embedBatch([
+  final embeddings = await embedder.embedBatch([
     query,
     ...candidates.map((memory) => memory.content),
   ], settings);
