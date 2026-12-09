@@ -247,7 +247,7 @@ final class LongTermMemoryContextContributor extends ContextContributor {
     required int Function() tokenBudget,
     required bool Function() semanticEnabled,
     required double Function() semanticThreshold,
-    required MemorySemanticScorer semanticScorer,
+    required MemorySemanticScorer? Function(ChatContextRequest) semanticScorer,
     this.includeMemory,
     this.topK = 8,
   })  : _service = service,
@@ -266,7 +266,7 @@ final class LongTermMemoryContextContributor extends ContextContributor {
   final int Function() _tokenBudget;
   final bool Function() _semanticEnabled;
   final double Function() _semanticThreshold;
-  final MemorySemanticScorer _semanticScorer;
+  final MemorySemanticScorer? Function(ChatContextRequest) _semanticScorer;
   final Future<bool> Function(ChatContextRequest request, LongTermMemory memory)?
       includeMemory;
   final int topK;
@@ -294,7 +294,7 @@ final class LongTermMemoryContextContributor extends ContextContributor {
       scopes: scopes,
       topK: topK,
       semanticThreshold: _semanticThreshold(),
-      semanticScorer: _semanticEnabled() ? _semanticScorer : null,
+      semanticScorer: _semanticEnabled() ? _semanticScorer(request) : null,
     );
     request.cancellationToken.throwIfCancelled();
 

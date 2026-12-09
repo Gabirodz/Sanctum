@@ -3,7 +3,12 @@ import 'dart:convert';
 import 'dart:developer' as developer;
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
+import 'package:native_tavern/domain/models/chutes_e2ee.dart';
 import 'package:native_tavern/domain/models/tool_calling.dart';
+import 'package:native_tavern/domain/services/chutes/chutes_e2ee_transport.dart';
+import 'package:native_tavern/domain/services/chutes/chutes_tee_service.dart';
+import 'package:native_tavern/domain/services/tee/tee_http.dart';
+import 'package:native_tavern/domain/services/tee/nvidia_nras_service.dart';
 import 'package:native_tavern/domain/models/venice_e2ee.dart';
 import 'package:native_tavern/domain/services/ai_data_sharing_consent_service.dart';
 import 'package:native_tavern/core/security/endpoint_security_policy.dart';
@@ -31,6 +36,11 @@ enum LLMProvider {
   zai,
   miniMax,
   venice,
+  chutes;
+
+  bool get isE2ee => this == venice || this == chutes;
+
+  String get e2eeProviderLabel => this == chutes ? 'Chutes' : 'Venice';
 }
 
 /// LLM Response with content and optional reasoning/thinking
@@ -523,6 +533,7 @@ class LLMConfig {
       LLMProvider.zai => 'https://open.bigmodel.cn/api/paas/v4',
       LLMProvider.miniMax => 'https://api.minimaxi.com/v1',
       LLMProvider.venice => 'https://api.venice.ai/api/v1',
+      LLMProvider.chutes => chutesControlEndpoint,
       LLMProvider.openAICompatible => 'http://localhost:8080/v1',
     };
   }
@@ -588,6 +599,11 @@ const String _veniceModelNotE2eeMessage =
 /// LLM Service for generating responses
 class LLMService {
   final Dio _dio;
+  late final ChutesE2eeTransport _chutes;
+  int _chutesGeneration = 0;
+  final _chutesTokens = <CancelToken>{};
+  final chutesSecurityState =
+      ValueNotifier<ChutesSecurityState>(const ChutesSecurityState());
   final ContextWindowService _contextWindowService = ContextWindowService();
 
   /// Live cryptographic & attestation state for Venice AI connections.
@@ -654,6 +670,8 @@ class LLMService {
     VeniceTofuPinStore? veniceTofuPinStore,
     VeniceIntelCrlStore? veniceIntelCrlStore,
     bool? enforceIntelCrl,
+    VeniceTofuPinStore? chutesTofuPinStore,
+    @visibleForTesting ChutesTeeService? chutesTeeService,
   })  : _dio = dio ?? Dio(BaseOptions(followRedirects: false)),
         _veniceTrustedRootFingerprints = veniceTrustedRootFingerprints,
         _veniceVerificationClock = veniceVerificationClock,
@@ -663,6 +681,18 @@ class LLMService {
             veniceIntelCrlStore ?? MemoryVeniceIntelCrlStore(),
         _enforceIntelCrl =
             enforceIntelCrl ?? (veniceTrustedRootFingerprints == null) {
+    final clock = () => DateTime.now().toUtc();
+    _chutes = ChutesE2eeTransport(
+      _dio,
+      chutesTeeService ??
+          ChutesTeeService(
+            _dio,
+            _veniceIntelCrlStore,
+            chutesTofuPinStore ?? MemoryVeniceTofuPinStore(),
+            clock,
+          ),
+      clock,
+    );
     _dio.interceptors.add(ExternalCallAuditInterceptor(
       repository: auditRepository,
       capabilityId: 'llm',
@@ -740,13 +770,15 @@ class LLMService {
 
   /// Fetches and caches Venice model capabilities from `GET /models`.
   Future<List<VeniceModelCapabilities>> fetchVeniceModelCapabilities(
-    LLMConfig config,
-  ) async {
+    LLMConfig config, {
+    CancelToken? cancelToken,
+  }) async {
     final baseUrl = _normalizeBaseUrl(config.apiUrl);
     final models = await VeniceTeeService.fetchModelCapabilities(
       _dio,
       apiUrl: config.apiUrl,
       apiKey: config.apiKey,
+      cancelToken: cancelToken,
     );
     if (_veniceCapabilitiesBaseUrl != baseUrl) {
       _veniceModelCapabilities.clear();
@@ -779,6 +811,7 @@ class LLMService {
   Future<VeniceAttestationResult> verifyVeniceEnclave(
     LLMConfig config, {
     bool updateSharedState = true,
+    CancelToken? cancelToken,
   }) async {
     // Venice E2EE is always strict: only a locally verified chain passes.
     const requireVerifiedChain = true;
@@ -835,6 +868,7 @@ class LLMService {
         verificationTime: _veniceVerificationClock?.call(),
         requireVerifiedChain: requireVerifiedChain,
         pinPolicy: _venicePinPolicy,
+        cancelToken: cancelToken,
       );
       VeniceAttestationResult attestation;
       if (isE2eeTarget) {
@@ -927,6 +961,7 @@ class LLMService {
 
         // S6 TOFU measurement pinning: remember first-use MRTD/RTMR set and
         // fail closed on any subsequent change until explicitly accepted.
+        if (cancelToken?.cancelError case final error?) throw error;
         final observed = VeniceEnclaveMeasurements.fromParsedQuote(
           attestation.parsedTdxQuote!,
         );
@@ -1158,6 +1193,7 @@ class LLMService {
     required bool updateSharedState,
     bool allowSameRequestReverify = false,
     bool Function()? isStillLatest,
+    CancelToken? cancelToken,
   }) async {
     VeniceSignatureVerificationResult result;
     try {
@@ -1174,6 +1210,7 @@ class LLMService {
             record.expectedCombinedReasoningContentHash,
         expectedRawResponseHash: record.expectedRawResponseHash,
         allowSameRequestReverify: allowSameRequestReverify,
+        cancelToken: cancelToken,
       );
     } catch (e) {
       result = VeniceSignatureVerificationResult(
@@ -1418,6 +1455,7 @@ class LLMService {
 
   /// Abort all currently active requests, if any.
   void cancelActiveRequest() {
+    clearChutesSecurity();
     final tokens = List<CancelToken>.of(_activeCancelTokens);
     _activeCancelTokens.clear();
     for (final token in tokens) {
@@ -1487,6 +1525,7 @@ class LLMService {
           adapter,
           cancellationToken,
         ),
+      LLMProvider.chutes ||
       LLMProvider.ollama ||
       LLMProvider.koboldCpp =>
         throw const ToolProtocolException(
@@ -2125,6 +2164,9 @@ class LLMService {
     List<Map<String, dynamic>> messages,
     LLMConfig config,
   ) async {
+    if (config.provider == LLMProvider.chutes) {
+      ChutesE2eeTransport.validateTextMessages(messages);
+    }
     final response = await _generateWithReasoningRaw(messages, config);
     // Fallback: extract inline <think> blocks for providers without
     // structured reasoning fields (local models, R1 via compatible APIs)
@@ -2182,6 +2224,9 @@ class LLMService {
         .messages;
     messages = _mergeConsecutiveRoles(messages, config);
     switch (config.provider) {
+      case LLMProvider.chutes:
+        final chunk = await _generateChutes(messages, config, stream: false).single;
+        return LLMResponse(content: chunk.content ?? '', reasoning: chunk.reasoning);
       case LLMProvider.deepSeek:
       case LLMProvider.qwen:
       case LLMProvider.siliconFlow:
@@ -2224,6 +2269,9 @@ class LLMService {
     List<Map<String, dynamic>> messages,
     LLMConfig config,
   ) async* {
+    if (config.provider == LLMProvider.chutes) {
+      ChutesE2eeTransport.validateTextMessages(messages);
+    }
     final parser = ThinkTagParser();
     try {
       await for (final chunk
@@ -2281,6 +2329,8 @@ class LLMService {
         .messages;
     messages = _mergeConsecutiveRoles(messages, config);
     switch (config.provider) {
+      case LLMProvider.chutes:
+        return _generateChutes(messages, config, stream: true);
       case LLMProvider.deepSeek:
       case LLMProvider.qwen:
       case LLMProvider.siliconFlow:
@@ -2307,16 +2357,25 @@ class LLMService {
   /// Test connection to the API
   /// Returns a success message or throws an exception with error details
   Future<String> testConnection(LLMConfig config) async {
-    _log('Testing connection to ${config.provider.name} at ${config.apiUrl}');
-    final maskedKey = config.apiKey.isEmpty
-        ? '(empty)'
-        : config.apiKey.length >= 8
-            ? '${config.apiKey.substring(0, 8)}...'
-            : '***';
-    _log('API Key: $maskedKey');
+    if (config.provider != LLMProvider.chutes) {
+      _log('Testing connection to ${config.provider.name} at ${config.apiUrl}');
+    }
 
     try {
       switch (config.provider) {
+        case LLMProvider.chutes:
+          if (config.model.trim().isEmpty) {
+            final models = await fetchChutesModelCapabilities(config);
+            if (models.isEmpty) {
+              throw const ChutesE2eeSecurityException(
+                'empty_catalog',
+                'No confidential Chutes models are available.',
+              );
+            }
+            return 'Found ${models.length} confidential models. Select a model to verify its enclave.';
+          }
+          await verifyChutesEnclave(config);
+          return 'Chutes Intel TDX enclave verified for ${config.model}.';
         case LLMProvider.venice:
           if (config.apiKey.isEmpty) {
             _log('Error: API key is empty');
@@ -2666,6 +2725,9 @@ class LLMService {
 
     try {
       switch (config.provider) {
+        case LLMProvider.chutes:
+          final models = await fetchChutesModelCapabilities(config);
+          return models.map((model) => model.id).toList()..sort();
         case LLMProvider.venice:
           _log(
               'Fetching Venice models and capabilities from ${config.apiUrl}/models');
@@ -2980,6 +3042,223 @@ class LLMService {
             'min_p': config.minP,
         },
       };
+
+  Future<List<ChutesModelCapabilities>> fetchChutesModelCapabilities(
+    LLMConfig config,
+  ) async {
+    final token = _newCancelToken();
+    _chutesTokens.add(token);
+    try {
+      return await _chutes.models(
+        ChutesEndpoints(config.apiUrl),
+        config.apiKey,
+        cancelToken: token,
+      );
+    } catch (error) {
+      throw _sanitizeChutesError(error);
+    } finally {
+      if (!token.isCancelled) token.cancel();
+      _chutesTokens.remove(token);
+      _releaseCancelToken(token);
+    }
+  }
+
+  void clearChutesSecurity() {
+    _chutesGeneration++;
+    for (final token in _chutesTokens) {
+      token.cancel();
+    }
+    _chutesTokens.clear();
+    _chutes.clear();
+    chutesSecurityState.value = const ChutesSecurityState();
+  }
+
+  Future<void> verifyChutesEnclave(LLMConfig config) async {
+    final generation = ++_chutesGeneration;
+    final token = _newCancelToken();
+    _chutesTokens.add(token);
+    chutesSecurityState.value = const ChutesSecurityState(
+      status: ChutesSecurityStatus.verifying,
+    );
+    ChutesAttestation? attestation;
+    try {
+      attestation = await _chutes.verify(
+        endpoints: ChutesEndpoints(config.apiUrl),
+        apiKey: config.apiKey,
+        modelId: config.model,
+        cancelToken: token,
+      );
+      if (attestation.pin.status == VeniceTofuPinStatus.changed) {
+        throw const ChutesE2eeSecurityException(
+          'enclave_code_changed',
+          'The Chutes enclave measurements changed. Review the new fingerprint.',
+        );
+      }
+      _setChutesState(generation, ChutesSecurityStatus.attested, attestation);
+    } catch (error) {
+      final safe = _sanitizeChutesError(error);
+      _setChutesState(generation, ChutesSecurityStatus.failed, attestation, error: safe.toString());
+      throw safe;
+    } finally {
+      if (!token.isCancelled) token.cancel();
+      _chutesTokens.remove(token);
+      _releaseCancelToken(token);
+    }
+  }
+
+  Future<void> acceptChangedChutesEnclave(
+    LLMConfig config,
+    ChutesAttestation proposed,
+  ) async {
+    if (!identical(chutesSecurityState.value.attestation, proposed) ||
+        config.provider != LLMProvider.chutes ||
+        config.model != proposed.modelId ||
+        ChutesEndpoints(config.apiUrl).control != proposed.endpoint ||
+        proposed.pin.status != VeniceTofuPinStatus.changed) {
+      throw const ChutesE2eeSecurityException(
+        'stale_enclave_change',
+        'Verify the selected Chutes enclave again before approving a fingerprint.',
+      );
+    }
+    final generation = _chutesGeneration;
+    await _chutes.tee.acceptPin(ChutesEndpoints(config.apiUrl), proposed);
+    if (_chutesGeneration == generation) await verifyChutesEnclave(config);
+  }
+
+  Future<void> verifyChutesGpu() async {
+    final current = chutesSecurityState.value;
+    final payload = current.attestation?.gpuEvidence;
+    if (payload == null) {
+      throw const ChutesE2eeSecurityException(
+        'missing_gpu_evidence',
+        'There is no NVIDIA evidence for this Chutes attestation.',
+      );
+    }
+    final result = await NvidiaNrasService.verify(_dio, payload, clientNonce: payload.nonce);
+    if (identical(current, chutesSecurityState.value)) {
+      chutesSecurityState.value = ChutesSecurityState(
+        status: current.status,
+        attestation: current.attestation,
+        gpu: result,
+        error: current.error,
+      );
+    }
+  }
+
+  void _setChutesState(
+    int generation,
+    ChutesSecurityStatus status,
+    ChutesAttestation? attestation, {
+    String? error,
+  }) {
+    if (_chutesGeneration != generation) return;
+    chutesSecurityState.value = ChutesSecurityState(
+      status: status, attestation: attestation, error: error,
+    );
+  }
+
+  Object _chutesNetworkError(DioException error) {
+    if (error.error is AiDataSharingConsentRequiredException) return error.error!;
+    final status = error.response?.statusCode;
+    return ChutesE2eeSecurityException(
+      'chutes_network_error',
+      status == null
+          ? 'The Chutes request could not be completed.'
+          : 'The Chutes request returned HTTP $status.',
+    );
+  }
+
+  Object _sanitizeChutesError(Object error) => switch (error) {
+        DioException() => _chutesNetworkError(error),
+        ChutesE2eeSecurityException() => error,
+        _ => const ChutesE2eeSecurityException(
+            'chutes_security_error',
+            'Chutes could not complete a verified encrypted session.',
+          ),
+      };
+
+  Stream<LLMStreamChunk> _generateChutes(
+    List<Map<String, dynamic>> messages,
+    LLMConfig config, {
+    required bool stream,
+  }) async* {
+    final generation = ++_chutesGeneration;
+    final token = _newCancelToken();
+    _chutesTokens.add(token);
+    ChutesAttestation? attestation;
+    _setChutesState(generation, ChutesSecurityStatus.verifying, null);
+    try {
+      final request = <String, dynamic>{
+        'model': config.model,
+        'messages': [
+          for (final message in messages)
+            {'role': message['role'], 'content': message['content']},
+        ],
+        'stream': stream,
+        ..._openAiCoreParameters(config),
+        if (config.stopSequences.isNotEmpty && config.sendsParameter(SamplerParameters.stop))
+          'stop': config.stopSequences,
+        if (config.seed != -1 && config.sendsParameter(SamplerParameters.seed))
+          'seed': config.seed,
+      };
+      final events = _chutes.invoke(
+        endpoints: ChutesEndpoints(config.apiUrl),
+        apiKey: config.apiKey,
+        modelId: config.model,
+        payload: request,
+        stream: stream,
+        cancelToken: token,
+        onAttestation: (value) => attestation = value,
+      );
+      await for (final event in events) {
+        final choices = event['choices'];
+        if (stream && choices is List<dynamic> && choices.isEmpty) continue;
+        final first = choices is List<dynamic> && choices.length == 1 ? choices.first : null;
+        final delta = first is Map<String, dynamic> ? first[stream ? 'delta' : 'message'] : null;
+        if (delta is! Map<String, dynamic> ||
+            delta['tool_calls'] != null ||
+            delta['function_call'] != null) {
+          throw const ChutesE2eeSecurityException(
+            'invalid_completion',
+            'Chutes returned an unsupported encrypted completion.',
+          );
+        }
+        final content = delta['content'];
+        final reasoning = delta['reasoning_content'] ?? delta['reasoning'];
+        if ((content != null && content is! String) ||
+            (reasoning != null && reasoning is! String)) {
+          throw const ChutesE2eeSecurityException(
+            'invalid_completion',
+            'Chutes returned an unsupported encrypted completion.',
+          );
+        }
+        if (!stream) _setChutesState(generation, ChutesSecurityStatus.verified, attestation);
+        if (stream && reasoning is String && reasoning.isNotEmpty) {
+          yield LLMStreamChunk(reasoning: reasoning, isReasoningChunk: true);
+        }
+        if (!stream || content is String && content.isNotEmpty) {
+          yield LLMStreamChunk(
+            content: content as String?,
+            reasoning: stream ? null : reasoning as String?,
+          );
+        }
+      }
+      _setChutesState(generation, ChutesSecurityStatus.verified, attestation);
+    } catch (error) {
+      if (token.isCancelled) return;
+      final safe = _sanitizeChutesError(error);
+      _setChutesState(generation, ChutesSecurityStatus.failed, attestation, error: safe.toString());
+      throw safe;
+    } finally {
+      if (!token.isCancelled) token.cancel();
+      _chutesTokens.remove(token);
+      _releaseCancelToken(token);
+      if (_chutesGeneration == generation &&
+          chutesSecurityState.value.status == ChutesSecurityStatus.verifying) {
+        _setChutesState(generation, ChutesSecurityStatus.idle, null);
+      }
+    }
+  }
 
   // OpenAI / OpenAI-compatible with reasoning support
   Future<LLMResponse> _generateOpenAIWithReasoning(
@@ -3723,6 +4002,20 @@ class LLMService {
     List<Map<String, dynamic>> messages,
     LLMConfig config,
   ) async* {
+    final token = _newCancelToken();
+    try {
+      yield* _runVeniceE2ee(messages, config, token);
+    } finally {
+      if (!token.isCancelled) token.cancel();
+      _releaseCancelToken(token);
+    }
+  }
+
+  Stream<LLMStreamChunk> _runVeniceE2ee(
+    List<Map<String, dynamic>> messages,
+    LLMConfig config,
+    CancelToken requestCancelToken,
+  ) async* {
     final requestSeq = ++_veniceRequestSeq;
     bool isLatestRequest() => requestSeq == _veniceRequestSeq;
 
@@ -3776,9 +4069,13 @@ class LLMService {
     var cap = _cachedVeniceCapability(config);
     if (cap == null) {
       try {
-        await fetchVeniceModelCapabilities(config);
+        await fetchVeniceModelCapabilities(
+          config,
+          cancelToken: requestCancelToken,
+        );
         cap = _cachedVeniceCapability(config);
       } catch (e) {
+        if (requestCancelToken.cancelError case final error?) throw error;
         final msg =
             'Failed to fetch Venice model capabilities while E2EE is required: $e';
         setFailedIfLatest(errorMessage: msg);
@@ -3836,6 +4133,8 @@ class LLMService {
             VeniceAttestationTrustLevel.locallyVerifiedChain &&
         attestation.signingKey != null &&
         attestation.signingKey!.isNotEmpty &&
+        (!_enforceIntelCrl ||
+            attestation.intelCrlNextUpdate?.isAfter(now) == true) &&
         !now.isBefore(attestation.fetchedAt) &&
         now.difference(attestation.fetchedAt) < _veniceAttestationTtl;
 
@@ -3846,10 +4145,12 @@ class LLMService {
         attestation = await verifyVeniceEnclave(
           config,
           updateSharedState: false,
+          cancelToken: requestCancelToken,
         );
       } on VeniceE2eeSecurityException {
         rethrow;
       } catch (e) {
+        if (requestCancelToken.cancelError case final error?) throw error;
         final msg = 'Venice enclave attestation request failed: $e';
         setFailedIfLatest(modelCapabilities: cap, errorMessage: msg);
         throw VeniceE2eeSecurityException('attestation_failed', msg);
@@ -3959,7 +4260,6 @@ class LLMService {
     //    encrypt.
     const effectiveFoldAssistantHistory = true;
     final activeKeyPair = VeniceE2eeCrypto.generateEphemeralKeyPair();
-    final requestCancelToken = _newCancelToken();
     try {
       VeniceE2eeCrypto.validateClientPubkey(activeKeyPair.publicKeyHex);
 
@@ -4002,12 +4302,29 @@ class LLMService {
       // 6. Suppress plaintext logging: encrypted metadata only.
       _logRequest(endpoint, requestData, config, isE2ee: true);
 
+      final sendAt = DateTime.now().toUtc();
+      if (sendAt.isBefore(attestation.fetchedAt) ||
+          sendAt.difference(attestation.fetchedAt) >= _veniceAttestationTtl ||
+          (_enforceIntelCrl &&
+              attestation.intelCrlNextUpdate?.isAfter(sendAt) != true)) {
+        const msg =
+            'Venice attestation expired before the request could be sent.';
+        setFailedIfLatest(
+          modelCapabilities: cap,
+          attestation: attestation,
+          errorMessage: msg,
+        );
+        throw const VeniceE2eeSecurityException('stale_attestation', msg);
+      }
+
       final response = await _dio.post<ResponseBody>(
         endpoint,
         options: Options(
           headers: headers,
           responseType: ResponseType.stream,
           followRedirects: false,
+          receiveTimeout: teeResponseIdleTimeout,
+          sendTimeout: teeResponseIdleTimeout,
           validateStatus: (status) => true,
         ),
         data: serializedRequestBody,
@@ -4017,31 +4334,22 @@ class LLMService {
       if (response.statusCode == null ||
           response.statusCode! < 200 ||
           response.statusCode! >= 300) {
-        final errorBytes = await response.data!.stream.toList();
-        final errorData = utf8.decode(errorBytes.expand((x) => x).toList());
         _log('HTTP Error in Venice E2EE stream: ${response.statusCode}');
-        var errorMsg = errorData;
-        try {
-          final errorJson = jsonDecode(errorData);
-          errorMsg = _extractErrorMessage(errorJson);
-        } catch (_) {
-          // Use raw errorData
-        }
+        final errorMsg = 'Venice E2EE returned HTTP ${response.statusCode}.';
         setFailedIfLatest(
           modelCapabilities: cap,
           attestation: attestation,
-          errorMessage: 'HTTP ${response.statusCode}: $errorMsg',
+          errorMessage: errorMsg,
         );
-        throw Exception(
-          'HTTP ${response.statusCode} at $endpoint. Check the API base URL and selected model.\n$errorMsg',
-        );
+        throw VeniceE2eeSecurityException('venice_http_error', errorMsg);
       }
 
       // 7. Strict chunk decryption. In strict mode, buffer decrypted chunks
       //    until the enclave response signature verifies (R3).
-      final stream =
-          response.data!.stream.cast<List<int>>().transform(utf8.decoder);
-      final buffer = StringBuffer();
+      final stream = boundedTeeResponse(
+        response.data!.stream,
+        maxBytes: teeMaxInferenceBytes,
+      ).cast<List<int>>().transform(utf8.decoder);
       final rawSseBody = StringBuffer();
       final fullDecryptedContent = StringBuffer();
       final fullDecryptedReasoning = StringBuffer();
@@ -4093,8 +4401,8 @@ class LLMService {
           final decoded = jsonDecode(payload);
           if (decoded is! Map<String, dynamic>) return;
           json = decoded;
-        } catch (e) {
-          _log('Skipping malformed SSE JSON line in Venice E2EE stream: $e');
+        } on FormatException {
+          _log('Skipping malformed SSE JSON line in Venice E2EE stream.');
           return;
         }
 
@@ -4141,24 +4449,13 @@ class LLMService {
         }
       }
 
-      await for (final chunk in stream) {
+      final lines = stream.map((chunk) {
         rawSseBody.write(chunk);
-        buffer.write(chunk);
-        final lines = buffer.toString().split('\n');
-        buffer.clear();
-
-        for (var i = 0; i < lines.length - 1; i++) {
-          // Buffer until the response signature verifies (R3).
-          pendingChunks.addAll(processSseLine(lines[i]));
-        }
-        if (lines.isNotEmpty) {
-          buffer.write(lines.last);
-        }
-      }
-
-      final trailing = buffer.toString();
-      if (trailing.isNotEmpty) {
-        pendingChunks.addAll(processSseLine(trailing));
+        return chunk;
+      }).transform(const LineSplitter());
+      await for (final line in lines) {
+        // Buffer until the response signature verifies (R3).
+        pendingChunks.addAll(processSseLine(line));
       }
 
       _log(
@@ -4225,7 +4522,6 @@ class LLMService {
       fullDecryptedContent.clear();
       fullDecryptedReasoning.clear();
       rawSseBody.clear();
-      buffer.clear();
 
       final record = _VeniceRequestVerificationRecord(
         requestSeq: requestSeq,
@@ -4248,8 +4544,11 @@ class LLMService {
         apiKey: config.apiKey,
         updateSharedState: true,
         allowSameRequestReverify: false,
-        isStillLatest: isLatestRequest,
+        isStillLatest: () =>
+            isLatestRequest() && !requestCancelToken.isCancelled,
+        cancelToken: requestCancelToken,
       );
+      if (requestCancelToken.cancelError case final error?) throw error;
       if (sigResult.status != VeniceSignatureStatus.verified) {
         final isCryptoFail = sigResult.status == VeniceSignatureStatus.failed;
         final errMsg = sigResult.error ??
@@ -4279,6 +4578,22 @@ class LLMService {
       for (final item in pendingChunks) {
         yield item;
       }
+    } on FormatException {
+      const msg = 'Venice returned an invalid or oversized encrypted response.';
+      setFailedIfLatest(
+        modelCapabilities: cap,
+        attestation: attestation,
+        errorMessage: msg,
+      );
+      throw const VeniceE2eeSecurityException('invalid_response', msg);
+    } on TimeoutException {
+      const msg = 'Venice encrypted response timed out.';
+      setFailedIfLatest(
+        modelCapabilities: cap,
+        attestation: attestation,
+        errorMessage: msg,
+      );
+      throw const VeniceE2eeSecurityException('response_timeout', msg);
     } on VeniceE2eeSecurityException {
       rethrow;
     } on DioException catch (e) {
@@ -4289,8 +4604,7 @@ class LLMService {
       final errorMessage = _formatDioException(e);
       throw Exception(errorMessage);
     } finally {
-      // 8. Always release per-request cancel token and zero ephemeral private key.
-      _releaseCancelToken(requestCancelToken);
+      // Always zero the ephemeral private key.
       activeKeyPair.dispose();
     }
   }

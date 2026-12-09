@@ -43,6 +43,8 @@ import 'package:native_tavern/presentation/widgets/chat/image_generation_dialog.
 import 'package:native_tavern/presentation/widgets/chat/message_content_widget.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/fake_system_tts_backend.dart';
+
 const List<int> _valid1x1Png = <int>[
   0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
   0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
@@ -932,6 +934,9 @@ void main() {
             sharedPreferencesProvider.overrideWithValue(prefs),
             databaseProvider.overrideWithValue(db),
             dataPathProvider.overrideWithValue(tempDir.path),
+            ttsServiceProvider.overrideWithValue(
+              TTSService(systemTts: FakeSystemTTSBackend()),
+            ),
             availableVoicesProvider.overrideWith((ref) async => const [
                   TTSVoice(
                     id: 'v1',

@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:native_tavern/core/security/venice_egress_guard.dart';
+import 'package:native_tavern/core/security/e2ee_egress_guard.dart';
 import 'package:native_tavern/domain/services/tts_service.dart';
 import 'package:native_tavern/presentation/providers/settings_providers.dart';
 import 'package:native_tavern/presentation/providers/tts_providers.dart';
@@ -19,7 +19,7 @@ class TTSSettingsScreen extends ConsumerWidget {
     final voicesAsync = ref.watch(availableVoicesProvider);
     final l10n = AppLocalizations.of(context);
     final showVeniceEgressWarning =
-        isVeniceE2eeActive(llmConfig) && settings.provider != TTSProvider.system;
+        isE2eeProviderActive(llmConfig) && settings.provider != TTSProvider.system;
 
     return Scaffold(
       appBar: AppBar(
@@ -43,7 +43,8 @@ class TTSSettingsScreen extends ConsumerWidget {
         padding: const EdgeInsets.all(16),
         children: [
           if (showVeniceEgressWarning)
-            buildVeniceEgressWarningBanner(
+            buildE2eeEgressWarningBanner(
+              providerLabel: llmConfig.provider.e2eeProviderLabel,
               featureName:
                   'Remote Text-to-Speech (${settings.provider.displayName})',
               destinationLabel: _remoteEndpointSummary(settings),
@@ -296,9 +297,10 @@ class TTSSettingsScreen extends ConsumerWidget {
                         } else {
                           var allowEgress = false;
                           if (isRemoteTtsSettings(settings) &&
-                              isVeniceE2eeActive(llmConfig)) {
-                            allowEgress = await confirmVenicePlaintextEgress(
+                              isE2eeProviderActive(llmConfig)) {
+                            allowEgress = await confirmE2eePlaintextEgress(
                               context,
+                              providerLabel: llmConfig.provider.e2eeProviderLabel,
                               featureName:
                                   'Remote TTS (${settings.provider.displayName})',
                               destinationLabel:
@@ -527,9 +529,10 @@ class TTSMessageButton extends ConsumerWidget {
         } else {
           var allowEgress = false;
           if (isRemoteTtsSettings(settings) &&
-              isVeniceE2eeActive(ref.read(llmConfigProvider))) {
-            allowEgress = await confirmVenicePlaintextEgress(
+              isE2eeProviderActive(ref.read(llmConfigProvider))) {
+            allowEgress = await confirmE2eePlaintextEgress(
               context,
+              providerLabel: ref.read(llmConfigProvider).provider.e2eeProviderLabel,
               featureName: 'Remote TTS (${settings.provider.displayName})',
               destinationLabel: settings.apiEndpoint?.isNotEmpty == true
                   ? settings.apiEndpoint

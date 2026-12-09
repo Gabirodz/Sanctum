@@ -1,7 +1,7 @@
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:native_tavern/core/security/venice_egress_guard.dart';
+import 'package:native_tavern/core/security/e2ee_egress_guard.dart';
 import 'package:native_tavern/domain/services/image_generation_service.dart';
 import 'package:native_tavern/domain/services/image_prompt_composer.dart';
 import 'package:native_tavern/l10n/generated/app_localizations.dart';
@@ -108,7 +108,7 @@ class _ImageGenerationDialogState extends ConsumerState<ImageGenerationDialog> {
     final l10n = AppLocalizations.of(context);
     final settings = ref.watch(imageGenSettingsProvider);
     final llmConfig = ref.watch(llmConfigProvider);
-    final showVeniceEgressWarning = isVeniceE2eeActive(llmConfig);
+    final showVeniceEgressWarning = isE2eeProviderActive(llmConfig);
 
     return AlertDialog(
       backgroundColor: AppTheme.darkCard,
@@ -137,7 +137,8 @@ class _ImageGenerationDialogState extends ConsumerState<ImageGenerationDialog> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               if (showVeniceEgressWarning)
-                buildVeniceEgressWarningBanner(
+                buildE2eeEgressWarningBanner(
+                  providerLabel: llmConfig.provider.e2eeProviderLabel,
                   featureName: 'Image generation',
                   destinationLabel: settings.provider.displayName,
                   margin: const EdgeInsets.only(bottom: 12),
@@ -406,13 +407,18 @@ class _ImageGenerationDialogState extends ConsumerState<ImageGenerationDialog> {
   Future<void> _generate() async {
     final settings = ref.read(imageGenSettingsProvider);
     final llmConfig = ref.read(llmConfigProvider);
-    if (isVeniceE2eeActive(llmConfig)) {
-      final confirmed = await confirmVenicePlaintextEgress(
+    if (isE2eeProviderActive(llmConfig)) {
+      final confirmed = await confirmE2eePlaintextEgress(
         context,
+        providerLabel: llmConfig.provider.e2eeProviderLabel,
         featureName: 'Image generation',
         destinationLabel: settings.provider.displayName,
       );
-      if (!confirmed || !mounted) return;
+      if (!confirmed ||
+          !mounted ||
+          ref.read(imageGenSettingsProvider) != settings) {
+        return;
+      }
     }
     final service = ref.read(imageGenServiceProvider);
 

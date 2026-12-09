@@ -47,17 +47,20 @@ final class DataBankContextPayload {
 final class DataBankContextService {
   final DataBankSearchRepository _repository;
   final DataBankEmbeddingBatch? _embedBatch;
+  final bool Function(VectorStorageSettings)? _canEmbedLocally;
   final DataBankQueryRewriter _queryRewriter;
   final TokenizerService _tokenizer;
 
   DataBankContextService({
     required DataBankSearchRepository repository,
     DataBankEmbeddingBatch? embedBatch,
+    bool Function(VectorStorageSettings)? canEmbedLocally,
     DataBankQueryRewriter queryRewriter =
         const RecentConversationDataBankQueryRewriter(),
     TokenizerService? tokenizer,
   })  : _repository = repository,
         _embedBatch = embedBatch,
+        _canEmbedLocally = canEmbedLocally,
         _queryRewriter = queryRewriter,
         _tokenizer = tokenizer ?? TokenizerService();
 
@@ -100,7 +103,10 @@ final class DataBankContextService {
     var ranked = candidates;
     var mode = DataBankRetrievalMode.localFts;
     String? fallbackReason;
-    if (settings.semanticRerankingEnabled && candidates.isNotEmpty) {
+    if (settings.semanticRerankingEnabled &&
+        candidates.isNotEmpty &&
+        (!request.requiresE2ee ||
+            _canEmbedLocally?.call(embeddingSettings) == true)) {
       try {
         ranked = await _semanticRerank(
           query: originalQuery,

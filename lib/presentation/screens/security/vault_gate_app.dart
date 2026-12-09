@@ -25,6 +25,7 @@ import 'package:native_tavern/domain/services/debug_log_service.dart';
 import 'package:native_tavern/domain/services/external_call_audit_service.dart';
 import 'package:native_tavern/domain/services/google_drive_service.dart';
 import 'package:native_tavern/domain/services/import_service.dart';
+import 'package:native_tavern/domain/services/chutes/chutes_tee_service.dart' show chutesTofuStorageKey;
 import 'package:native_tavern/domain/services/llm_service.dart';
 import 'package:native_tavern/domain/services/variables_service.dart';
 import 'package:native_tavern/domain/services/venice/venice_intel_crl_service.dart';
@@ -554,6 +555,10 @@ class _VaultGateAppState extends State<VaultGateApp>
         // so remembered fingerprints and verified CRLs survive restarts.
         veniceTofuPinStore: DatabaseVeniceTofuPinStore(database),
         veniceIntelCrlStore: DatabaseVeniceIntelCrlStore(database),
+        chutesTofuPinStore: DatabaseVeniceTofuPinStore(
+          database,
+          storageKey: chutesTofuStorageKey,
+        ),
       );
       final importService = ImportService(initData.dataPath);
 

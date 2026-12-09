@@ -202,9 +202,13 @@ class MemoryVeniceTofuPinStore implements VeniceTofuPinStore {
 /// (`'venice_tofu_measurement_pins'`).
 class DatabaseVeniceTofuPinStore implements VeniceTofuPinStore {
   final AppDatabase _db;
+  final String storageKey;
   Future<void> _serialQueue = Future<void>.value();
 
-  DatabaseVeniceTofuPinStore(this._db);
+  DatabaseVeniceTofuPinStore(
+    this._db, {
+    this.storageKey = VeniceTofuPinStore.globalStateKey,
+  });
 
   Future<T> _enqueue<T>(Future<T> Function() action) {
     final completer = _serialQueue.then((_) => action());
@@ -215,7 +219,7 @@ class DatabaseVeniceTofuPinStore implements VeniceTofuPinStore {
 
   Future<Map<String, VeniceTofuMeasurementPin>> _readPins() async {
     final row = await (_db.select(_db.globalStates)
-          ..where((t) => t.key.equals(VeniceTofuPinStore.globalStateKey)))
+          ..where((t) => t.key.equals(storageKey)))
         .getSingleOrNull();
     if (row == null || row.value.trim().isEmpty) {
       return <String, VeniceTofuMeasurementPin>{};
@@ -271,7 +275,7 @@ class DatabaseVeniceTofuPinStore implements VeniceTofuPinStore {
     };
     await _db.into(_db.globalStates).insert(
           GlobalStatesCompanion(
-            key: const drift.Value(VeniceTofuPinStore.globalStateKey),
+            key: drift.Value(storageKey),
             value: drift.Value(jsonEncode(payload)),
             updatedAt: drift.Value(updatedAtUtc),
           ),

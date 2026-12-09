@@ -3,7 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../../core/security/endpoint_security_policy.dart';
-import '../../../core/security/venice_egress_guard.dart';
+import '../../../core/security/e2ee_egress_guard.dart';
 import '../../../data/models/instruct_template.dart';
 import '../../../domain/models/venice_e2ee.dart';
 import '../../../domain/services/llm_service.dart';
@@ -13,6 +13,7 @@ import '../../providers/instruct_providers.dart';
 import '../../providers/settings_providers.dart';
 import '../../router/app_router.dart';
 import '../../theme/app_theme.dart';
+import '../../widgets/chat/e2ee_security_badge.dart';
 import '../../widgets/chat/venice_security_inspector_sheet.dart';
 import 'package:native_tavern/l10n/generated/app_localizations.dart';
 
@@ -328,6 +329,8 @@ class _LLMProviderTile extends ConsumerWidget {
         return 'Z.AI (智谱 GLM)';
       case LLMProvider.miniMax:
         return 'MiniMax';
+      case LLMProvider.chutes:
+        return 'Chutes AI (E2EE)';
       case LLMProvider.venice:
         return 'Venice AI';
       case LLMProvider.openAICompatible:
@@ -402,8 +405,31 @@ class _LLMProviderTile extends ConsumerWidget {
                             subtitle: Text(_providerDescription(provider)),
                             value: provider,
                             groupValue: config.provider,
-                            onChanged: (value) {
+                            onChanged: (value) async {
                               if (value != null) {
+                                if (config.provider.isE2ee && !value.isE2ee) {
+                                  final confirmed = await showDialog<bool>(
+                                    context: context,
+                                    builder: (dialogContext) => AlertDialog(
+                                      title: const Text('Switch Off E2EE?'),
+                                      content: Text(
+                                        'This switch disables ${config.provider.e2eeProviderLabel} E2EE. '
+                                        'Future messages may be sent in plaintext.',
+                                      ),
+                                      actions: [
+                                        TextButton(
+                                          onPressed: () => Navigator.pop(dialogContext, false),
+                                          child: const Text('Cancel'),
+                                        ),
+                                        FilledButton(
+                                          onPressed: () => Navigator.pop(dialogContext, true),
+                                          child: const Text('Switch Off E2EE'),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                  if (confirmed != true || !context.mounted) return;
+                                }
                                 ref
                                     .read(llmConfigProvider.notifier)
                                     .updateProvider(value);
@@ -448,6 +474,7 @@ class _LLMProviderTile extends ConsumerWidget {
         return 'GLM-5, GLM-5 Turbo';
       case LLMProvider.miniMax:
         return 'MiniMax M2 series';
+      case LLMProvider.chutes:
       case LLMProvider.venice:
         return 'Private & End-to-End Encrypted (E2EE)';
       case LLMProvider.openAICompatible:
@@ -517,7 +544,7 @@ class _ApiKeyTileState extends ConsumerState<_ApiKeyTile> {
           controller: controller,
           decoration: InputDecoration(
             labelText: AppLocalizations.of(context)!.enterApiKey,
-            hintText: 'sk-...',
+            hintText: config.provider == LLMProvider.chutes ? 'cpk_...' : 'sk-...',
           ),
           obscureText: true,
           autofocus: true,
@@ -1098,6 +1125,14 @@ class _VeniceE2eeSection extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final config = ref.watch(llmConfigProvider);
+    if (config.provider == LLMProvider.chutes) {
+      return const ListTile(
+        leading: Icon(Icons.shield_outlined),
+        title: Text('Chutes enclave security'),
+        subtitle: Text('Text only. ML-KEM-768 and ChaCha20-Poly1305.'),
+        trailing: E2eeSecurityBadge(),
+      );
+    }
     if (config.provider != LLMProvider.venice) {
       return const SizedBox.shrink();
     }
@@ -1485,11 +1520,9 @@ class _ConnectionProfilesTile extends ConsumerWidget {
                                 onTap: () async {
                                   final activeConfig =
                                       ref.read(llmConfigProvider);
-                                  final leavingVenice =
-                                      activeConfig.provider ==
-                                              LLMProvider.venice &&
-                                          profile.config.provider !=
-                                              LLMProvider.venice;
+                                  final leavingE2ee =
+                                      activeConfig.provider.isE2ee &&
+                                          !profile.config.provider.isE2ee;
                                   final weakeningVenice =
                                       activeConfig.provider ==
                                               LLMProvider.venice &&
@@ -1513,7 +1546,7 @@ class _ConnectionProfilesTile extends ConsumerWidget {
                                                   !profile.config
                                                       .veniceFoldAssistantHistory));
 
-                                  if (leavingVenice || weakeningVenice) {
+                                  if (leavingE2ee || weakeningVenice) {
                                     final confirmed = await showDialog<bool>(
                                       context: context,
                                       builder: (dialogContext) => AlertDialog(
@@ -1529,16 +1562,16 @@ class _ConnectionProfilesTile extends ConsumerWidget {
                                             const SizedBox(width: 8),
                                             Expanded(
                                               child: Text(
-                                                leavingVenice
-                                                    ? 'Switch Off Venice E2EE?'
+                                                leavingE2ee
+                                                    ? 'Switch Off ${activeConfig.provider.e2eeProviderLabel} E2EE?'
                                                     : 'Lower Venice E2EE Security?',
                                               ),
                                             ),
                                           ],
                                         ),
                                         content: Text(
-                                          leavingVenice
-                                              ? 'Applying "${profile.name}" will switch off Venice E2EE '
+                                          leavingE2ee
+                                              ? 'Applying "${profile.name}" will switch off ${activeConfig.provider.e2eeProviderLabel} E2EE '
                                                   'and connect to ${_providerLabel(profile.config.provider)} '
                                                   '(plaintext API).\n\n'
                                                   'Are you sure you want to apply this connection profile?'
@@ -1568,7 +1601,7 @@ class _ConnectionProfilesTile extends ConsumerWidget {
                                                 Navigator.of(dialogContext)
                                                     .pop(true),
                                             child: Text(
-                                              leavingVenice
+                                              leavingE2ee
                                                   ? 'Switch Off E2EE'
                                                   : 'Apply Anyway',
                                             ),

@@ -130,6 +130,7 @@ class AIPresetsScreen extends ConsumerWidget {
   String _providerDisplayName(LLMProvider provider) {
     return switch (provider) {
       LLMProvider.venice => 'Venice AI (E2EE)',
+      LLMProvider.chutes => 'Chutes AI (E2EE)',
       LLMProvider.openai => 'OpenAI',
       LLMProvider.claude => 'Anthropic Claude',
       LLMProvider.gemini => 'Google Gemini',
@@ -184,7 +185,7 @@ class AIPresetsScreen extends ConsumerWidget {
                 'Target provider: $targetName',
                 style: const TextStyle(fontWeight: FontWeight.bold),
               ),
-              if (switchInfo.switchesAwayFromVenice) ...[
+              if (switchInfo.disablesE2ee) ...[
                 const SizedBox(height: 12),
                 Container(
                   padding: const EdgeInsets.all(10),
@@ -193,10 +194,9 @@ class AIPresetsScreen extends ConsumerWidget {
                     borderRadius: BorderRadius.circular(8),
                     border: Border.all(color: Colors.orange),
                   ),
-                  child: const Text(
-                    'Warning: Switching away from Venice AI disables Venice '
-                    'end-to-end encryption (E2EE). Future messages will be sent '
-                    'to the target provider instead.',
+                  child: Text(
+                    'This switch disables ${switchInfo.currentProvider.e2eeProviderLabel} end-to-end encryption (E2EE). '
+                    'Future messages may be sent in plaintext.',
                     style: TextStyle(fontSize: 12, color: Colors.orange),
                   ),
                 ),
