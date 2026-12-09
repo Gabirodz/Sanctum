@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -14,6 +15,13 @@ import 'chutes_instance_pool.dart';
 import 'chutes_tee_service.dart';
 
 class ChutesE2eeTransport {
+  // Allow time for model startup, queue wait, and prompt processing on inference.
+  static const _inferenceReceiveTimeout = Duration(minutes: 3);
+  static const _inferenceTimeoutError = ChutesE2eeSecurityException(
+    'chutes_inference_timeout',
+    'Timed out waiting for encrypted reply data from Chutes (3 minutes).',
+  );
+
   final Dio _dio;
   final ChutesTeeService tee;
   final DateTime Function() _now;
@@ -159,7 +167,7 @@ class ChutesE2eeTransport {
           contentType: 'application/octet-stream',
           followRedirects: false,
           receiveDataWhenStatusError: false,
-          receiveTimeout: teeResponseIdleTimeout,
+          receiveTimeout: _inferenceReceiveTimeout,
           sendTimeout: teeResponseIdleTimeout,
           headers: {
             'Authorization': 'Bearer $apiKey',
@@ -179,6 +187,7 @@ class ChutesE2eeTransport {
       final encrypted = boundedTeeResponse(
         bodyStream,
         maxBytes: chutesMaxResponseBytes,
+        idleTimeout: _inferenceReceiveTimeout,
       );
 
       if (stream) {
@@ -193,11 +202,17 @@ class ChutesE2eeTransport {
         yield await session.openResponse(bytes.takeBytes());
       }
     } on DioException catch (error) {
+      if (error.type == DioExceptionType.receiveTimeout) {
+        throw _inferenceTimeoutError;
+      }
       if (error.response?.statusCode == 401 ||
+          error.response?.statusCode == 403 ||
           error.response?.statusCode == 409) {
         clear();
       }
       rethrow;
+    } on TimeoutException {
+      throw _inferenceTimeoutError;
     } on SecretBoxAuthenticationError {
       throw const ChutesE2eeSecurityException(
         'authentication_failed',

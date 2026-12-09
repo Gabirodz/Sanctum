@@ -180,7 +180,7 @@ if [ -f "$BUILD_GRADLE_KTS" ]; then
     echo "Configuring signing for build.gradle.kts (Kotlin DSL)..."
 
     # Check if the current signing template already exists
-    if ! grep -q "build_android.sh signing template v4" "$BUILD_GRADLE_KTS"; then
+    if ! grep -q "build_android.sh signing template v5" "$BUILD_GRADLE_KTS"; then
         echo "Adding signing configuration to build.gradle.kts..."
 
         # Newer Flutter templates (Kotlin 2.2+) set the JVM target with
@@ -245,7 +245,7 @@ android {
 
     buildTypes {
         release {
-            // build_android.sh signing template v4 (S30):
+            // build_android.sh signing template v5 (S30):
             // Never fall back to ~/.android/debug.keystore for release builds.
             // Local dev builds use a dedicated local keystore AND ".dev"
             // applicationIdSuffix so they cannot install over production.
@@ -264,6 +264,48 @@ android {
 
 flutter {
     source = "../.."
+}
+
+// Flutter 3.50+ re-generates GeneratedPluginRegistrant.java during
+// `flutter build apk/appbundle --release` with dev_dependency plugins such as
+// integration_test even though Gradle omits them from releaseImplementation.
+// Strip dev-only plugin blocks immediately before release Java compilation.
+tasks.matching { it.name == "compileReleaseJavaWithJavac" }.configureEach {
+    doFirst {
+        val metadataFile = rootProject.file("../.flutter-plugins-dependencies")
+        val registrantFile = file("src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java")
+        if (!metadataFile.exists() || !registrantFile.exists()) return@doFirst
+        val parsed = groovy.json.JsonSlurper().parse(metadataFile) as? Map<*, *> ?: return@doFirst
+        val plugins = parsed["plugins"] as? Map<*, *> ?: return@doFirst
+        val android = plugins["android"] as? List<*> ?: return@doFirst
+        val devPlugins = android.mapNotNull { entry ->
+            val map = entry as? Map<*, *> ?: return@mapNotNull null
+            if (map["dev_dependency"] == true) map["name"] as? String else null
+        }.toSet()
+        if (devPlugins.isEmpty()) return@doFirst
+        val lines = registrantFile.readLines()
+        val output = mutableListOf<String>()
+        var i = 0
+        while (i < lines.size) {
+            if (lines[i].trim() != "try {") {
+                output.add(lines[i])
+                i++
+                continue
+            }
+            var end = i
+            var depth = 0
+            do {
+                val line = lines[end]
+                depth += line.count { it == '{' } - line.count { it == '}' }
+                end++
+            } while (end < lines.size && depth > 0)
+            val block = lines.subList(i, end)
+            val isDev = devPlugins.any { name -> block.any { it.contains("plugin $name,") } }
+            if (!isDev) output.addAll(block)
+            i = end
+        }
+        registrantFile.writeText(output.joinToString("\n") + "\n")
+    }
 }
 GRADLE_KTS_CONTENT
         if [ "$USE_KOTLIN_COMPILER_OPTIONS" = true ]; then

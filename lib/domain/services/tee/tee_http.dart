@@ -10,13 +10,14 @@ const teeMaxInferenceBytes = 16 * 1024 * 1024;
 Stream<Uint8List> boundedTeeResponse(
   Stream<Uint8List> input, {
   required int maxBytes,
+  Duration idleTimeout = teeResponseIdleTimeout,
 }) async* {
   final chunks = StreamIterator(input);
   var received = 0;
   var reachedEnd = false;
   try {
     // Time each read so stream completion stays in the caller's async zone.
-    while (await chunks.moveNext().timeout(teeResponseIdleTimeout)) {
+    while (await chunks.moveNext().timeout(idleTimeout)) {
       final chunk = chunks.current;
       received += chunk.length;
       if (received > maxBytes) {
@@ -41,10 +42,16 @@ Future<Object?> getTeeJson(
   if (cancelToken?.cancelError case final error?) throw error;
   final requestToken = CancelToken();
   var active = true;
+  var timedOut = false;
   cancelToken?.whenCancel.then((_) {
     if (active) requestToken.cancel();
   });
-  final deadline = Timer(teeResponseIdleTimeout, requestToken.cancel);
+  final deadline = Timer(teeResponseIdleTimeout, () {
+    if (active && !(cancelToken?.isCancelled ?? false)) {
+      timedOut = true;
+      requestToken.cancel();
+    }
+  });
   try {
     final response = await dio.get<ResponseBody>(
       url,
@@ -66,6 +73,14 @@ Future<Object?> getTeeJson(
       bytes.add(chunk);
     }
     return jsonDecode(utf8.decode(bytes.takeBytes()));
+  } on DioException catch (error) {
+    if (timedOut && !(cancelToken?.isCancelled ?? false)) {
+      throw DioException.receiveTimeout(
+        timeout: teeResponseIdleTimeout,
+        requestOptions: error.requestOptions,
+      );
+    }
+    rethrow;
   } on FormatException {
     throw const FormatException('Invalid or oversized TEE JSON response.');
   } finally {

@@ -3160,12 +3160,64 @@ class LLMService {
   Object _chutesNetworkError(DioException error) {
     if (error.error is AiDataSharingConsentRequiredException) return error.error!;
     final status = error.response?.statusCode;
-    return ChutesE2eeSecurityException(
-      'chutes_network_error',
-      status == null
-          ? 'The Chutes request could not be completed.'
-          : 'The Chutes request returned HTTP $status.',
-    );
+    if (status != null) {
+      return ChutesE2eeSecurityException(
+        'chutes_network_error',
+        'The Chutes request returned HTTP $status.',
+      );
+    }
+    return switch (error.type) {
+      DioExceptionType.connectionTimeout => const ChutesE2eeSecurityException(
+          'chutes_connection_timeout',
+          'Timed out connecting to Chutes.',
+        ),
+      DioExceptionType.sendTimeout => const ChutesE2eeSecurityException(
+          'chutes_send_timeout',
+          'Timed out sending the encrypted request to Chutes.',
+        ),
+      DioExceptionType.receiveTimeout => const ChutesE2eeSecurityException(
+          'chutes_receive_timeout',
+          'Timed out waiting for a response from Chutes.',
+        ),
+      DioExceptionType.connectionError => const ChutesE2eeSecurityException(
+          'chutes_connection_error',
+          'Could not connect to Chutes. Check your network connection.',
+        ),
+      _ => const ChutesE2eeSecurityException(
+          'chutes_network_error',
+          'The Chutes request could not be completed.',
+        ),
+    };
+  }
+
+  /// Normalizes validated Chutes text messages so strict chat templates
+  /// (e.g. Qwen3.5-397B-A17B-TEE) never receive multiple or non-leading
+  /// `system` messages, which trigger HTTP 400.
+  static List<Map<String, dynamic>> _prepareChutesMessages(
+    List<Map<String, dynamic>> messages,
+  ) {
+    final systemBlocks = <String>[];
+    final dialogue = <Map<String, dynamic>>[];
+    var sawSystem = false;
+    for (final message in messages) {
+      final role = message['role'];
+      final content = message['content'] as String;
+      if (role == 'system') {
+        sawSystem = true;
+        if (content.trim().isNotEmpty) {
+          systemBlocks.add(content);
+        }
+      } else {
+        dialogue.add({'role': role, 'content': content});
+      }
+    }
+    return [
+      if (systemBlocks.isNotEmpty)
+        {'role': 'system', 'content': systemBlocks.join('\n\n')}
+      else if (sawSystem && dialogue.isEmpty)
+        {'role': 'system', 'content': ''},
+      ...dialogue,
+    ];
   }
 
   Object _sanitizeChutesError(Object error) => switch (error) {
@@ -3190,10 +3242,7 @@ class LLMService {
     try {
       final request = <String, dynamic>{
         'model': config.model,
-        'messages': [
-          for (final message in messages)
-            {'role': message['role'], 'content': message['content']},
-        ],
+        'messages': _prepareChutesMessages(messages),
         'stream': stream,
         ..._openAiCoreParameters(config),
         if (config.stopSequences.isNotEmpty && config.sendsParameter(SamplerParameters.stop))

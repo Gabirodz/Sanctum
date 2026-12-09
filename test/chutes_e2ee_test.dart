@@ -152,6 +152,77 @@ void main() {
         ChutesSecurityStatus.verified);
   });
 
+  test('encrypted inference has a separate receive timeout', () async {
+    final mock = _MockChutes(responseMode: 'receive_timeout');
+    await expectLater(
+      mock.service.generateWithReasoning(_messages, _config),
+      throwsA(isA<ChutesE2eeSecurityException>().having(
+        (error) => error.code,
+        'code',
+        'chutes_inference_timeout',
+      )),
+    );
+    expect(mock.invocations, 1);
+    expect(mock.service.chutesSecurityState.value.status,
+        ChutesSecurityStatus.failed);
+  });
+
+  test('folds multiple and non-leading system messages for strict templates',
+      () async {
+    const input = [
+      {'role': 'system', 'content': 'Main prompt.'},
+      {'role': 'system', 'content': 'Character card.'},
+      {'role': 'user', 'content': 'Hello'},
+      {'role': 'assistant', 'content': 'Hi there!'},
+      {'role': 'system', 'content': 'Author note.'},
+      {'role': 'user', 'content': 'What next?'},
+      {'role': 'system', 'content': 'Post-history instruction.'},
+    ];
+    const expected = [
+      {
+        'role': 'system',
+        'content':
+            'Main prompt.\n\nCharacter card.\n\nAuthor note.\n\nPost-history instruction.',
+      },
+      {'role': 'user', 'content': 'Hello'},
+      {'role': 'assistant', 'content': 'Hi there!'},
+      {'role': 'user', 'content': 'What next?'},
+    ];
+    final mock = _MockChutes(expectedMessages: expected);
+    final reply = await mock.service.generateWithReasoning(input, _config);
+    expect(reply.content, 'encrypted reply');
+    expect(mock.invocations, 1);
+  });
+
+  test('HTTP 403 clears cached Chutes nonces and surfaces HTTP 403', () async {
+    final mock = _MockChutes(responseMode: 'http_403_once');
+    await expectLater(
+      mock.service.generateWithReasoning(_messages, _config),
+      throwsA(isA<ChutesE2eeSecurityException>().having(
+        (error) => error.message,
+        'message',
+        'The Chutes request returned HTTP 403.',
+      )),
+    );
+    expect(mock.instanceFetches, 1);
+    final reply = await mock.service.generateWithReasoning(_messages, _config);
+    expect(reply.content, 'encrypted reply');
+    expect(mock.instanceFetches, 2);
+  });
+
+  test('distinguishes connection timeout from generic Chutes network error',
+      () async {
+    final mock = _MockChutes(responseMode: 'connection_timeout');
+    await expectLater(
+      mock.service.generateWithReasoning(_messages, _config),
+      throwsA(isA<ChutesE2eeSecurityException>().having(
+        (error) => error.code,
+        'code',
+        'chutes_connection_timeout',
+      )),
+    );
+  });
+
   test('cancelling one lease does not cancel shared discovery', () async {
     final started = Completer<void>();
     final response = Completer<ResponseBody>();
@@ -371,6 +442,7 @@ class _MockChutes {
   final Dio dio = Dio();
   final String responseMode;
   final VeniceTofuPinStatus pinStatus;
+  final List<Map<String, dynamic>> expectedMessages;
   final (Uint8List, Uint8List) _instanceKeys = _kem.generateKeyPair();
   final _aead = Chacha20.poly1305Aead();
   late final LLMService service = LLMService(
@@ -378,11 +450,13 @@ class _MockChutes {
     chutesTeeService: _VerifiedEnclave(dio, pinStatus),
   );
   int networkCalls = 0;
+  int instanceFetches = 0;
   int invocations = 0;
 
   _MockChutes({
     this.responseMode = 'valid',
     this.pinStatus = VeniceTofuPinStatus.matched,
+    this.expectedMessages = _messages,
   }) {
     dio.httpClientAdapter = _Adapter(_respond);
   }
@@ -406,12 +480,13 @@ class _MockChutes {
     }
     expect(request.uri.host, 'api.chutes.ai');
     if (request.uri.path == '/e2e/instances/chute') {
+      instanceFetches++;
       return _jsonResponse({
         'instances': [
           {
             'instance_id': 'instance',
             'e2e_pubkey': base64Encode(_instanceKeys.$1),
-            'nonces': ['nonce-$networkCalls'],
+            'nonces': ['nonce-$networkCalls-a', 'nonce-$networkCalls-b'],
           }
         ]
       });
@@ -424,6 +499,28 @@ class _MockChutes {
 
     expect(request.uri.path, '/e2e/invoke');
     invocations++;
+    expect(request.receiveTimeout, const Duration(minutes: 3));
+    if (responseMode == 'receive_timeout') {
+      throw DioException.receiveTimeout(
+        timeout: request.receiveTimeout!,
+        requestOptions: request,
+      );
+    }
+    if (responseMode == 'connection_timeout') {
+      throw DioException.connectionTimeout(
+        timeout: const Duration(seconds: 10),
+        requestOptions: request,
+      );
+    }
+    if (responseMode == 'http_403_once' && invocations == 1) {
+      return ResponseBody.fromString(
+        '{"detail":"Invalid, expired, or already-used nonce"}',
+        403,
+        headers: {
+          Headers.contentTypeHeader: ['application/json'],
+        },
+      );
+    }
     expect(request.headers['X-Chute-Id'], 'chute');
     expect(request.headers['X-Instance-Id'], 'instance');
     expect(request.headers['X-E2E-Nonce'], startsWith('nonce-'));
@@ -452,7 +549,7 @@ class _MockChutes {
     );
     final payload =
         jsonDecode(utf8.decode(gzip.decode(decoded))) as Map<String, dynamic>;
-    expect(payload['messages'], _messages);
+    expect(payload['messages'], expectedMessages);
     expect(payload['model'], _model);
     final streaming = request.headers['X-E2E-Stream'] == 'true';
     expect(payload['stream'], streaming);
