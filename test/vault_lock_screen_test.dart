@@ -54,6 +54,10 @@ void main() {
       final passphraseFinder = find.byKey(const Key('vault-passphrase-field'));
       final confirmFinder = find.byKey(const Key('vault-confirm-field'));
       final ackFinder = find.byKey(const Key('vault-ack-checkbox'));
+      final passToggle =
+          find.byKey(const Key('vault-passphrase-visibility-toggle'));
+      final confirmToggle =
+          find.byKey(const Key('vault-confirm-visibility-toggle'));
 
       // Initially disabled.
       expect(tester.widget<FilledButton>(submitFinder).onPressed, isNull);
@@ -99,6 +103,14 @@ void main() {
       expect(tester.widget<Checkbox>(ackFinder).value, isTrue);
       expect(tester.widget<FilledButton>(submitFinder).onPressed, isNotNull);
 
+      await tester.ensureVisible(passToggle);
+      await tester.tap(passToggle);
+      await tester.ensureVisible(confirmToggle);
+      await tester.tap(confirmToggle);
+      await tester.pump();
+      expect(tester.widget<TextField>(passphraseFinder).obscureText, isFalse);
+      expect(tester.widget<TextField>(confirmFinder).obscureText, isFalse);
+
       // Tap submit -> shows loading spinner while KDF / setup future runs.
       await tester.ensureVisible(submitFinder);
       await tester.tap(submitFinder);
@@ -106,6 +118,10 @@ void main() {
       expect(submittedPassphrase, 'MyStr0ng!VaultPass');
       expect(find.byType(CircularProgressIndicator), findsOneWidget);
       expect(tester.widget<FilledButton>(submitFinder).onPressed, isNull);
+      expect(tester.widget<TextField>(passphraseFinder).obscureText, isTrue);
+      expect(tester.widget<TextField>(confirmFinder).obscureText, isTrue);
+      expect(tester.widget<IconButton>(passToggle).onPressed, isNull);
+      expect(tester.widget<IconButton>(confirmToggle).onPressed, isNull);
 
       // Finish future -> spinner disappears.
       submitCompleter.complete();
@@ -171,6 +187,7 @@ void main() {
     ) async {
       var attempt = 0;
       String? acceptedPassphrase;
+      final wrongAttempt = Completer<void>();
 
       await tester.pumpWidget(
         _wrap(
@@ -179,7 +196,7 @@ void main() {
             onSubmit: (String passphrase) async {
               attempt++;
               if (passphrase != 'correct-passphrase') {
-                throw Exception('Wrong passphrase.');
+                return wrongAttempt.future;
               }
               acceptedPassphrase = passphrase;
             },
@@ -193,14 +210,28 @@ void main() {
 
       final passphraseFinder = find.byKey(const Key('vault-passphrase-field'));
       final submitFinder = find.byKey(const Key('vault-submit-button'));
+      final passToggle =
+          find.byKey(const Key('vault-passphrase-visibility-toggle'));
 
-      // Wrong passphrase displays cleaned error message.
+      // Unlock masks a revealed passphrase while the attempt is pending.
       await tester.enterText(passphraseFinder, 'wrong-guess');
       await tester.pump();
+      await tester.tap(passToggle);
+      await tester.pump();
+      expect(tester.widget<TextField>(passphraseFinder).obscureText, isFalse);
       await tester.tap(submitFinder);
+      await tester.pump();
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      expect(tester.widget<TextField>(passphraseFinder).obscureText, isTrue);
+      expect(tester.widget<IconButton>(passToggle).onPressed, isNull);
+
+      // A failed unlock leaves the passphrase masked and displays the error.
+      wrongAttempt.completeError(Exception('Wrong passphrase.'));
       await tester.pumpAndSettle();
 
       expect(attempt, 1);
+      expect(tester.widget<TextField>(passphraseFinder).obscureText, isTrue);
+      expect(tester.widget<IconButton>(passToggle).onPressed, isNotNull);
       expect(find.byKey(const Key('vault-error-text')), findsOneWidget);
       expect(find.text('Wrong passphrase.'), findsOneWidget);
 

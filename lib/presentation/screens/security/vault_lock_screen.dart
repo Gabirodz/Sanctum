@@ -243,6 +243,8 @@ class _VaultLockScreenState extends State<VaultLockScreen> {
     final passphrase = _passphrase;
     setState(() {
       _isSubmitting = true;
+      _obscurePassphrase = true;
+      _obscureConfirm = true;
       _errorMessage = null;
     });
 
