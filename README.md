@@ -4,6 +4,10 @@
 
 Download signed Android APKs from [GitHub Releases](https://github.com/Gabirodz/Sanctum/releases).
 
+<p align="center">
+  <img src="assets/sanctum_asset1.png" alt="Sanctum AI Configuration and Enclave Security Inspector" width="800" />
+</p>
+
 ---
 
 ## What Sanctum Does
